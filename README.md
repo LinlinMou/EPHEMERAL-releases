@@ -6,29 +6,31 @@
 
 | 平台 | 版本 | 直链 |
 | --- | --- | --- |
-| Android | **1.0.2（最新）** | [qiniao-1.0.2.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.2/qiniao-1.0.2.apk) |
+| Android | **1.0.3（最新）** | [qiniao-1.0.3.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.3/qiniao-1.0.3.apk) |
+| Android | 1.0.2 | [qiniao-1.0.2.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.2/qiniao-1.0.2.apk) |
 | Android | 1.0.1 | [qiniao-1.0.1.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.1/qiniao-1.0.1.apk) |
 | Android | 1.0.0 | [qiniao-1.0.0.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.0/qiniao-1.0.0.apk) |
 
 - 发布页：https://github.com/LinlinMou/EPHEMERAL-releases/releases
 - 要求：Android 7.0+（minSdk 24 / targetSdk 34）
 - 包名：`com.qiniao.ephemeral`
-- 1.0.2 SHA-256：`D239BD1C815A01DA2BE7D80C4388C4D9462FE502F8720A0A87CAA89AA9842853`
+- 1.0.3 SHA-256：`068904043F429F954DC20A215A22F70ADE4AD54027C6CC4568DA74E3B305B049`
 
 ## 安装
 
 1. 下载 APK；
 2. 允许「未知来源」安装（自签名包）；
 3. 首次启动按提示开启通知权限（Android 13+），否则收不到新消息提醒；
-4. 登录后即可使用（默认直接进入聊天页）。
+4. 首次启动会先读条测速（最多 3 秒）再进入聊天页，之后每小时/换网才复测。
 
 ## 更新说明
 
+- **1.0.3**：新增 Cloudflare 边缘节点测速选优（应用内加速）——启动先读条测速（硬上限 3 秒），进入后仅在换网与每小时静默复测；TCP → TLS/证书 → TTFB → 抖动四步探测，差距不大不换节点；本地 CONNECT 代理只接管本站域名，证书校验与 POST/WebSocket 不受影响，失败自动回退缓存或系统解析。
 - **1.0.2**：默认进入 `/chat`；修复文件选择器按单个 MIME 过滤导致聊天记录（.eimhistory）与附件文件选不中的问题（混合/自定义类型放开为 `*/*`，纯图片输入仍过滤图片）。
 - **1.0.1**：移除误触的下拉刷新，改为连接失败自动重试（退避 1.5s→20s，网络恢复立刻重试）；修复错误页被页面加载完成回调顶掉。
 - **1.0.0**：首个版本（WebView 套壳 + 原生通知桥接 + 后台保活 + blob 下载）。
 
 ## 说明
 
-- 每个平台的产物放在各自的 release tag 下（如 `android-v1.0.2`），后续版本追加新 tag，旧链接不会失效。
+- 每个平台的产物放在各自的 release tag 下（如 `android-v1.0.3`），后续版本追加新 tag，旧链接不会失效。
 - 安装前建议核对 SHA-256；有问题请到站点反馈。
