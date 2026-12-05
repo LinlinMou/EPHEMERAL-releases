@@ -10,13 +10,15 @@
 | Android | 1.0.2 | [qiniao-1.0.2.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.2/qiniao-1.0.2.apk) |
 | Android | 1.0.1 | [qiniao-1.0.1.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.1/qiniao-1.0.1.apk) |
 | Android | 1.0.0 | [qiniao-1.0.0.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.0/qiniao-1.0.0.apk) |
-| Windows | **1.0.0（最新）** | [qiniao-1.0.0-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-portable.exe)（免安装） · [qiniao-1.0.0-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-setup.exe)（安装版） |
+| Windows | **1.0.1（最新）** | [qiniao-1.0.1-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-portable.exe)（免安装） · [qiniao-1.0.1-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-setup.exe)（安装版） |
+| Windows | 1.0.0 | [qiniao-1.0.0-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-portable.exe)（免安装） · [qiniao-1.0.0-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-setup.exe)（安装版） | |
 
 - 发布页：https://github.com/LinlinMou/EPHEMERAL-releases/releases
 - 要求：Android 7.0+（minSdk 24 / targetSdk 34）
 - 包名：`com.qiniao.ephemeral`
 - 1.0.3 SHA-256：`068904043F429F954DC20A215A22F70ADE4AD54027C6CC4568DA74E3B305B049`
 - Windows：Windows 10 / 11 x64
+- Windows 1.0.1 SHA-256：portable `ED5A61F6DDFBF1A36EEB424E9433B6116B7BDB547714529946A74AC89EFD46B7`；setup `FAA4E9959AEE7716C6D43FC413D0863A352C5A965D36C22F491D94C97710E4C8`
 - Windows 1.0.0 SHA-256：portable `01396B4633CB7AEB4C40EF32B1877DB6B3F2A9E408FA3C8E79015DC32779B10E`；setup `3640031452BB414B5B32FD6909B2501D976DF0A7C90E0A30C95DAA1FF6120920`
 
 ## 安装
@@ -26,10 +28,11 @@
 3. 首次启动按提示开启通知权限（Android 13+），否则收不到新消息提醒；
 4. 首次启动会先读条测速（最多 3 秒）再进入聊天页，之后每小时/换网才复测。
 
-Windows：下载 portable 双击直接运行（每次启动需自解压，较慢）；或运行 setup 安装后从开始菜单/桌面启动（推荐，启动更快）。
+Windows：下载 portable 双击直接运行（每次启动需自解压，较慢）；或运行 setup 安装向导（许可协议 → 安装路径 → 完成页可选桌面快捷方式，含卸载器，推荐日常使用）。
 
 ## 更新说明
 
+- **Windows 1.0.1**：桥页（/bridge/{botId}）改为独立桥窗口，主窗口保持 /chat；修复桥页 beforeunload 导致无法关闭，改为主进程原生确认；桥窗口后台不节流心跳；安装包改为 assisted NSIS 向导（许可协议、安装路径、可选桌面快捷方式、卸载器）。
 - **Windows 1.0.0**：首个 Windows 桌面版。Electron 套壳 + Cloudflare 节点测速选优；启动独立测速页，全部节点测完后应用本地 CONNECT 代理并加载 /chat；托盘、首次关闭确认、Windows Toast、任务栏进度、窗口状态持久化。不改 hosts/DNS，不提权。
 - **1.0.3**：新增 Cloudflare 边缘节点测速选优（应用内加速）——启动先读条测速（硬上限 3 秒），进入后仅在换网与每小时静默复测；TCP → TLS/证书 → TTFB → 抖动四步探测，差距不大不换节点；本地 CONNECT 代理只接管本站域名，证书校验与 POST/WebSocket 不受影响，失败自动回退缓存或系统解析。
 - **1.0.2**：默认进入 `/chat`；修复文件选择器按单个 MIME 过滤导致聊天记录（.eimhistory）与附件文件选不中的问题（混合/自定义类型放开为 `*/*`，纯图片输入仍过滤图片）。
