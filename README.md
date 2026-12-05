@@ -10,11 +10,14 @@
 | Android | 1.0.2 | [qiniao-1.0.2.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.2/qiniao-1.0.2.apk) |
 | Android | 1.0.1 | [qiniao-1.0.1.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.1/qiniao-1.0.1.apk) |
 | Android | 1.0.0 | [qiniao-1.0.0.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.0/qiniao-1.0.0.apk) |
+| Windows | **1.0.0（最新）** | [qiniao-1.0.0-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-portable.exe)（免安装） · [qiniao-1.0.0-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-setup.exe)（安装版） |
 
 - 发布页：https://github.com/LinlinMou/EPHEMERAL-releases/releases
 - 要求：Android 7.0+（minSdk 24 / targetSdk 34）
 - 包名：`com.qiniao.ephemeral`
 - 1.0.3 SHA-256：`068904043F429F954DC20A215A22F70ADE4AD54027C6CC4568DA74E3B305B049`
+- Windows：Windows 10 / 11 x64
+- Windows 1.0.0 SHA-256：portable `01396B4633CB7AEB4C40EF32B1877DB6B3F2A9E408FA3C8E79015DC32779B10E`；setup `3640031452BB414B5B32FD6909B2501D976DF0A7C90E0A30C95DAA1FF6120920`
 
 ## 安装
 
@@ -23,8 +26,11 @@
 3. 首次启动按提示开启通知权限（Android 13+），否则收不到新消息提醒；
 4. 首次启动会先读条测速（最多 3 秒）再进入聊天页，之后每小时/换网才复测。
 
+Windows：下载 portable 双击直接运行（每次启动需自解压，较慢）；或运行 setup 安装后从开始菜单/桌面启动（推荐，启动更快）。
+
 ## 更新说明
 
+- **Windows 1.0.0**：首个 Windows 桌面版。Electron 套壳 + Cloudflare 节点测速选优；启动独立测速页，全部节点测完后应用本地 CONNECT 代理并加载 /chat；托盘、首次关闭确认、Windows Toast、任务栏进度、窗口状态持久化。不改 hosts/DNS，不提权。
 - **1.0.3**：新增 Cloudflare 边缘节点测速选优（应用内加速）——启动先读条测速（硬上限 3 秒），进入后仅在换网与每小时静默复测；TCP → TLS/证书 → TTFB → 抖动四步探测，差距不大不换节点；本地 CONNECT 代理只接管本站域名，证书校验与 POST/WebSocket 不受影响，失败自动回退缓存或系统解析。
 - **1.0.2**：默认进入 `/chat`；修复文件选择器按单个 MIME 过滤导致聊天记录（.eimhistory）与附件文件选不中的问题（混合/自定义类型放开为 `*/*`，纯图片输入仍过滤图片）。
 - **1.0.1**：移除误触的下拉刷新，改为连接失败自动重试（退避 1.5s→20s，网络恢复立刻重试）；修复错误页被页面加载完成回调顶掉。
