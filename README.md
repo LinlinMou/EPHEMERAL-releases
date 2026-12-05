@@ -11,7 +11,7 @@
 | Android | 1.0.1 | [qiniao-1.0.1.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.1/qiniao-1.0.1.apk) |
 | Android | 1.0.0 | [qiniao-1.0.0.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.0/qiniao-1.0.0.apk) |
 | Windows | **1.0.1（最新）** | [qiniao-1.0.1-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-portable.exe)（免安装） · [qiniao-1.0.1-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-setup.exe)（安装版） |
-| Windows | 1.0.0 | [qiniao-1.0.0-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-portable.exe)（免安装） · [qiniao-1.0.0-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-setup.exe)（安装版） | |
+| Windows | 1.0.0 | [qiniao-1.0.0-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-portable.exe)（免安装） · [qiniao-1.0.0-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-setup.exe)（安装版） |
 
 - 发布页：https://github.com/LinlinMou/EPHEMERAL-releases/releases
 - 要求：Android 7.0+（minSdk 24 / targetSdk 34）
