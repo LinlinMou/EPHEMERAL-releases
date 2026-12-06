@@ -14,6 +14,7 @@
 | Windows | 1.0.2 | [qiniao-1.0.2-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.2/qiniao-1.0.2-portable.exe)（免安装） · [qiniao-1.0.2-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.2/qiniao-1.0.2-setup.exe)（安装版） |
 | Windows | 1.0.1 | [qiniao-1.0.1-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-portable.exe)（免安装） · [qiniao-1.0.1-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-setup.exe)（安装版） |
 | Windows | 1.0.0 | [qiniao-1.0.0-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-portable.exe)（免安装） · [qiniao-1.0.0-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-setup.exe)（安装版） |
+| Linux | **1.0.3（最新）** | [qiniao-1.0.3-linux-x64.tar.gz](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.3/qiniao-1.0.3-linux-x64.tar.gz)（解压版） · [qiniao-1.0.3-linux-x64.deb](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.3/qiniao-1.0.3-linux-x64.deb)（Debian/Ubuntu） |
 
 - 发布页：https://github.com/LinlinMou/EPHEMERAL-releases/releases
 - 要求：Android 7.0+（minSdk 24 / targetSdk 34）
@@ -23,6 +24,8 @@
 - Windows 1.0.3 SHA-256：portable `80306F4FCF5B95B77327977FB73F251A97BE31EED38873D2000A4FA7B2E4BD44`；setup `0D59136E0A2CB8A2A685A8E2C8E6BB5CA731D3DD8298F34DCBD48AD49D6ADBCE`
 - Windows 1.0.2 SHA-256：portable `E6682247E198DDC51F7C1C2AA4359643ABC5A3F1FE2A49ADF9BD728D0B37ADB8`；setup `5A653FA76D84A18B2ECAB87A9599C53456E293B1C23317A552CDED44BF0912A6`
 - Windows 1.0.1 SHA-256：portable `ED5A61F6DDFBF1A36EEB424E9433B6116B7BDB547714529946A74AC89EFD46B7`；setup `45A8BEEEDB5090AC7FC19838F92B794301569CA0CCB2543C5C4628F9AF84805A`
+- Linux：x64 glibc 桌面发行版（X11 / Wayland）；tar.gz 解压即用，deb 适用于 Debian / Ubuntu
+- Linux 1.0.3 SHA-256：tar.gz `d73b37a5cb97e7312484bdc1af2f3e5e47a8b9b8551ce87319551c9bfdd2cac6`；deb `e8520494f9fe738332fde93c5806eb59e3683b2ceb8a3a234bccb2c49b329153`
 - Windows 1.0.0 SHA-256：portable `01396B4633CB7AEB4C40EF32B1877DB6B3F2A9E408FA3C8E79015DC32779B10E`；setup `3640031452BB414B5B32FD6909B2501D976DF0A7C90E0A30C95DAA1FF6120920`
 
 ## 安装
@@ -33,9 +36,11 @@
 4. 首次启动会先读条测速（最多 3 秒）再进入聊天页，之后每小时/换网才复测。
 
 Windows：下载 portable 双击直接运行（每次启动需自解压，较慢）；或运行 setup 安装向导（许可协议 → 安装路径 → 完成页可选桌面快捷方式，含卸载器，推荐日常使用）。
+Linux：tar.gz 解压后运行 `./qiniao`（可选 `./install-desktop.sh` 创建菜单入口）；Debian/Ubuntu 用 `sudo apt install ./qiniao-1.0.3-linux-x64.deb`。
 
 ## 更新说明
 
+- **Linux 1.0.3**：首个 Linux x64 套壳。与 Windows 1.0.3 同源，保留启动测速、应用内 Session 代理、托盘、独立桥窗口、系统通知与单实例；提供 tar.gz 与 deb，启动器自动处理 Chromium 沙箱。
 - **Windows 1.0.3**：修复关闭主窗口后托盘消失但进程仍在运行：app.quit 改为下一轮事件循环执行，托盘延后到 will-quit 销毁；保留 1.0.2 的高对比托盘图标、单实例唤醒、独立桥窗口与安装向导。
 - **Windows 1.0.2**：托盘图标改为 32×32 透明 PNG，修复深色任务栏不可见；第二次启动直接唤醒已有实例，不再初始化 Chromium 缓存/报错；沿用 1.0.1 的独立桥窗口与安装向导。
 - **Windows 1.0.1**：桥页（/bridge/{botId}）改为独立桥窗口，主窗口保持 /chat；修复桥页 beforeunload 导致无法关闭，改为主进程原生确认；桥窗口后台不节流心跳；安装包改为 assisted NSIS 向导（许可协议、安装路径、可选桌面快捷方式、卸载器）。
