@@ -10,7 +10,8 @@
 | Android | 1.0.2 | [qiniao-1.0.2.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.2/qiniao-1.0.2.apk) |
 | Android | 1.0.1 | [qiniao-1.0.1.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.1/qiniao-1.0.1.apk) |
 | Android | 1.0.0 | [qiniao-1.0.0.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.0/qiniao-1.0.0.apk) |
-| Windows | **1.0.2（最新）** | [qiniao-1.0.2-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.2/qiniao-1.0.2-portable.exe)（免安装） · [qiniao-1.0.2-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.2/qiniao-1.0.2-setup.exe)（安装版） |
+| Windows | **1.0.3（最新）** | [qiniao-1.0.3-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.3/qiniao-1.0.3-portable.exe)（免安装） · [qiniao-1.0.3-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.3/qiniao-1.0.3-setup.exe)（安装版） |
+| Windows | 1.0.2 | [qiniao-1.0.2-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.2/qiniao-1.0.2-portable.exe)（免安装） · [qiniao-1.0.2-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.2/qiniao-1.0.2-setup.exe)（安装版） |
 | Windows | 1.0.1 | [qiniao-1.0.1-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-portable.exe)（免安装） · [qiniao-1.0.1-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.1/qiniao-1.0.1-setup.exe)（安装版） |
 | Windows | 1.0.0 | [qiniao-1.0.0-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-portable.exe)（免安装） · [qiniao-1.0.0-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.0/qiniao-1.0.0-setup.exe)（安装版） |
 
@@ -19,6 +20,7 @@
 - 包名：`com.qiniao.ephemeral`
 - 1.0.3 SHA-256：`068904043F429F954DC20A215A22F70ADE4AD54027C6CC4568DA74E3B305B049`
 - Windows：Windows 10 / 11 x64
+- Windows 1.0.3 SHA-256：portable `80306F4FCF5B95B77327977FB73F251A97BE31EED38873D2000A4FA7B2E4BD44`；setup `0D59136E0A2CB8A2A685A8E2C8E6BB5CA731D3DD8298F34DCBD48AD49D6ADBCE`
 - Windows 1.0.2 SHA-256：portable `E6682247E198DDC51F7C1C2AA4359643ABC5A3F1FE2A49ADF9BD728D0B37ADB8`；setup `5A653FA76D84A18B2ECAB87A9599C53456E293B1C23317A552CDED44BF0912A6`
 - Windows 1.0.1 SHA-256：portable `ED5A61F6DDFBF1A36EEB424E9433B6116B7BDB547714529946A74AC89EFD46B7`；setup `45A8BEEEDB5090AC7FC19838F92B794301569CA0CCB2543C5C4628F9AF84805A`
 - Windows 1.0.0 SHA-256：portable `01396B4633CB7AEB4C40EF32B1877DB6B3F2A9E408FA3C8E79015DC32779B10E`；setup `3640031452BB414B5B32FD6909B2501D976DF0A7C90E0A30C95DAA1FF6120920`
@@ -34,6 +36,7 @@ Windows：下载 portable 双击直接运行（每次启动需自解压，较慢
 
 ## 更新说明
 
+- **Windows 1.0.3**：修复关闭主窗口后托盘消失但进程仍在运行：app.quit 改为下一轮事件循环执行，托盘延后到 will-quit 销毁；保留 1.0.2 的高对比托盘图标、单实例唤醒、独立桥窗口与安装向导。
 - **Windows 1.0.2**：托盘图标改为 32×32 透明 PNG，修复深色任务栏不可见；第二次启动直接唤醒已有实例，不再初始化 Chromium 缓存/报错；沿用 1.0.1 的独立桥窗口与安装向导。
 - **Windows 1.0.1**：桥页（/bridge/{botId}）改为独立桥窗口，主窗口保持 /chat；修复桥页 beforeunload 导致无法关闭，改为主进程原生确认；桥窗口后台不节流心跳；安装包改为 assisted NSIS 向导（许可协议、安装路径、可选桌面快捷方式、卸载器）。
 - **Windows 1.0.0**：首个 Windows 桌面版。Electron 套壳 + Cloudflare 节点测速选优；启动独立测速页，全部节点测完后应用本地 CONNECT 代理并加载 /chat；托盘、首次关闭确认、Windows Toast、任务栏进度、窗口状态持久化。不改 hosts/DNS，不提权。
