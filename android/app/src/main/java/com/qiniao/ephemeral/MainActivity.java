@@ -57,6 +57,10 @@ import androidx.webkit.WebViewFeature;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import org.mozilla.geckoview.GeckoRuntime;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoView;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -90,6 +94,9 @@ public class MainActivity extends Activity {
     private static final long BACK_INTERVAL_MS = 2000L;
 
     private WebView webView;
+    private GeckoView geckoView;
+    private GeckoRuntime geckoRuntime;
+    private GeckoSession geckoSession;
     private ProgressBar progressBar;
     private View errorPanel;
     private TextView errorDesc;
@@ -182,6 +189,7 @@ public class MainActivity extends Activity {
         bindViews();
         setUpAcceleration();
         setUpWebView();
+        setUpGeckoViewIfEmbedded();
         installDocumentStartBridge();
         setUpError();
         // Large asset downloads run off the startup path; an existing cache remains immediately usable.
@@ -208,6 +216,7 @@ public class MainActivity extends Activity {
 
     private void bindViews() {
         webView = findViewById(R.id.webview);
+        geckoView = findViewById(R.id.geckoview);
         progressBar = findViewById(R.id.progress);
         errorPanel = findViewById(R.id.error_panel);
         errorDesc = findViewById(R.id.error_desc);
@@ -357,6 +366,33 @@ public class MainActivity extends Activity {
         cookieManager.setAcceptThirdPartyCookies(webView, true);
 
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
+    }
+
+    private boolean isEmbeddedChannel() {
+        return "embedded".equals(BuildConfig.DISTRIBUTION_CHANNEL);
+    }
+
+    private void setUpGeckoViewIfEmbedded() {
+        if (!isEmbeddedChannel() || geckoView == null) return;
+        try {
+            geckoRuntime = GeckoRuntime.getDefault(this);
+            geckoSession = new GeckoSession();
+            geckoSession.open(geckoRuntime);
+            geckoView.setSession(geckoSession);
+            geckoView.setVisibility(View.VISIBLE);
+            if (webView != null) webView.setVisibility(View.GONE);
+            geckoSession.setProgressDelegate(new GeckoSession.ProgressDelegate() {
+                @Override public void onPageStart(GeckoSession session, String url) { onPageStarted(url); }
+                @Override public void onPageStop(GeckoSession session, boolean success) {
+                    if (success) onPageFinished(currentPageUrl()); else onMainFrameError(-1);
+                }
+                @Override public void onProgressChange(GeckoSession session, int progress) { updateProgress(progress); }
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "GeckoView initialization failed; using WebView", t);
+            if (geckoView != null) geckoView.setVisibility(View.GONE);
+            if (webView != null) webView.setVisibility(View.VISIBLE);
+        }
     }
 
     private void setUpError() {
