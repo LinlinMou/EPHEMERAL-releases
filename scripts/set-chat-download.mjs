@@ -2,6 +2,9 @@
 /**
  * 把聊天客户端发布清单写进站点配置 `site.download`（下载页 + 客户端自动更新都读它）。
  *
+ * 清单会累积历史版本：各平台取清单中最新的版本（不再取第一个命中的条目），
+ * 这样发布新版本后重跑脚本不会把下载页回退到旧版本。
+ *
  * 用法：
  *   node release/scripts/set-chat-download.mjs
  *   node release/scripts/set-chat-download.mjs --dry-run
@@ -25,15 +28,43 @@ const manifestPath = join(here, 'chat-release-manifest.json');
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
 const byName = new Map(manifest.map((item) => [item.name, item]));
 
-function detectVersion() {
-  for (const item of manifest) {
-    const match = /^qiniao-(\d+\.\d+\.\d+)-(win|linux|android)/.exec(item.name);
-    if (match) return match[1];
+/** 平台产物命名规则；每个平台都取清单里语义化版本最大的条目 */
+const PRODUCT_PATTERNS = {
+  windows: /^qiniao-(\d+\.\d+\.\d+)-(?:setup|portable)\.exe$/,
+  linux: /^qiniao-(\d+\.\d+\.\d+)-linux-x64\.(?:deb|tar\.gz)$/,
+  android: /^qiniao-(\d+\.\d+\.\d+)\.apk$/,
+  androidEmbedded: /^qiniao-embedded-(\d+\.\d+\.\d+)\.apk$/,
+};
+
+function compareVersion(a, b) {
+  const pa = String(a).split('.').map(Number);
+  const pb = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
   }
-  return '1.0.0';
+  return 0;
 }
+
+function latestVersion(product) {
+  const pattern = PRODUCT_PATTERNS[product];
+  let latest = '';
+  for (const item of manifest) {
+    const match = pattern.exec(item.name);
+    if (!match) continue;
+    if (!latest || compareVersion(match[1], latest) > 0) latest = match[1];
+  }
+  return latest;
+}
+
 const versionArgIndex = args.indexOf('--version');
-const version = versionArgIndex >= 0 ? args[versionArgIndex + 1] : detectVersion();
+const versionOverride = versionArgIndex >= 0 ? args[versionArgIndex + 1] : '';
+const versions = {
+  windows: versionOverride || latestVersion('windows'),
+  linux: versionOverride || latestVersion('linux'),
+  android: versionOverride || latestVersion('android'),
+  androidEmbedded: latestVersion('androidEmbedded'),
+};
 
 function pick(candidates) {
   for (const name of candidates) {
@@ -43,19 +74,20 @@ function pick(candidates) {
   return null;
 }
 
-const windows = pick([`qiniao-${version}-setup.exe`, `qiniao-${version}-portable.exe`]);
-const linux = pick([`qiniao-${version}-linux-x64.deb`, `qiniao-${version}-linux-x64.tar.gz`]);
-const android = pick([`qiniao-${version}.apk`]);
-const androidEmbedded = pick(['qiniao-embedded-1.0.0.apk']);
+const windows = pick([`qiniao-${versions.windows}-setup.exe`, `qiniao-${versions.windows}-portable.exe`]);
+const linux = pick([`qiniao-${versions.linux}-linux-x64.deb`, `qiniao-${versions.linux}-linux-x64.tar.gz`]);
+const android = pick([`qiniao-${versions.android}.apk`]);
+const androidEmbedded = pick([`qiniao-embedded-${versions.androidEmbedded}.apk`]);
 
 const links = [];
 if (windows) {
+  const kind = windows.name.endsWith('-portable.exe') ? '免安装版' : '安装版';
   links.push({
     platform: 'windows',
     label: 'Windows',
     url: windows.proxy,
-    note: `v${version} · 安装版 ${(windows.size / 1024 / 1024).toFixed(1)}MB`,
-    version,
+    note: `v${versions.windows} · ${kind} ${(windows.size / 1024 / 1024).toFixed(1)}MB`,
+    version: versions.windows,
     ...(forceUpdate ? { forceUpdate: true } : {}),
     sha256: windows.sha256.toLowerCase(),
     size: windows.size,
@@ -66,8 +98,8 @@ if (linux) {
     platform: 'linux',
     label: 'Linux',
     url: linux.proxy,
-    note: `v${version} · x64 ${linux.name.endsWith('.deb') ? 'deb' : 'tar.gz'}`,
-    version,
+    note: `v${versions.linux} · x64 ${linux.name.endsWith('.deb') ? 'deb' : 'tar.gz'}`,
+    version: versions.linux,
     ...(forceUpdate ? { forceUpdate: true } : {}),
     sha256: linux.sha256.toLowerCase(),
     size: linux.size,
@@ -76,10 +108,10 @@ if (linux) {
 if (android) {
   links.push({
     platform: 'android',
-    label: 'Android',
+    label: 'Android 系统 WebView 版',
     url: android.proxy,
-    note: `v${version} · Android 7.0+ · 系统 WebView 版`,
-    version,
+    note: `v${versions.android} · Android 7.0+`,
+    version: versions.android,
     ...(forceUpdate ? { forceUpdate: true } : {}),
     sha256: android.sha256.toLowerCase(),
     size: android.size,
@@ -90,8 +122,8 @@ if (androidEmbedded) {
     platform: 'android',
     label: 'Android 独立内嵌版',
     url: androidEmbedded.proxy,
-    note: 'v1.0.0 · 旧设备兼容内嵌版；保留 CF 隧道加速等功能',
-    version: '1.0.0',
+    note: `v${versions.androidEmbedded} · 内置 GeckoView 内核；兼容旧设备，保留 CF 加速`,
+    version: versions.androidEmbedded,
     ...(androidEmbedded.sha256 ? { sha256: androidEmbedded.sha256.toLowerCase() } : {}),
     ...(androidEmbedded.size ? { size: androidEmbedded.size } : {}),
   });
