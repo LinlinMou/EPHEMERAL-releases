@@ -86,7 +86,7 @@ if (windows) {
     platform: 'windows',
     label: 'Windows',
     url: windows.proxy,
-    note: `v${versions.windows} · ${kind} ${(windows.size / 1024 / 1024).toFixed(1)}MB`,
+    note: `v${versions.windows} · ${kind}`,
     version: versions.windows,
     ...(forceUpdate ? { forceUpdate: true } : {}),
     sha256: windows.sha256.toLowerCase(),
