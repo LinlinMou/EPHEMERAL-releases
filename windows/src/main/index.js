@@ -1091,7 +1091,7 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   // second-instance is emitted in the lock-holding process. Do not leave the
   // losing Electron process alive long enough to initialize default_app.asar.
-  app.quit();
+  app.exit(0);
 } else {
   app.on('second-instance', (_event, argv, workingDirectory) => {
     log('第二实例启动，唤醒已有实例', { argv, workingDirectory });

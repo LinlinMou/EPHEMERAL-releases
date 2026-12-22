@@ -1836,7 +1836,8 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-  // 第二实例：把深链参数留给首实例的 second-instance 事件，然后立即退出
+  // Exit synchronously so a parameter-less Electron launch cannot initialize
+  // default_app before the primary instance receives second-instance.
   app.exit(0);
 } else {
   app.on('second-instance', (_event, argv) => {
