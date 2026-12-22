@@ -1,0 +1,1118 @@
+/**
+ * 聊天页：私聊 / 群聊共用一套骨架，群聊多出头部状态、公告横幅与禁言状态。
+ *
+ * v75：右上角只保留一个「三个点」按钮，公告 / 成员 / 邀请 / 群设置 / 清空 / 退出 /
+ * 删除等操作都收进会话独立设置页（`views/chat-settings.js`）；这里只负责导航。
+ *
+ * 视图本身不 hold 消息数据：数据来自 store，写入由 actions 完成。
+ * 这样刷新、切会话、软刷新都只是「重放」，不会出现两份状态互相打架。
+ *
+ * 群聊的额外约束：
+ *   - 会话 id 就是群 id（peer.id === group.id），落 IndexedDB 时 peerId 也是群 id；
+ *   - 不能发言的三种情况（被禁言 / 全员禁言且我不是管理员 / 已退群）统一由
+ *     groups.js 的 sendState() 判定，输入区与提示条只读同一个结果；
+ *   - 已退群/被解散的群不从设备上删记录：保留会话，禁用输入，并在头部说明。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { api, avatarUrl, getToken, humanError } from '../api.js';
+import { avatar, avatarWithPresence } from '../components/avatar.js';
+import { attachPoke } from '../poke.js';
+import { createComposer } from '../components/composer.js';
+import { createMessageList } from '../components/message-list.js';
+import { openForwardDialog } from '../components/forward-dialog.js';
+import { openAddFriendDialog, openConfirmDialog } from '../components/dialog.js';
+import { openActionMenu } from '../components/action-menu.js';
+import {
+  openAnnouncementDialog,
+  openCreateGroupDialog,
+} from '../components/group-dialogs.js';
+import { messagesOf, store } from '../store.js';
+import {
+  customStatusText,
+  presenceIndicator,
+  presenceOf,
+  publicStateOf,
+  stateLabel,
+} from '../presence.js';
+import {
+  addPeer,
+  deleteConversation,
+  isBotTyping,
+  isPeerTyping,
+  refreshGroupMembers,
+  recallMessage,
+  retryMessage,
+  sendFile,
+  sendMidiVoice,
+  sendPoke,
+  sendText,
+  sendAudioAsVoiceFile,
+  sendCompressedAudioFile,
+  sendTyping,
+  sendVoice,
+  sendVoiceFile,
+} from '../actions.js';
+// 本地删除由 Lead 在 actions.js 提供（deleteLocalMessages）；用命名空间导入，
+// 这样在它合入之前也不会因为「缺命名导出」把整个模块图打挂（缺失时给 toast）。
+import * as actionsApi from '../actions.js';
+import { buildSingleForward } from '../forward.js';
+import {
+  canRecall,
+  groupOf,
+  isAdminRole,
+  isMuted,
+  memberCountText,
+  memberName,
+  roleLabel,
+  sendState,
+} from '../groups.js';
+import { chatSettingsPath, navigate, userPath } from '../router.js';
+import { toast } from '../toast.js';
+import { ANNOUNCEMENT_PEER_ID, createAnnouncementView } from '../components/announcement-panel.js';
+
+/**
+ * 群成员的展示名：服务端 `display_name` 已经是「群名片 > 昵称/用户名」，
+ * 优先用它；旧缓存字段不全时再按 card > nickname 兜底，最后交给 groups.memberName()
+ * 的降级文案（「成员 1234」）。**绝不把裸 UID 当名字显示**。
+ * @ 面板、头像 @、引用自动 @ 必须用同一个口径，否则发送后名字对不上。
+ */
+function memberDisplayName(member) {
+  const name = [member?.display_name, member?.card, member?.nickname]
+    .map((value) => (typeof value === 'string' ? value.trim() : ''))
+    .find((value) => value.length > 0);
+  return name ?? memberName(member);
+}
+
+/**
+ * @param {{ peerId?: string | null }} options
+ */
+export function createChatView(options = {}) {
+  const peerId = options.peerId ?? null;
+
+  /**
+   * 平台公告是**默认会话**，但不是本地 peer：它没有聊天记录、没有输入框，
+   * 数据来自服务端公告接口。所以在「找 peer」之前先分流，交给公告页自己渲染。
+   */
+  if (peerId === ANNOUNCEMENT_PEER_ID) {
+    return createAnnouncementView();
+  }
+
+  const peer = peerId ? store.state.peers.get(peerId) : null;
+
+  const root = el('section', { class: 'chat', 'aria-label': '聊天' });
+  const unsubscribers = [];
+  let composer = null;
+  let list = null;
+  let commandMembersRefreshRequested = false;
+  let netBar = null;
+  let noticeBar = null;
+  let lockBar = null;
+  let muteTimer = 0;
+  /**
+   * v83 软键盘贴底的状态。
+   * 必须在「空状态 / 会话不存在」这两个提前 return 之前初始化：那两个分支也会
+   * 走到 finish().destroy()，销毁函数会读写这些变量（否则命中 TDZ 直接抛错）。
+   */
+  let viewportHeight = window.innerHeight;
+  let keyboardOpen = false;
+  let pinTimer = 0;
+  let keyboardDestroyed = false;
+
+  /* -------------------------------- 空状态 -------------------------------- */
+
+  if (!peerId) {
+    root.append(
+      el(
+        'div',
+        { class: 'chat__empty' },
+        el('span', { class: 'chat__empty-mark' }, icon('leaf', { size: 26 })),
+        el('h2', { text: '选择一段对话' }),
+        el('p', {
+          text: '完整历史只在这台设备的 IndexedDB 里；服务端只保留最多 7 天的加密中转副本（换设备 / 重连时按会话补回最近 7 天），没有历史查询接口。私聊要先加好友。',
+        }),
+        el(
+          'div',
+          { style: { display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' } },
+          el(
+            'button',
+            { type: 'button', class: 'btn btn--primary', onClick: () => openNewPeer() },
+            icon('user-plus', { size: 15 }),
+            '添加好友',
+          ),
+          el(
+            'button',
+            { type: 'button', class: 'btn', onClick: () => openCreateGroupDialog() },
+            icon('users', { size: 15 }),
+            '新建群聊',
+          ),
+          el(
+            'button',
+            { type: 'button', class: 'btn', onClick: () => navigate('/settings') },
+            '设置',
+          ),
+        ),
+      ),
+    );
+    return finish(root);
+  }
+
+  if (!peer) {
+    root.append(
+      el(
+        'div',
+        { class: 'chat__empty' },
+        el('span', { class: 'chat__empty-mark' }, icon('circle-dashed', { size: 24 })),
+        el('h2', { text: '会话不在本地' }),
+        el('p', { text: '这个 ID 没有对应的本地会话。可能是链接过期，或本地数据已被清理。' }),
+        el(
+          'button',
+          { type: 'button', class: 'btn', onClick: () => navigate('/chat') },
+          '返回会话列表',
+        ),
+      ),
+    );
+    return finish(root);
+  }
+
+  const isGroup = peer.kind === 'group';
+  const isSystem = peer.kind === 'system';
+
+  /* --------------------------------- 头部 --------------------------------- */
+
+  const stateIcon = el('span', { class: 'chat__peer-state-icon' });
+  const stateText = el('span', { class: 'chat__peer-state-text', text: '' });
+  const customChip = el('span', { class: 'chat__custom', hidden: true });
+  const nameEl = el('span', { class: 'chat__peer-name' });
+  const actionsEl = el('div', { class: 'chat__actions' });
+
+  const headerAvatar = avatarWithPresence({
+    name: peer.name,
+    seed: peer.id,
+    kind: peer.kind,
+    size: 'md',
+    ...(peer.kind === 'bot' ? { showBadge: peer.badgeHidden !== true } : {}),
+    state: isSystem || isGroup ? null : publicStateOf(store.state.presence, peer.id),
+    ...(isGroup
+      ? peer.group?.avatar_updated_at
+        ? { src: avatarUrl('group', peer.id, peer.group.avatar_updated_at) }
+        : {}
+      : (peer.kind === 'user' || peer.kind === 'bot') && peer.avatarUpdatedAt
+        ? { src: avatarUrl(peer.kind === 'bot' ? 'bot' : 'user', peer.id, peer.avatarUpdatedAt) }
+        : {}),
+  });
+  if (!isGroup && !isSystem) {
+    headerAvatar.dataset.pokeId = peer.id;
+    attachPoke(headerAvatar, {
+      targetId: peer.id,
+      name: peer.name,
+      selfId: store.state.session?.user?.id ?? null,
+      onPoke: sendPoke,
+    });
+    // v75：单击头像进入独立用户主页；延迟 260ms 让双击戳一戳先成立
+    let headerClickTimer = 0;
+    headerAvatar.addEventListener('click', () => {
+      window.clearTimeout(headerClickTimer);
+      headerClickTimer = window.setTimeout(() => navigate(userPath(peer.id)), 260);
+    });
+    headerAvatar.addEventListener('dblclick', () => window.clearTimeout(headerClickTimer));
+  }
+
+  /** 群头像/对方头像版本变化时就地换图（不重建整个头部，保留 poke 绑定） */
+  function renderHeaderAvatar() {
+    const next = avatar({
+      name: peer.name,
+      seed: peer.id,
+      kind: peer.kind,
+      size: 'md',
+      ...(peer.kind === 'bot' ? { showBadge: peer.badgeHidden !== true } : {}),
+      ...(isGroup
+        ? peer.group?.avatar_updated_at
+          ? { src: avatarUrl('group', peer.id, peer.group.avatar_updated_at) }
+          : {}
+        : (peer.kind === 'user' || peer.kind === 'bot') && peer.avatarUpdatedAt
+          ? { src: avatarUrl(peer.kind === 'bot' ? 'bot' : 'user', peer.id, peer.avatarUpdatedAt) }
+          : {}),
+    });
+    headerAvatar.querySelector('.avatar')?.replaceWith(next);
+  }
+
+  /** 群头部的一句话副标题：成员数 · 我的身份（全员禁言时补一句） */
+  function groupSubtitle() {
+    const group = groupOf(peer);
+    const parts = [memberCountText(peer)];
+    if (group) {
+      parts.push(`我是${roleLabel(group.my_role)}`);
+      if (isMuted(group.my_muted_until)) parts.push('已被禁言');
+      else if (group.muted_all) parts.push('全员禁言中');
+    }
+    if (peer.left) parts.push('已退出');
+    if (isPeerTyping(peer.ck ?? peer.id)) parts.push('对方正在输入...');
+    return parts.join(' · ');
+  }
+
+  const header = el(
+    'header',
+    { class: 'chat__header' },
+    /**
+     * v78：「菜单 / 打开抽屉」改成「返回会话列表」。
+     *
+     * 手机端 /chat 本身就是会话列表页，会话页没有底栏，必须有一个明确的退路；
+     * 这里用左箭头（QQ 手机端聊天的左上角返回），点击回 /chat，而不是再从会话上
+     * 滑出抽屉——抽屉会把「列表」变成覆盖层，返回语义不成立。
+     * 桌面端这条按钮由 CSS 隐藏（会话列表一直在左边，不需要返回）。
+     */
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--icon chat__menu chat__back',
+        title: '返回会话列表',
+        'aria-label': '返回会话列表',
+        onClick: () => navigate('/chat'),
+      },
+      icon('chevron-left', { size: 20 }),
+    ),
+    headerAvatar,
+    el(
+      'div',
+      { class: 'chat__peer-text' },
+      nameEl,
+      el('div', { class: 'chat__peer-state' }, stateIcon, stateText, customChip),
+    ),
+    actionsEl,
+  );
+
+  function renderHeader() {
+    if (isGroup) {
+      const group = groupOf(peer);
+      // replaceChildren 不过滤 null：群主/管理员图标、已退出徽标都可能为空
+      nameEl.replaceChildren(
+        ...[
+          el('span', { class: 'truncate', text: peer.name }),
+          group?.official === true
+            ? el('span', { class: 'badge badge--accent chat__official', title: '平台官方群（不可解散）' }, '官方')
+            : null,
+          group
+            ? el(
+                'span',
+                {
+                  class: `badge${group.my_role === 'owner' ? ' badge--accent' : ''} chat__role`,
+                  title: `你在这个群里的身份：${roleLabel(group.my_role)}`,
+                },
+                group.my_role === 'owner'
+                  ? icon('crown', { size: 10 })
+                  : group.my_role === 'admin'
+                    ? icon('shield', { size: 10 })
+                    : null,
+                roleLabel(group.my_role),
+              )
+            : null,
+          peer.left ? el('span', { class: 'badge badge--danger', text: '已退出' }) : null,
+        ].filter(Boolean),
+      );
+      stateIcon.replaceChildren(icon('users', { size: 12 }));
+      stateText.textContent = groupSubtitle();
+      customChip.hidden = true;
+      return;
+    }
+
+    const state = isSystem ? 'online' : publicStateOf(store.state.presence, peer.id);
+    const view = presenceOf(store.state.presence, peer.id);
+    const custom = isSystem ? '' : customStatusText(view);
+
+    nameEl.replaceChildren(
+      ...[
+        el('span', { class: 'truncate', text: peer.name }),
+        peer.kind === 'bot' && peer.badgeHidden !== true
+          ? el('span', { class: 'badge badge--accent' }, icon('bot', { size: 11 }), 'Bot')
+          : null,
+      ].filter(Boolean),
+    );
+
+    stateIcon.replaceChildren(presenceIndicator(state, 12));
+    const typing = peer.kind === 'bot' && isBotTyping(peer.id);
+    const incomingTyping = isPeerTyping(peer.ck ?? peer.id);
+    stateText.textContent = isSystem
+      ? '仅本机'
+      : incomingTyping
+        ? '对方正在输入...'
+        : typing
+          ? '正在回复…'
+          : stateLabel(state);
+
+    customChip.hidden = !custom;
+    customChip.textContent = custom;
+    customChip.title = custom;
+  }
+
+  /**
+   * 聊天页右上角只保留一个「三个点」按钮（v75）。
+   *
+   * 群公告 / 群成员面板 / 邀请 / 群设置 / 清空本地记录 / 退出解散 / 删除会话
+   * 全部收进会话独立设置页（`views/chat-settings.js`，由 F2 实现）。
+   * 路径统一走 router.js#chatSettingsPath，避免两处各拼一份（群聊要带 /chat/group 前缀）。
+   */
+  function renderActions() {
+    actionsEl.replaceChildren(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--icon chat__settings',
+          title: '会话设置',
+          'aria-label': '会话设置',
+          onClick: () => navigate(chatSettingsPath(peer.id, peer.kind)),
+        },
+        icon('more-horizontal', { size: 18 }),
+      ),
+    );
+  }
+
+  function isGroupEditor() {
+    const role = groupOf(peer)?.my_role;
+    return role === 'owner' || role === 'admin';
+  }
+
+  /* -------------------------------- 公告横幅 ------------------------------- */
+
+  noticeBar = el('div', { class: 'chat__notice', hidden: true });
+  let noticeDismissed = false;
+
+  function renderNotice() {
+    const group = groupOf(peer);
+    const text = group?.announcement ?? '';
+    if (!isGroup || !text || noticeDismissed) {
+      noticeBar.hidden = true;
+      return;
+    }
+    noticeBar.hidden = false;
+    noticeBar.replaceChildren(
+      el('span', { class: 'chat__notice-icon' }, icon('megaphone', { size: 14 })),
+      el('span', { class: 'chat__notice-text', text, title: text }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm chat__notice-more',
+          onClick: () => openAnnouncementDialog({ groupId: peer.id, group, canEdit: isGroupEditor() }),
+        },
+        '详情',
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--icon chat__notice-close',
+          title: '收起公告',
+          'aria-label': '收起公告',
+          onClick: () => {
+            noticeDismissed = true;
+            renderNotice();
+          },
+        },
+        icon('x', { size: 14 }),
+      ),
+    );
+  }
+
+  /* -------------------------------- 消息区 -------------------------------- */
+
+  list = createMessageList({
+    onRetry: (clientMsgId) => retryMessage(clientMsgId),
+    onRecall: (message) => confirmRecall(message),
+    /**
+     * 引用（v28）：右键消息的「引用」与气泡左滑都从这里进输入区。
+     * `mention` 由消息流算好（只有群聊、且不是自己发的消息才有），
+     * 「要不要真的自动 @」由 composer 按本机偏好再判一次。
+     */
+    onQuote: (request) => {
+      composer?.setReply(request?.reply ?? null, request?.mention ?? null);
+      composer?.focus?.();
+    },
+    /** 头像右键「@ 张三」/ 手机长按头像：往输入框追加 `@名字 ` */
+    onMention: (member) => {
+      composer?.appendMention(member);
+      composer?.focus?.();
+    },
+    /**
+     * 转发（v70）：单条「转发」复制一条等价消息。
+     * 「合并转发」在 v75 改成先进入多选（mergeOnly），不再直接打开目标选择。
+     */
+    onForward: (message) => {
+      forwardMessage(message);
+    },
+    /**
+     * 「多选」/「合并转发」入口：
+     *   - 普通「多选」→ 工具条提供「执行操作」（合并转发 / 撤回 / 删除）；
+     *   - 右键「合并转发」→ mergeOnly，工具条只保留「合并转发」。
+     */
+    onEnterSelect: (message, enterOptions) => {
+      enterSelection(message, enterOptions);
+    },
+    /** 右键/长按「删除（本地）」：只删本机记录，不补发、不影响对方 */
+    onDeleteLocal: (message) => {
+      confirmDeleteLocal([message]);
+    },
+    /** 选中集合变化 → 刷新输入区上方那条工具条 */
+    onSelectionChange: (selectedIds) => {
+      renderSelectionBar(selectedIds);
+    },
+  });
+  list.setPeer(peer);
+
+  function confirmRecall(message) {
+    const group = groupOf(peer);
+    const role = group?.my_role;
+    const desc = !group || !isAdminRole(role)
+      ? '撤回后对方/群成员会看到「撤回了一条消息」的占位。2 分钟内的消息才能撤回。'
+      : role === 'owner'
+        ? '撤回后群成员会看到「撤回了一条消息」的占位。群主撤回群内消息不限时。'
+        : '撤回后群成员会看到「撤回了一条消息」的占位。管理员可撤回群内除群主外的消息，不限时。';
+    openConfirmDialog({
+      title: '撤回这条消息',
+      desc,
+      confirmText: '撤回',
+      danger: false,
+      onConfirm: async () => {
+        await recallMessage(peer.ck ?? peer.id, message);
+      },
+    });
+  }
+
+  netBar = el('div', { class: 'net-bar', hidden: true });
+  lockBar = el('div', { class: 'chat__lock', hidden: true });
+  /**
+   * 多选工具条（v70）：放在消息区与输入区之间。
+   * 为什么放在 .chat__body 内部而不是盖在输入框上：它是「这次转发的上下文」，
+   * 让输入区整体上移更符合直觉，也不会挡住正在打的草稿。
+   */
+  const selectBar = el('div', { class: 'chat__selectbar', hidden: true, role: 'region', 'aria-label': '多选操作' });
+  const body = el('div', { class: 'chat__body' }, netBar, noticeBar, list.element, lockBar, selectBar);
+
+  /* ------------------------------- 转发 / 多选 ------------------------------ */
+
+  /**
+   * 转发里显示的发送者名字。
+   *
+   * 口径：自己发的写账号名；群聊优先「当前群名片」（成员改名后转发出去的名字才是新的），
+   * 拿不到成员资料时才退回消息上的快照（senderCard / senderName），私聊写会话名。
+   */
+  function forwardSenderNameOf(message) {
+    if (message?.direction === 'out') return store.state.session?.user?.username ?? '我';
+    if (isGroup) {
+      const member = (peer.members ?? []).find(
+        (item) => String(item?.user_id ?? '') === String(message?.from ?? ''),
+      );
+      const current = memberDisplayName(member);
+      if (current) return current;
+    }
+    if (message?.senderCard) return message.senderCard;
+    if (message?.senderName) return message.senderName;
+    return peer.name || (isGroup ? '成员' : '对方');
+  }
+
+  /** 消息的排序时间：服务端确认时间优先（与消息流、store 的排序口径一致） */
+  function forwardOrderAt(message) {
+    const server = Number(message?.serverCreatedAt);
+    if (Number.isFinite(server) && server > 0) return server;
+    const at = Number(message?.createdAt);
+    return Number.isFinite(at) ? at : 0;
+  }
+
+  function currentConvKey() {
+    return peer.ck ?? peer.id;
+  }
+
+  /**
+   * 本次多选是否只允许「合并转发」（右键/长按「合并转发」进入的那种）。
+   * 普通「多选」为 false，工具条显示「执行操作」。
+   */
+  let selectionMergeOnly = false;
+
+  /**
+   * 单条「转发」：复制一条等价消息（v70）。
+   * 合并转发不再走这里 —— v75 起先从菜单进入多选，再由工具条处理。
+   *
+   * @param {object} message
+   */
+  function forwardMessage(message) {
+    const built = buildSingleForward(message, { name: forwardSenderNameOf(message) });
+    if (!built.ok) {
+      // 红包、系统提示、未 ACK 的本地消息等：说明原因而不是静默失败
+      toast(built.reason, { tone: 'warn' });
+      return;
+    }
+    openForwardDialog({
+      envelope: built.envelope,
+      mode: 'single',
+      sourcePeerId: currentConvKey(),
+    });
+  }
+
+  /**
+   * 进入多选。
+   *
+   * @param {object} [message] 从菜单进来时顺手勾上的那一条
+   * @param {{ mergeOnly?: boolean }} [enterOptions]
+   *   mergeOnly = true 表示这次多选是「合并转发」触发的，工具条只保留「合并转发」。
+   */
+  function enterSelection(message, enterOptions = {}) {
+    selectionMergeOnly = enterOptions?.mergeOnly === true;
+    list.setSelectionMode(true);
+    // 从菜单进来时把当前这条顺手选中：用户点「多选/合并转发」就是想从这条开始勾
+    if (message?.id) list.setSelected([String(message.id)]);
+  }
+
+  function exitSelection() {
+    selectionMergeOnly = false;
+    list.setSelectionMode(false);
+  }
+
+  /** 选中 id → 本会话里的消息对象（按 store 当前数据取，撤回后自动消失） */
+  function selectedMessages(selectedIds) {
+    const ids = new Set((Array.isArray(selectedIds) ? selectedIds : []).map((id) => String(id)));
+    return (messagesOf(currentConvKey()) ?? []).filter((item) => ids.has(String(item.id)));
+  }
+
+  /**
+   * 删除本地消息（v75）。接口由 Lead 在 actions.js 导出：
+   *   `deleteLocalMessages(peerId, ids) -> Promise<void>`
+   * 用命名空间导入是为了接口尚未合入时也能正常加载页面（缺函数时给 toast）。
+   */
+  async function deleteLocalByIds(ids) {
+    const fn = actionsApi.deleteLocalMessages;
+    if (typeof fn !== 'function') {
+      toast('本地删除接口尚未就绪，请稍后再试', { tone: 'warn', title: '暂不可用' });
+      return false;
+    }
+    try {
+      await fn(currentConvKey(), ids);
+      return true;
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '删除失败' });
+      return false;
+    }
+  }
+
+  /** 删除确认（单条右键与多选「删除（本地）」共用） */
+  function confirmDeleteLocal(messages) {
+    const ids = (Array.isArray(messages) ? messages : [])
+      .map((message) => String(message?.id ?? ''))
+      .filter((id) => id && !id.startsWith('local:'));
+    if (ids.length === 0) {
+      toast('没有可删除的消息', { tone: 'warn' });
+      return;
+    }
+    openConfirmDialog({
+      title: '删除本地记录',
+      desc: '只删除这台设备上的消息：不会撤回、不影响对方，也不会再从云端补收回来。',
+      confirmText: '删除',
+      danger: true,
+      onConfirm: async () => {
+        const ok = await deleteLocalByIds(ids);
+        if (ok) exitSelection();
+      },
+    });
+  }
+
+  /**
+   * 多选「撤回」：只对可撤回的消息逐条调用 recallMessage，不可撤回的跳过并在结果里汇总。
+   * 无论成功失败，提交完都退出多选（符合 v75 约定）。
+   */
+  function recallSelected(selectedIds) {
+    const chosen = selectedMessages(selectedIds);
+    const meId = store.state.session?.user?.id ?? null;
+    const recallable = chosen.filter((message) => canRecall(message, peer, meId));
+    const skipped = chosen.length - recallable.length;
+    if (recallable.length === 0) {
+      toast(
+        chosen.length > 0 ? `选中的 ${chosen.length} 条都不能撤回` : '没有可撤回的消息',
+        { tone: 'warn' },
+      );
+      return;
+    }
+    const group = groupOf(peer);
+    const desc = !group || !isAdminRole(group.my_role)
+      ? '撤回后对方/群成员会看到「撤回了一条消息」的占位。2 分钟内的消息才能撤回。'
+      : group.my_role === 'owner'
+        ? '撤回后群成员会看到「撤回了一条消息」的占位。群主撤回群内消息不限时。'
+        : '撤回后群成员会看到「撤回了一条消息」的占位。管理员可撤回群内除群主外的消息，不限时。';
+    openConfirmDialog({
+      title: `撤回选中的 ${recallable.length} 条消息`,
+      desc: skipped > 0 ? `${desc}另有 ${skipped} 条不可撤回，会跳过。` : desc,
+      confirmText: '撤回',
+      danger: false,
+      onConfirm: async () => {
+        let ok = 0;
+        let failed = 0;
+        for (const message of recallable) {
+          try {
+            await recallMessage(currentConvKey(), message);
+            ok += 1;
+          } catch {
+            failed += 1;
+          }
+        }
+        exitSelection();
+        if (failed > 0) {
+          toast(`已提交 ${ok} 条撤回，${failed} 条失败`, { tone: 'warn', title: '撤回' });
+        } else {
+          toast(
+            `已提交 ${ok} 条撤回${skipped > 0 ? `，${skipped} 条不可撤回已跳过` : ''}`,
+            { tone: 'ok', title: '撤回' },
+          );
+        }
+      },
+    });
+  }
+
+  /** 选中的消息按时间顺序压成一份聊天记录 */
+  function mergeSelected(selectedIds) {
+    const chosen = selectedMessages(selectedIds).sort(
+      (a, b) => forwardOrderAt(a) - forwardOrderAt(b),
+    );
+    if (chosen.length === 0) {
+      toast('先勾选要转发的消息', { tone: 'warn' });
+      return;
+    }
+    openForwardDialog({
+      messages: chosen,
+      mode: 'merge',
+      sourcePeerId: currentConvKey(),
+      source: peer.name,
+      nameOf: (item) => forwardSenderNameOf(item),
+      // 发送成功才退出多选：失败时保留勾选，用户可以直接换一个目标重试
+      onSent: () => exitSelection(),
+    });
+  }
+
+  /**
+   * 多选工具条（v75）：
+   *   - 普通多选：已选 N 条 / 取消 / **执行操作**（合并转发 / 撤回 / 删除（本地））；
+   *   - 从「合并转发」进入（mergeOnly）：只剩「合并转发」。
+   */
+  function renderSelectionBar(selectedIds) {
+    const count = Array.isArray(selectedIds) ? selectedIds.length : 0;
+    const selecting = list.isSelectionMode();
+    selectBar.hidden = !selecting;
+    root.classList.toggle('chat--selecting', selecting);
+    if (!selecting) {
+      selectBar.replaceChildren();
+      return;
+    }
+
+    const mergeOnly = selectionMergeOnly;
+    selectBar.setAttribute('aria-label', mergeOnly ? '多选合并转发' : '多选操作');
+    const goButton = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm btn--primary chat__selectbar-go',
+        disabled: count === 0,
+        text: mergeOnly ? '合并转发' : '执行操作',
+        onClick: (event) => {
+          if (mergeOnly) {
+            mergeSelected(selectedIds);
+            return;
+          }
+          openActionMenu({
+            anchor: event.currentTarget,
+            title: '执行操作',
+            items: [
+              {
+                label: '合并转发',
+                iconName: 'message-square',
+                onSelect: () => mergeSelected(selectedIds),
+              },
+              {
+                label: '撤回',
+                iconName: 'rotate-ccw',
+                onSelect: () => recallSelected(selectedIds),
+              },
+              {
+                label: '删除（本地）',
+                iconName: 'trash-2',
+                danger: true,
+                onSelect: () => confirmDeleteLocal(selectedMessages(selectedIds)),
+              },
+            ],
+          });
+        },
+      },
+    );
+
+    selectBar.replaceChildren(
+      el('span', { class: 'chat__selectbar-count', text: `已选 ${count} 条` }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--sm btn--ghost chat__selectbar-cancel',
+          onClick: () => exitSelection(),
+        },
+        '取消',
+      ),
+      goButton,
+    );
+  }
+
+  function renderNetBar() {
+    const connection = store.state.connection;
+    const pulling = store.state.sync.pulling;
+
+    if (pulling) {
+      netBar.hidden = false;
+      netBar.dataset.tone = 'info';
+      netBar.replaceChildren(
+        el('span', { class: 'btn__spin' }, icon('loader-circle', { size: 14 })),
+        el('span', { text: '正在同步离线消息…' }),
+      );
+      return;
+    }
+
+    if (connection === 'online' || connection === 'idle') {
+      netBar.hidden = true;
+      return;
+    }
+
+    netBar.hidden = false;
+    if (connection === 'offline') {
+      netBar.dataset.tone = 'danger';
+      netBar.replaceChildren(icon('wifi-off', { size: 14 }), el('span', { text: '网络已断开，消息会先存本机' }));
+    } else if (connection === 'blocked') {
+      netBar.dataset.tone = 'danger';
+      netBar.replaceChildren(icon('triangle-alert', { size: 14 }), el('span', { text: '连接被服务端拒绝' }));
+    } else {
+      netBar.dataset.tone = 'warn';
+      netBar.replaceChildren(
+        el('span', { class: 'btn__spin' }, icon('loader-circle', { size: 14 })),
+        el('span', { text: '连接中断，正在重试…' }),
+      );
+    }
+  }
+
+  /* -------------------------------- 输入区 --------------------------------- */
+
+  composer = createComposer({
+    // reply 是输入区引用条的目标：必须原样透传，否则 reply_to 永远出不了网
+    onSend: (text, mentions, reply) => sendText(text, mentions, reply),
+    /**
+     * 「正在输入」：输入区只报开始/停止，节流（4 秒）与帧格式在 actions.sendTyping。
+     * 群聊带 group_id、私聊带 peer_id；收件人（群成员 / 对端 / 会话里的 Bot）由服务端决定，
+     * 客户端不做「对方是不是 Bot」的判断。系统会话没有可通知的对象，直接跳过。
+     */
+    onTyping: (active) => {
+      if (isSystem) return;
+      sendTyping({ ...(isGroup ? { groupId: peer.id } : { peerId: peer.id }), active });
+    },
+    onSendFile: (file, options) => {
+      void sendFile(file, options);
+    },
+    onSendVoice: (clip, reply) => {
+      void sendVoice(clip, reply);
+    },
+    // 音频文件「语音条（压缩）」：先问服务器有没有压好的同一份，命中就直接发
+    onCompressAudio: (file, control, reply, peer) => sendAudioAsVoiceFile(file, control, reply, peer),
+    onCompressAudioFile: (file, control, reply, peer) => sendCompressedAudioFile(file, control, reply, peer),
+    // 音频文件「语音条（原音质）」：原样上传，不压缩、不截断
+    onSendVoiceFile: (file, reply, peer) => {
+      void sendVoiceFile(file, reply, peer);
+    },
+    // MIDI：合成方案（FluidR3 Mono GM 音色库 / 内置轻量合成器）由 actions.js 决定
+    // peer 是「选文件那一刻」的会话：合成可能几十秒，期间切会话不该改变去哪
+    onSendMidiVoice: (file, reply, mode, peer) => {
+      void sendMidiVoice(file, reply, mode, peer);
+    },
+  });
+  composer.setPeer(peer.ck ?? peer.id);
+
+  /**
+   * 群聊 @ 面板的候选：群成员（展示名 = 群名片优先，没有名片才用昵称/用户名）+ 全体成员。
+   * 数据来自本地 peer.members（group.members 帧/HTTP 拉取后落库），
+   * 打开面板时按需拉一次最新的，失败就用手上这份。
+   *
+   * 候选里同时带 `id`（UID）：允许重名之后面板显示名字、实际插入 `@<UID>`，
+   * 发送前才换回展示名（见 composer 与 actions.normalizeMentions）。
+   */
+  if (isGroup) {
+    composer.setMentionSource(() => {
+      if (!peer.members || peer.members.length === 0) void refreshGroupMembers(peer.id);
+      const selfId = store.state.session?.user?.id ?? null;
+      const list = [{ id: 'all', name: '全体成员', kind: 'all' }];
+      for (const member of peer.members ?? []) {
+        const id = String(member?.user_id ?? '');
+        // 平台 Bot（官方客服 10000）与人类同形，统一走 5–20 位十进制
+        if (!/^\d{5,20}$/.test(id)) continue;
+        const name = memberDisplayName(member);
+        if (!name) continue;
+        list.push({
+          id,
+          name,
+          kind: member.kind === 'bot' ? 'bot' : 'user',
+          ...(id === selfId ? { self: true } : {}),
+        });
+      }
+      return list;
+    });
+  } else {
+    composer.setMentionSource(null);
+  }
+
+  composer.setCommandSource(
+    () => {
+      if (isSystem) return [];
+      const bots = new Map();
+      if (isGroup) {
+        if ((!peer.members || peer.members.length === 0) && !commandMembersRefreshRequested) {
+          commandMembersRefreshRequested = true;
+          void refreshGroupMembers(peer.id).then(() => composer?.refreshCommandSuggestions());
+        }
+        for (const member of peer.members ?? []) {
+          const id = String(member?.user_id ?? '');
+          if (member?.kind !== 'bot' || !/^\d{5,20}$/.test(id)) continue;
+          bots.set(id, { id, name: memberDisplayName(member), kind: 'bot' });
+        }
+      } else if (peer.kind === 'bot') {
+        bots.set(String(peer.id), { id: String(peer.id), name: peer.name, kind: 'bot' });
+      } else {
+        for (const candidate of store.state.peers.values()) {
+          if (candidate?.kind === 'bot') {
+            bots.set(String(candidate.id), { id: String(candidate.id), name: candidate.name, kind: 'bot' });
+          }
+        }
+      }
+      return [...bots.values()];
+    },
+    (bot) => api.botCommands(getToken(), bot.id),
+  );
+
+  /** 输入区禁用状态 + 原因条：群聊的三种「不能发言」与私聊的「还没加好友」都在这里收口 */
+  function renderSendState() {
+    const state = sendState(peer);
+    composer.setEnabled(!state.blocked, state.placeholder);
+
+    // 私聊被拦只有一个原因：还不是好友（v13）。给出「添加好友」入口，而不是让用户干瞪眼。
+    const notFriend = !isGroup && !isSystem && state.blocked;
+    if ((isGroup || notFriend) && state.blocked) {
+      lockBar.hidden = false;
+      // replaceChildren 不过滤 null，这里显式过滤，避免多出一个 "null" 文本节点
+      lockBar.replaceChildren(
+        ...[
+          icon(notFriend ? 'user-plus' : peer.left ? 'log-out' : 'volume-x', { size: 14 }),
+          el('span', { text: state.reason }),
+          notFriend
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn--sm btn--primary',
+                  onClick: () => openAddFriendDialog({ initialTarget: peer.id }),
+                },
+                '添加好友',
+              )
+            : null,
+          isGroup && peer.left
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn--sm btn--ghost',
+                  onClick: () => openConfirmDialog({
+                    title: '删除此会话',
+                    desc: '从会话列表隐藏并清空这台设备上的群聊记录，不影响其他成员，也不会退出群聊。',
+                    confirmText: '删除',
+                    onConfirm: async () => {
+                      await deleteConversation(peer.ck ?? peer.id);
+                    },
+                  }),
+                },
+                '删除此会话',
+              )
+            : null,
+        ].filter(Boolean),
+      );
+    } else {
+      lockBar.hidden = true;
+    }
+  }
+
+  root.append(header, body, composer.element);
+  // 挂载之后再量一次输入框高度：多行草稿的 scrollHeight 只有在布局完成后才准
+  composer.refreshLayout?.();
+
+  /* --------------------------- 软键盘贴底（v83） --------------------------- */
+
+  /**
+   * 用户原话（v83）：「唤醒手机端输入法后在部分情况下消息列表不会跟着往上走，
+   * 推荐全部情况下都往上移」。
+   *
+   * 三条触发路径，共同点只有一个：**焦点在输入区**才动列表，桌面普通 resize、
+   * 滚轮翻历史都不强拉到底：
+   *   1) `app:keyboard`（main.js 的 visualViewport 监听，iOS 主路径）：
+   *      键盘开 → 无条件贴底（用户正在看历史也拉回来，这是需求）；
+   *      键盘关 → 只在「关之前已在底部」时贴底，用户翻历史时不打断。
+   *   2) `window.resize`（Android resizes-content / 模拟器直接改布局视口）：
+   *      高度**明显变小**（≥100px，排除地址栏伸缩）且焦点在输入区 → 贴底。
+   *   3) 切会话/销毁：直接移除监听，避免把上一个会话的列表拖到底。
+   *
+   * 为什么「无条件」：消息列表贴底的语义是「我在跟最新消息」，不是「我原本在底部」。
+   * 键盘一弹，可视高度少 300px，原本在最底的消息也被顶出屏幕；只有无条件拉到
+   * 最底，最新一条与输入框才同时在可视区里。
+   */
+
+  /** 焦点是否在输入区（composer 的 textarea / @ 面板按钮都算） */
+  function composerHasFocus() {
+    const active = document.activeElement;
+    return Boolean(composer?.element && active && composer.element.contains(active));
+  }
+
+  /**
+   * 把消息列表钉到底部。
+   * 一次不够：键盘动画期间输入框高度、可视高度都在变，只滚一次会被下一次布局改掉。
+   * 立即一次 + 下一帧一次 + 80ms 后再一次，覆盖「键盘动画结束才最终定高」的浏览器。
+   */
+  function pinListToBottom() {
+    if (keyboardDestroyed) return;
+    list.scrollToBottom(true);
+    window.requestAnimationFrame(() => {
+      if (!keyboardDestroyed) list.scrollToBottom(true);
+    });
+    window.clearTimeout(pinTimer);
+    pinTimer = window.setTimeout(() => {
+      if (!keyboardDestroyed) list.scrollToBottom(true);
+    }, 80);
+  }
+
+  function onAppKeyboard(event) {
+    const detail = event?.detail ?? {};
+    const inset = Number(detail.inset) || 0;
+    const open = detail.open === true || inset > 0;
+    if (open) {
+      keyboardOpen = true;
+      if (composerHasFocus()) pinListToBottom();
+      return;
+    }
+    if (!keyboardOpen) return;
+    keyboardOpen = false;
+    // 键盘收起：布局长回来了。原本在底部就保持底部；用户翻到上面看历史时不打扰。
+    if (list.nearBottom()) pinListToBottom();
+  }
+
+  /** 布局视口本身缩小（Android resizes-content / CDP 模拟键盘）：没有 inset，但列表变矮了 */
+  function onViewportResize() {
+    const height = window.innerHeight;
+    const shrankBy = viewportHeight - height;
+    viewportHeight = height;
+    // <100px 的缩小基本是手机浏览器地址栏伸缩，不当作键盘
+    if (shrankBy < 100) return;
+    if (composerHasFocus()) pinListToBottom();
+  }
+
+  window.addEventListener('app:keyboard', onAppKeyboard);
+  window.addEventListener('resize', onViewportResize);
+
+  /* -------------------------------- 渲染 ---------------------------------- */
+
+  list.render(messagesOf(peer.ck ?? peer.id));
+  renderHeader();
+  renderActions();
+  renderNotice();
+  renderNetBar();
+  renderSendState();
+
+  unsubscribers.push(
+    store.subscribe((topic, detail) => {
+      if (topic === 'messages' && detail?.peerId === (peer.ck ?? peer.id)) {
+        if (detail.reset) list.render(messagesOf(peer.ck ?? peer.id));
+        else if (detail.appended) list.append(detail.appended);
+        else if (detail.updated) {
+          if (typeof detail.updated === 'object') {
+            list.update(detail.updated);
+          } else {
+            for (const message of messagesOf(peer.ck ?? peer.id)) {
+              if (message.direction === 'out' || message.recalled) list.update(message);
+            }
+          }
+        }
+      }
+      if (topic === 'presence' || topic === 'peers' || topic === 'bot.typing' || (topic === 'typing' && detail?.peerId === (peer.ck ?? peer.id))) {
+        renderHeaderAvatar();
+        renderHeader();
+        renderNotice();
+        renderSendState();
+      }
+      if (topic === 'group' && (!detail?.groupId || detail.groupId === peer.id)) {
+        if (detail?.members) composer?.refreshCommandSuggestions();
+        renderHeaderAvatar();
+        renderHeader();
+        renderActions();
+        renderNotice();
+        renderSendState();
+      }
+      if (topic === 'connection' || topic === 'sync') renderNetBar();
+    }),
+  );
+
+  // 禁言到期 / 全员禁言解除后，输入区要自己恢复（不需要用户手动刷新）
+  if (isGroup) {
+    muteTimer = window.setInterval(() => {
+      const group = groupOf(peer);
+      if (!group) return;
+      if (Number(group.my_muted_until) > 0 && Number(group.my_muted_until) <= Date.now()) {
+        group.my_muted_until = 0;
+        store.emit('group', { groupId: peer.id });
+      }
+    }, 15000);
+  }
+
+  // 桌面端自动聚焦输入框；移动端不主动弹键盘
+  const blocked = sendState(peer).blocked;
+  if (!blocked && window.matchMedia('(pointer: fine)').matches) {
+    requestAnimationFrame(() => composer.focus());
+  }
+
+  return finish(root);
+
+  function finish(element) {
+    return {
+      element,
+      destroy() {
+        for (const unsubscribe of unsubscribers) unsubscribe();
+        window.clearInterval(muteTimer);
+        // v83：切走会话时把软键盘相关的监听/延时一起收掉（否则会去滚一个已销毁的列表）
+        keyboardDestroyed = true;
+        window.clearTimeout(pinTimer);
+        window.removeEventListener('app:keyboard', onAppKeyboard);
+        window.removeEventListener('resize', onViewportResize);
+        // 切走会话时必须关掉麦克风与正在播放的语音
+        composer?.destroy?.();
+        list?.destroy?.();
+      },
+    };
+  }
+}
+
+export function openNewPeer() {
+  openAddFriendDialog({
+    onSubmit: async (result) => {
+      // 自动通过时把好友直接写成本地会话；需要对方批准时，等 friend.updated / 好友列表同步
+      const friend = result?.friend;
+      if (result?.auto_accepted === true && friend?.id) {
+        await addPeer({
+          id: friend.id,
+          name: friend.name,
+          kind: friend.kind === 'bot' ? 'bot' : 'user',
+          avatarUpdatedAt: Number(friend.avatar_updated_at) || 0,
+          friend: true,
+        });
+      }
+    },
+  });
+}
+
+/** 侧栏「新建群聊」入口（与 openNewPeer 并列，供 shell 复用） */
+export function openNewGroup() {
+  openCreateGroupDialog();
+}

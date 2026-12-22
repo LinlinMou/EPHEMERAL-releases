@@ -1,0 +1,166 @@
+/**
+ * 通用分页条（v55）。
+ *
+ * 为什么单独抽出来：`/bugs` 的「我的反馈」和管理端「Bug 反馈」都需要同一套翻页
+ * （每页条数 / 上一页 / 第 x 页 / 共 y 页 / 下一页 / 跳转），两处各写一遍必然长歪。
+ *
+ * 设计要点：
+ *   - **受控组件**：它不认识接口，翻页只通过 `onChange({ page, pageSize })` 通知调用方；
+ *     数据回来后再 `setState({ total, page, pageSize })` 把数字补齐（服务端才是权威）。
+ *   - `total` 是**筛选后的总数**，不是当前页条数；`page` 会被夹在 [1, 页数] 内，
+ *     数据变少（过期清理 / 筛选）时自动回退，不会停在已不存在的页码上。
+ *   - `total === 0` 时整条隐藏：没有列表时一排禁用按钮只会让人以为坏了。
+ *   - 换每页条数一律回到第 1 页（保留页码会跳到意义不明的位置）。
+ *   - 不写内联样式，全部类名在 components.css 的 `.pager` 段里。
+ */
+import { el } from '../dom.js';
+
+/** 可选的每页条数（10 是产品要求的默认值） */
+export const PAGE_SIZES = [10, 20, 50];
+export const DEFAULT_PAGE_SIZE = 10;
+
+/** 总条数 → 页数（至少 1 页，空列表也算 1 页，避免调用方到处判 0） */
+export function pageCountOf(total, pageSize) {
+  const size = Math.max(1, Math.trunc(Number(pageSize) || DEFAULT_PAGE_SIZE));
+  const count = Math.max(0, Math.trunc(Number(total) || 0));
+  return Math.max(1, Math.ceil(count / size));
+}
+
+/** 把页码夹进合法范围（越界、非数字都回到 1） */
+export function clampPage(page, total, pageSize) {
+  const pages = pageCountOf(total, pageSize);
+  const value = Math.trunc(Number(page));
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(pages, Math.max(1, value));
+}
+
+/**
+ * @param {{ page?: number, pageSize?: number, total?: number, onChange?: (state: { page: number, pageSize: number }) => void }} [options]
+ */
+export function createPager(options = {}) {
+  let total = Math.max(0, Math.trunc(Number(options.total) || 0));
+  let pageSize = PAGE_SIZES.includes(Number(options.pageSize)) ? Number(options.pageSize) : DEFAULT_PAGE_SIZE;
+  let page = clampPage(options.page ?? 1, total, pageSize);
+  const onChange = typeof options.onChange === 'function' ? options.onChange : () => {};
+
+  const sizeSelect = el(
+    'select',
+    { class: 'pager__select', 'aria-label': '每页显示条数' },
+    ...PAGE_SIZES.map((size) => el('option', { value: String(size), text: `${size} 条` })),
+  );
+
+  const prevBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm pager__btn', 'aria-label': '上一页' },
+    '上一页',
+  );
+  const nextBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm pager__btn', 'aria-label': '下一页' },
+    '下一页',
+  );
+  // aria-live：翻页后读屏能听到「第 2 页 / 共 3 页」
+  const status = el('span', { class: 'pager__status', 'aria-live': 'polite' });
+  const jumpInput = el('input', {
+    class: 'pager__input',
+    type: 'number',
+    min: '1',
+    step: '1',
+    inputmode: 'numeric',
+    placeholder: '1',
+    'aria-label': '跳转到第几页',
+  });
+  const jumpBtn = el('button', { type: 'button', class: 'btn btn--sm' }, '跳转');
+  const totalText = el('span', { class: 'pager__total' });
+
+  const element = el(
+    'div',
+    { class: 'pager', role: 'group', 'aria-label': '列表分页' },
+    el('span', { class: 'pager__size' }, '每页', sizeSelect),
+    el('span', { class: 'pager__nav' }, prevBtn, status, nextBtn),
+    el('span', { class: 'pager__jump' }, '跳转至', jumpInput, '页', jumpBtn),
+    totalText,
+  );
+
+  /** 数字变化后重算禁用态与文案；任何入口改状态都必须过这里 */
+  function sync() {
+    page = clampPage(page, total, pageSize);
+    const pages = pageCountOf(total, pageSize);
+    element.hidden = total === 0;
+    sizeSelect.value = String(pageSize);
+    prevBtn.disabled = page <= 1;
+    nextBtn.disabled = page >= pages;
+    status.textContent = `第 ${page} 页 / 共 ${pages} 页`;
+    jumpInput.max = String(pages);
+    totalText.textContent = `共 ${total} 条`;
+  }
+
+  /** 只通知调用方，不动本地 page（等服务端数据回来再 setState 对齐） */
+  function emit() {
+    onChange({ page, pageSize });
+  }
+
+  function goTo(target) {
+    const next = clampPage(target, total, pageSize);
+    jumpInput.value = '';
+    if (next === page) return;
+    page = next;
+    sync();
+    emit();
+  }
+
+  sizeSelect.addEventListener('change', () => {
+    const size = Number(sizeSelect.value);
+    pageSize = PAGE_SIZES.includes(size) ? size : DEFAULT_PAGE_SIZE;
+    page = 1;
+    sync();
+    emit();
+  });
+
+  prevBtn.addEventListener('click', () => {
+    if (prevBtn.disabled) return;
+    goTo(page - 1);
+  });
+
+  nextBtn.addEventListener('click', () => {
+    if (nextBtn.disabled) return;
+    goTo(page + 1);
+  });
+
+  jumpBtn.addEventListener('click', () => {
+    const value = Number(jumpInput.value);
+    if (!Number.isFinite(value) || value < 1) {
+      jumpInput.value = '';
+      return;
+    }
+    goTo(value);
+  });
+
+  jumpInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      jumpBtn.click();
+    } else if (event.key === 'Escape') {
+      jumpInput.value = '';
+      jumpInput.blur();
+    }
+  });
+
+  sync();
+
+  return {
+    element,
+    /** 数据回来之后调用：total 是筛选后的总条数，page 用服务端认可的那一页 */
+    setState(next = {}) {
+      if (next.total !== undefined) total = Math.max(0, Math.trunc(Number(next.total) || 0));
+      if (next.pageSize !== undefined) {
+        pageSize = PAGE_SIZES.includes(Number(next.pageSize)) ? Number(next.pageSize) : DEFAULT_PAGE_SIZE;
+      }
+      if (next.page !== undefined) page = Number(next.page);
+      sync();
+    },
+    state() {
+      return { page, pageSize, total, pages: pageCountOf(total, pageSize) };
+    },
+  };
+}

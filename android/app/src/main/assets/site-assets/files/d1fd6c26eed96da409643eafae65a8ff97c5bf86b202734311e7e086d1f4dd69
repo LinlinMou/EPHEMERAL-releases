@@ -1,0 +1,147 @@
+/**
+ * MP3 编码（浏览器里）：按需加载 lamejs（LAME 的纯 JS 移植）+ 流式编码。
+ *
+ * 为什么不用 WebCodecs：Chrome/Edge/Safari 的 `AudioEncoder` 支持 Opus/AAC/FLAC/PCM，
+ * **不支持 MP3 编码**（只支持解码）。所以要出 .mp3 只能自己带编码器。
+ *
+ * 为什么按需加载：lamejs 压缩后 156 KB，只有「MIDI → 高质语音条」这条路才用得上，
+ * 语音条（Opus）和普通附件完全不需要它，不能让主包背上这个体积。
+ * 它以传统脚本（不是 ES module）挂到 `window.lamejs` 上，CSP 的 `script-src 'self'` 允许本站脚本，
+ * 不需要 nonce；加载失败就抛错让上层降级（绝不假装发出了语音条）。
+ *
+ * 速度：约 8~9 倍实时（纯 JS 的心理声学模型是瓶颈）。10 分钟的 MIDI 要压 ~75 秒，
+ * 所以调用方必须给不自动消失的进度提示。
+ */
+
+/** 传统脚本的地址：走站点自己的静态资源管线（有 ETag，重复加载只是一次 304） */
+const LAME_URL = new URL('../vendor/lamejs/lame.min.js', import.meta.url).href;
+
+/** 软削波拐点：超过它开始压缩，渐近到 1.0（硬削波会有刺耳的方波谐波） */
+const KNEE = 0.75;
+
+let lamePromise = null;
+
+/**
+ * 加载 lamejs（幂等，失败后可重试）。
+ *
+ * @returns {Promise<any>} `window.lamejs`
+ */
+export function loadLameJs() {
+  if (typeof window === 'undefined') return Promise.reject(new Error('MP3 编码只在浏览器里可用'));
+  if (window.lamejs?.Mp3Encoder) return Promise.resolve(window.lamejs);
+  if (lamePromise) return lamePromise;
+
+  lamePromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = LAME_URL;
+    script.async = true;
+    script.dataset.lame = '1';
+    script.addEventListener('load', () => {
+      if (window.lamejs?.Mp3Encoder) resolve(window.lamejs);
+      else reject(new Error('MP3 编码器加载异常（lamejs 没有初始化）'));
+    });
+    script.addEventListener('error', () => {
+      reject(new Error('MP3 编码器加载失败，请检查网络后重试'));
+    });
+    document.head.append(script);
+  }).catch((error) => {
+    // 失败不能把 Promise 永久钉死：下次重试还要能重新插一次 <script>
+    lamePromise = null;
+    document.querySelector('script[data-lame]')?.remove();
+    throw error;
+  });
+
+  return lamePromise;
+}
+
+/**
+ * 软削波：0.75 以下原样通过，以上平滑压到 ±1，避免和弦叠加时炸成方波。
+ * 用有理函数近似 tanh，比 `Math.tanh` 快一个数量级（每首歌要算几千万次）。
+ */
+function softClip(value) {
+  if (value > KNEE) {
+    const t = (value - KNEE) / (1 - KNEE);
+    return KNEE + (1 - KNEE) * (t / (1 + t));
+  }
+  if (value < -KNEE) {
+    const t = (-value - KNEE) / (1 - KNEE);
+    return -KNEE - (1 - KNEE) * (t / (1 + t));
+  }
+  return value;
+}
+
+/**
+ * 建一个 MP3 编码器（需要先 `await loadLameJs()`）。
+ *
+ * 用法：
+ *   const encoder = await createMp3Encoder({ sampleRate: 44100, bitrate: 96 });
+ *   for each block: encoder.push(float32Block);
+ *   const blob = encoder.finish();
+ *
+ * @param {{ sampleRate?: number, bitrate?: number, channels?: 1|2 }} [options]
+ */
+export async function createMp3Encoder(options = {}) {
+  const lamejs = await loadLameJs();
+  const sampleRate = options.sampleRate ?? 44100;
+  const bitrate = options.bitrate ?? 96;
+  const channels = options.channels === 2 ? 2 : 1;
+
+  let encoder;
+  try {
+    encoder = new lamejs.Mp3Encoder(channels, sampleRate, bitrate);
+  } catch (error) {
+    throw new Error(`MP3 编码器初始化失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const parts = [];
+  let byteLength = 0;
+  let samples = 0;
+
+  const toInt16 = (floats) => {
+    const out = new Int16Array(floats.length);
+    for (let i = 0; i < floats.length; i += 1) {
+      // 32767 而不是 32768：Int16 的上界只到 32767，乘 32768 会溢出成负的最小值
+      const value = softClip(floats[i]) * 32767;
+      out[i] = value < 0 ? value - 0.5 : value + 0.5;
+    }
+    return out;
+  };
+
+  const collect = (chunk) => {
+    if (!chunk || chunk.length === 0) return;
+    // lamejs 返回 Int8Array；Blob 也收，但统一成 Uint8Array 更好拼接
+    const bytes = new Uint8Array(chunk.length);
+    bytes.set(chunk);
+    parts.push(bytes);
+    byteLength += bytes.length;
+  };
+
+  return {
+    /** 喂一块 Float32（±1）样本；返回当前已产出的字节数，便于上层估进度 */
+    push(block) {
+      if (!block || block.length === 0) return byteLength;
+      samples += block.length;
+
+      // lamejs 对「非 1152 整数倍」的输入也能吃，但拼一下更省调用开销；
+      // 这里保持原样传入：调用方的块本来就是 4608（1152×4），最后一块可能是零头。
+      const pcm = toInt16(block);
+      if (channels === 1) {
+        collect(encoder.encodeBuffer(pcm, pcm));
+      } else {
+        collect(encoder.encodeBuffer(pcm, pcm));
+      }
+      return byteLength;
+    },
+
+    /** 收尾：flush 出最后一帧，返回 audio/mpeg 的 Blob */
+    finish() {
+      collect(encoder.flush());
+      return {
+        blob: new Blob(parts, { type: 'audio/mpeg' }),
+        byteLength,
+        samples,
+        durationMs: Math.round((samples / sampleRate) * 1000),
+      };
+    },
+  };
+}

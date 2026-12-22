@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  启动页背景：站点底色 #0A0B0C + 居中的站点图标（drawable-nodpi/splash_logo.png，512×512，圆角瓦片）。
+  128dp 的显示尺寸在 mdpi 上正好用 512px 图的一半多，密度切换时仍清晰。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 底层：品牌深色，与站点 favicon 瓦片渐变的暗端一致 -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#0A0B0C" />
+        </shape>
+    </item>
+
+    <!-- 居中图标 -->
+    <item
+        android:width="128dp"
+        android:height="128dp"
+        android:drawable="@drawable/splash_logo"
+        android:gravity="center" />
+</layer-list>

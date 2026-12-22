@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>栖鸟桥</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="titlebar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">栖鸟桥</span>
+      <span class="pill" id="version-pill">v1.4.3</span>
+    </div>
+    <div class="titlebar-status" id="topbar-status">未配对</div>
+    <div class="window-actions">
+      <button class="win-btn" id="btn-settings" title="设置" aria-label="打开设置">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" focusable="false" aria-hidden="true">
+          <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+        </svg>
+      </button>
+      <button class="win-btn" id="btn-min" title="最小化" aria-label="最小化">&#8211;</button>
+      <button class="win-btn win-close" id="btn-hide" title="关闭" aria-label="关闭">&#10005;</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- 未配对 -->
+    <section class="view view-unpaired" id="view-unpaired">
+      <div class="pair-card">
+        <div class="pair-head">
+          <div class="pair-glyph" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="26" height="26">
+              <path d="M24 6c9.9 0 18 8.1 18 18s-8.1 18-18 18S6 33.9 6 24 14.1 6 24 6zm0 4a14 14 0 1 0 0 28 14 14 0 0 0 0-28z" fill="currentColor" opacity=".35"/>
+              <path d="M24 14a10 10 0 1 1 0 20 10 10 0 1 1 0-20zm0 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z" fill="currentColor"/>
+            </svg>
+          </div>
+          <div>
+            <h1>连接栖鸟桥</h1>
+            <p class="muted">在栖鸟桥页面点击「在本机打开桥客户端」自动配对，或手动输入 12 位配对码。方向在客户端里选择。</p>
+          </div>
+        </div>
+
+        <div class="dir-switch" role="group" aria-label="接入方向" id="unpaired-mode">
+          <button type="button" class="dir-opt" data-mode="reverse">
+            <span class="dir-title">反向</span>
+            <span class="dir-sub">本机连接 AstrBot 等反向 WS 服务端</span>
+          </button>
+          <button type="button" class="dir-opt" data-mode="forward">
+            <span class="dir-title">正向</span>
+            <span class="dir-sub">本机监听端口，等 MaiBot 等客户端连入</span>
+          </button>
+        </div>
+
+        <div class="dir-fields" id="unpaired-fields">
+          <label class="field" data-field-mode="reverse">
+            <span class="field-label">上游地址（AstrBot）</span>
+            <input id="unpaired-astrbot" class="mono" type="text" spellcheck="false" value="ws://127.0.0.1:8780/ws" />
+          </label>
+
+          <div class="forward-only" data-field-mode="forward" hidden>
+            <div class="edit-row">
+              <label class="field">
+                <span class="field-label">监听地址</span>
+                <select id="unpaired-host">
+                  <option value="127.0.0.1">仅本机 127.0.0.1</option>
+                  <option value="all">全部网卡 0.0.0.0</option>
+                </select>
+              </label>
+              <label class="field field--port">
+                <span class="field-label">端口</span>
+                <input id="unpaired-port" type="number" min="1" max="65535" value="8781" />
+              </label>
+            </div>
+            <label class="field">
+              <span class="field-label">对端 token（可选；监听全部网卡时必填）</span>
+              <input id="unpaired-peer-token" class="mono" type="password" autocomplete="off" placeholder="MaiBot 连入时使用的 Bearer token" />
+            </label>
+          </div>
+        </div>
+
+        <div class="code-field">
+          <input
+            id="pair-code"
+            type="text"
+            inputmode="latin"
+            autocomplete="off"
+            autocapitalize="characters"
+            spellcheck="false"
+            maxlength="14"
+            placeholder="XXXX-XXXX-XXXX"
+            aria-label="配对码"
+          />
+        </div>
+
+        <div class="pair-actions">
+          <button class="btn ghost" id="btn-paste" title="从剪贴板整理配对码">粘贴</button>
+          <button class="btn primary" id="btn-connect">连接</button>
+        </div>
+
+        <div class="notice" id="pair-notice" hidden></div>
+
+        <details class="help">
+          <summary>如何获取配对码？</summary>
+          <ol>
+            <li>打开栖鸟桥页面：Bot 详情 → 桥接 → 桥客户端。</li>
+            <li>在页面选择方向（反向 / 正向）后点击「在本机打开桥客户端」，会自动拉起并填入配对码。</li>
+            <li>若浏览器没有拉起客户端，页面会展示配对码，在这里手动输入即可。</li>
+            <li>配对码一次性有效，180 秒后过期；只显示这一次。</li>
+          </ol>
+        </details>
+
+        <div class="advanced">
+          <label for="pair-base">平台地址</label>
+          <input id="pair-base" type="text" value="https://qiniao.us.ci" spellcheck="false" autocomplete="off" />
+          <p class="hint">生产环境必须使用 https；本机调试可填 http://127.0.0.1:端口</p>
+        </div>
+      </div>
+
+      <div class="unpaired-foot">
+        <span id="device-line" class="muted"></span>
+        <span class="muted">版本 <span id="version-foot">1.4.5</span></span>
+      </div>
+    </section>
+
+    <!-- 已配对 -->
+    <section class="view view-paired" id="view-paired" hidden>
+      <div class="links">
+        <article class="link-card" id="card-platform">
+          <header>
+            <span class="dot" id="dot-platform" data-state="idle"></span>
+            <span class="link-name">平台链路</span>
+            <span class="link-badge" id="badge-platform">未连接</span>
+          </header>
+          <div class="link-url mono" id="url-platform" title="">—</div>
+          <div class="link-meta" id="meta-platform">等待连接…</div>
+        </article>
+
+        <article class="link-card" id="card-astrbot">
+          <header>
+            <span class="dot" id="dot-astrbot" data-state="idle"></span>
+            <span class="link-name" id="peer-name">AstrBot</span>
+            <span class="mode-chip" id="mode-chip">反向</span>
+            <span class="link-badge" id="badge-astrbot">未连接</span>
+          </header>
+          <div class="link-url-row">
+            <div class="link-url mono" id="url-astrbot" title="">—</div>
+            <button class="icon-btn" id="btn-edit-astrbot" title="编辑方向 / 对端" aria-label="编辑方向 / 对端">&#9998;</button>
+          </div>
+
+          <div class="peer-edit" id="peer-edit" hidden>
+            <div class="dir-switch dir-switch--mini" role="group" aria-label="接入方向" id="edit-mode">
+              <button type="button" class="dir-opt dir-opt--mini" data-mode="reverse">
+                <span class="dir-title">反向</span><span class="dir-sub">AstrBot</span>
+              </button>
+              <button type="button" class="dir-opt dir-opt--mini" data-mode="forward">
+                <span class="dir-title">正向</span><span class="dir-sub">MaiBot</span>
+              </button>
+            </div>
+            <div class="edit-fields" id="edit-fields">
+              <label class="field" data-field-mode="reverse">
+                <span class="field-label">上游地址</span>
+                <input id="edit-astrbot" class="mono" type="text" spellcheck="false" placeholder="ws://127.0.0.1:8780/ws" />
+              </label>
+              <div class="forward-only" data-field-mode="forward" hidden>
+                <div class="edit-row">
+                  <label class="field">
+                    <span class="field-label">监听地址</span>
+                    <select id="edit-host">
+                      <option value="127.0.0.1">仅本机</option>
+                      <option value="all">全部网卡</option>
+                    </select>
+                  </label>
+                  <label class="field field--port">
+                    <span class="field-label">端口</span>
+                    <input id="edit-port" type="number" min="1" max="65535" placeholder="8781" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span class="field-label">对端 token（可选；all 时必填）</span>
+                  <input id="edit-peer-token" class="mono" type="password" autocomplete="off" />
+                </label>
+              </div>
+            </div>
+            <div class="edit-actions">
+              <button class="btn small primary" id="btn-save-peer">应用并重连</button>
+              <button class="btn small ghost" id="btn-cancel-peer">取消</button>
+            </div>
+          </div>
+
+          <div class="link-meta" id="meta-astrbot">等待连接…</div>
+        </article>
+      </div>
+
+      <div class="counters">
+        <div class="counter">
+          <span class="counter-label">收帧</span>
+          <strong id="c-rec-frames">0</strong>
+        </div>
+        <div class="counter">
+          <span class="counter-label">发帧</span>
+          <strong id="c-sent-frames">0</strong>
+        </div>
+        <div class="counter">
+          <span class="counter-label">收字节</span>
+          <strong id="c-rec-bytes">0</strong>
+        </div>
+        <div class="counter">
+          <span class="counter-label">发字节</span>
+          <strong id="c-sent-bytes">0</strong>
+        </div>
+      </div>
+
+      <section class="console-wrap">
+        <header class="console-head">
+          <span>运行日志</span>
+          <span class="console-tools">
+            <span class="muted" id="log-count">0 / 200</span>
+            <button class="btn tiny ghost" id="btn-copy-logs">复制</button>
+          </span>
+        </header>
+        <div class="console mono" id="log-console" role="log" aria-live="polite">
+          <div class="log-empty" id="log-empty">等待链路事件…</div>
+        </div>
+      </section>
+
+      <footer class="actions">
+        <div class="actions-left">
+          <button class="btn ghost" id="btn-reconnect">重新连接</button>
+          <button class="btn danger-ghost" id="btn-unpair">撤销配对</button>
+        </div>
+        <div class="actions-right">
+          <label class="switch" for="toggle-accel" title="对 wss:// 平台域名使用 Cloudflare 优选 IP">
+            <input type="checkbox" id="toggle-accel" />
+            <span class="slider" aria-hidden="true"></span>
+            <span class="switch-label">CF 加速</span>
+          </label>
+          <label class="switch" for="toggle-auto-launch">
+            <input type="checkbox" id="toggle-auto-launch" />
+            <span class="slider" aria-hidden="true"></span>
+            <span class="switch-label">开机自启</span>
+          </label>
+          <button class="btn ghost" id="btn-hide-2">隐藏到托盘</button>
+        </div>
+      </footer>
+    </section>
+
+    <!-- 直连模式：不经过网页配对，平台腿与对端腿都手填 -->
+    <section class="manual-panel" id="manual-panel" aria-labelledby="manual-title">
+      <button type="button" class="manual-summary" id="manual-toggle" aria-expanded="false" aria-controls="manual-body">
+        <span class="manual-title" id="manual-title">直连模式（手动配置）</span>
+        <span class="manual-state" id="manual-state">未启用</span>
+      </button>
+
+      <div class="manual-body" id="manual-body" hidden>
+        <div class="manual-head">
+          <p class="hint">不经过网页配对，平台腿和对端腿都按下面手填。token 写入后不再回显，留空表示不修改。</p>
+          <label class="switch" for="manual-enabled">
+            <input type="checkbox" id="manual-enabled" />
+            <span class="slider" aria-hidden="true"></span>
+            <span class="switch-label">启用直连模式</span>
+          </label>
+        </div>
+
+        <div class="manual-unsupported" id="manual-unsupported" hidden>当前版本不支持直连模式</div>
+
+        <!-- 接入向导：告诉用户在 AstrBot / MaiBot 里怎么填，地址与 token 状态跟着当前配置实时变 -->
+        <div class="manual-wizard" id="manual-wizard" aria-labelledby="manual-wizard-title">
+          <div class="manual-wizard-head">
+            <h3 id="manual-wizard-title">接入向导</h3>
+            <div class="manual-tabs" role="tablist" aria-label="接入向导目标">
+              <button type="button" class="manual-tab" id="manual-wizard-tab-astrbot" role="tab" aria-selected="true" aria-controls="manual-wizard-astrbot">AstrBot</button>
+              <button type="button" class="manual-tab" id="manual-wizard-tab-maibot" role="tab" aria-selected="false" aria-controls="manual-wizard-maibot">MaiBot</button>
+            </div>
+          </div>
+
+          <div id="manual-wizard-astrbot" role="tabpanel" aria-labelledby="manual-wizard-tab-astrbot">
+            <ol class="manual-wizard-steps">
+              <li>在 AstrBot 控制台启用 <code>aiocqhttp</code>（QQ）适配器，让本机以「反向 WS 服务端」方式监听。一个实例（一个端口）只接一个客户端，别和别的桥/客户端抢同一端口。</li>
+              <li>把它的监听端口填到上面「快速配置」：对端监听 IP 填 AstrBot 所在机器（同机填 <code>127.0.0.1</code>），端口填 AstrBot 的 ws 端口。</li>
+              <li>AstrBot 那边设了 access token 就填进「token」：本桥会自动带 <code>Authorization</code> 与 <code>X-Self-ID</code>，不用你手写请求头。</li>
+            </ol>
+            <p class="manual-wizard-live">
+              本桥将连接：<code id="manual-wizard-target">ws://127.0.0.1:8780/ws</code>
+              <button type="button" class="btn tiny ghost" id="manual-wizard-copy">复制</button>
+            </p>
+            <p class="manual-wizard-hint" id="manual-wizard-token-hint">token：未设置</p>
+          </div>
+
+          <div id="manual-wizard-maibot" role="tabpanel" aria-labelledby="manual-wizard-tab-maibot" hidden>
+            <ol class="manual-wizard-steps">
+              <li>先把方向切成「对端连本机」，本机就会监听一个端口（上行「桥的监听 IP / 端口」）。</li>
+              <li>在 MaiBot 的 OneBot v11 客户端配置里填下面这条地址；跨机器时把 IP 换成本机局域网地址。</li>
+              <li>本桥设了 token 时，MaiBot 侧要带 <code>Authorization: Bearer &lt;token&gt;</code>；对外暴露时记得放行防火墙端口。</li>
+            </ol>
+            <p class="manual-wizard-live">
+              对端请连：<code id="manual-wizard-listen">ws://127.0.0.1:8781</code>
+              <button type="button" class="btn tiny ghost" id="manual-wizard-copy-listen">复制</button>
+            </p>
+            <p class="manual-wizard-hint" id="manual-wizard-lan-hint">token：未设置</p>
+          </div>
+        </div>
+
+        <label class="field" for="manual-mode-select">
+          <span class="field-label">对端腿方向</span>
+          <select id="manual-mode-select">
+            <option value="reverse">本机连对端（对端在监听，如 AstrBot）</option>
+            <option value="forward">对端连本机（本机在监听，如 MaiBot）</option>
+          </select>
+        </label>
+
+        <div class="manual-legs">
+          <section class="manual-leg" aria-label="平台腿">
+            <h3>平台腿</h3>
+            <label class="field" for="manual-platform-url">
+              <span class="field-label">ws(s) 地址（必填）</span>
+              <input id="manual-platform-url" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="wss://example.com/onebot/v11/ws/123456" />
+            </label>
+            <label class="field" for="manual-platform-token">
+              <span class="field-label">token（可选）</span>
+              <input id="manual-platform-token" class="mono" type="password" autocomplete="off" placeholder="留空表示不修改" />
+            </label>
+            <div class="manual-token-row">
+              <span class="manual-token-state" id="manual-platform-token-state">未设置</span>
+              <button type="button" class="btn tiny ghost" id="manual-platform-token-clear" hidden>清除</button>
+            </div>
+            <label class="field" for="manual-platform-self">
+              <span class="field-label">X-Self-ID（可选）</span>
+              <input id="manual-platform-self" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="缺省用配对 botId" />
+            </label>
+          </section>
+
+          <section class="manual-leg" aria-label="对端腿">
+            <div class="manual-leg-head">
+              <h3>对端腿</h3>
+              <div class="manual-tabs" role="tablist" aria-label="对端腿配置方式">
+                <button type="button" class="manual-tab" id="manual-tab-quick" role="tab" aria-selected="true" aria-controls="manual-peer-quick">快速配置</button>
+                <button type="button" class="manual-tab" id="manual-tab-detail" role="tab" aria-selected="false" aria-controls="manual-peer-detail">详细配置</button>
+              </div>
+            </div>
+
+            <!-- 快速配置：只填「监听方的地址 + 端口」，ws 路径固定 /ws；要改完整 ws 就切「详细配置」 -->
+            <div class="manual-quick" id="manual-peer-quick" role="tabpanel" aria-labelledby="manual-tab-quick">
+              <div id="manual-quick-reverse">
+                <div class="manual-quick-row">
+                  <label class="field" for="manual-quick-host">
+                    <span class="field-label">对端监听 IP / 域名</span>
+                    <input id="manual-quick-host" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="192.168.1.7 或 bot.example.com" />
+                  </label>
+                  <label class="field field--port" for="manual-quick-port">
+                    <span class="field-label">端口</span>
+                    <input id="manual-quick-port" class="mono" type="number" min="1" max="65535" placeholder="8780" />
+                  </label>
+                </div>
+                <label class="field" for="manual-quick-secure">
+                  <span class="field-label">连接方式</span>
+                  <select id="manual-quick-secure">
+                    <option value="ws">ws（本机 / 局域网）</option>
+                    <option value="wss">wss（公网 / 已配 TLS）</option>
+                  </select>
+                </label>
+                <label class="field" for="manual-quick-token">
+                  <span class="field-label">token（对端要求时填，可选）</span>
+                  <input id="manual-quick-token" class="mono" type="password" autocomplete="off" placeholder="留空表示不修改" />
+                </label>
+                <p class="manual-leg-hint manual-preview" id="manual-quick-preview">将连接 ws://192.168.1.7:8780/ws</p>
+              </div>
+
+              <div id="manual-quick-forward" hidden>
+                <div class="manual-quick-row">
+                  <label class="field" for="manual-quick-listen">
+                    <span class="field-label">桥的监听 IP</span>
+                    <input id="manual-quick-listen" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="127.0.0.1（0.0.0.0 = 全部网卡）" />
+                  </label>
+                  <label class="field field--port" for="manual-quick-listen-port">
+                    <span class="field-label">端口</span>
+                    <input id="manual-quick-listen-port" class="mono" type="number" min="1" max="65535" placeholder="8781" />
+                  </label>
+                </div>
+                <label class="field" for="manual-quick-listen-token">
+                  <span class="field-label">桥的 token（可选，对端连入时校验）</span>
+                  <input id="manual-quick-listen-token" class="mono" type="password" autocomplete="off" placeholder="留空表示不修改" />
+                </label>
+                <p class="manual-leg-hint manual-preview" id="manual-quick-listen-preview">对端请连 ws://127.0.0.1:8781</p>
+              </div>
+            </div>
+
+            <div id="manual-peer-detail" role="tabpanel" aria-labelledby="manual-tab-detail" hidden>
+              <label class="field" for="manual-peer-url">
+                <span class="field-label">ws(s) 地址</span>
+                <input id="manual-peer-url" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="ws://127.0.0.1:8780/ws" />
+              </label>
+              <p class="manual-leg-hint" id="manual-peer-hint">反向模式必填</p>
+              <label class="field" for="manual-peer-token">
+                <span class="field-label">token（可选）</span>
+                <input id="manual-peer-token" class="mono" type="password" autocomplete="off" placeholder="留空表示不修改" />
+              </label>
+              <div class="manual-token-row">
+                <span class="manual-token-state" id="manual-peer-token-state">未设置</span>
+                <button type="button" class="btn tiny ghost" id="manual-peer-token-clear" hidden>清除</button>
+              </div>
+              <label class="field" for="manual-peer-self">
+                <span class="field-label">X-Self-ID（可选）</span>
+                <input id="manual-peer-self" class="mono" type="text" spellcheck="false" autocomplete="off" placeholder="缺省跟随平台腿" />
+              </label>
+            </div>
+          </section>
+        </div>
+
+        <div class="manual-meta">
+          <span>当前方向：<strong id="manual-mode">反向</strong></span>
+          <span>正向监听：<strong id="manual-listen">—</strong></span>
+        </div>
+
+        <div class="manual-actions">
+          <button type="button" class="btn small primary" id="manual-apply">应用并连接</button>
+          <button type="button" class="btn small ghost" id="manual-clear">清除直连配置</button>
+        </div>
+
+        <div class="notice" id="manual-notice" hidden></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="sheet-backdrop" id="settings-backdrop" hidden>
+    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <header class="sheet-head">
+        <h2 id="settings-title">设置</h2>
+        <button class="win-btn" id="btn-settings-close" title="关闭设置" aria-label="关闭设置">&#10005;</button>
+      </header>
+
+      <div class="sheet-body">
+        <section class="settings-group">
+          <h3>关闭窗口时</h3>
+          <p class="settings-hint">点击窗口右上角关闭按钮后的行为；托盘右键菜单里也可以随时修改。</p>
+          <div class="choice-list" id="close-choices" role="radiogroup" aria-label="关闭窗口时">
+            <button type="button" class="choice" data-behavior="ask" role="radio" aria-checked="false">
+              <span class="choice-mark" aria-hidden="true"></span>
+              <span class="choice-text">
+                <strong>每次询问</strong>
+                <em>关闭时弹出选择框，可勾选「不再询问」记住这次选择</em>
+              </span>
+            </button>
+            <button type="button" class="choice" data-behavior="tray" role="radio" aria-checked="false">
+              <span class="choice-mark" aria-hidden="true"></span>
+              <span class="choice-text">
+                <strong>隐藏到托盘</strong>
+                <em>关闭后继续在系统托盘运行，中继不中断</em>
+              </span>
+            </button>
+            <button type="button" class="choice" data-behavior="quit" role="radio" aria-checked="false">
+              <span class="choice-mark" aria-hidden="true"></span>
+              <span class="choice-text">
+                <strong>退出栖鸟桥</strong>
+                <em>关闭窗口即退出程序，中继与上报停止</em>
+              </span>
+            </button>
+          </div>
+        </section>
+
+        <section class="settings-group">
+          <h3>维护</h3>
+          <button type="button" class="settings-row" id="btn-open-data">
+            <span class="settings-row__title">打开数据目录</span>
+            <span class="settings-row__sub mono" id="data-dir-label"></span>
+          </button>
+          <button type="button" class="settings-row settings-row--danger" id="btn-uninstall">
+            <span class="settings-row__title">卸载栖鸟桥</span>
+            <span class="settings-row__sub">删除程序文件、开机自启与 qiniao-bridge:// 协议注册，可选删除本地配置</span>
+          </button>
+        </section>
+      </div>
+
+      <footer class="sheet-foot">
+        <span id="settings-meta">栖鸟桥 v1.4.3</span>
+      </footer>
+    </section>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

@@ -1,0 +1,182 @@
+/**
+ * 图片上传前压缩（头像 / 动态图片共用）。
+ *
+ * 需求：过大的头像不再直接拒绝，先在浏览器里压缩到上限以内再上传。
+ * 这里只做「解码 → 等比缩放 → 重新编码」，不改变画面内容结构；
+ * GIF（可能是动图）无法用 canvas 无损保留动画，因此原样返回，由调用方决定是否拒绝。
+ *
+ * 约束：
+ *   - 零依赖、纯浏览器 API（createImageBitmap + canvas.toBlob）；
+ *   - 不读文件路径、不请求外站，输入输出都只在内存里；
+ *   - 无法压缩时返回原文件（调用方仍需做最终大小校验）。
+ *
+ * v49 起优先走 worker（workers/image-worker.js）：
+ *   重编码是纯 CPU 活，一张 6000×4000 的照片在主线程上要卡几百毫秒到几秒 ——
+ *   上传头像时整个聊天界面都会僵住。worker 里的算法与这里的 DIM_STEPS / QUALITY_STEPS
+ *   逐字一致，所以「有没有 worker」只影响流畅度，不影响产物。
+ *   任何一步不支持或失败（Safari 的 OffscreenCanvas 编不了 webp 等）都静默回退到下面这段主线程逻辑。
+ */
+
+import { isWorkerSupported, runWorker } from '../runtime.js';
+
+const DEFAULT_MAX_BYTES = 512 * 1024;
+const DEFAULT_MAX_DIM = 1600;
+const QUALITY_STEPS = [0.92, 0.85, 0.78, 0.7, 0.62, 0.54, 0.46];
+const DIM_STEPS = [1, 0.85, 0.72, 0.6, 0.5, 0.42];
+
+/** worker 模块地址（相对本文件解析） */
+const IMAGE_WORKER_URL = new URL('../workers/image-worker.js', import.meta.url).href;
+/** 小于这个体积不值得起 worker（启动 + 序列化开销可能超过压缩本身） */
+const WORKER_MIN_BYTES = 64 * 1024;
+/** worker 兜底超时（ms）：超大图重编码可能十几秒，但真卡住时不能让上传一直转圈 */
+const WORKER_TIMEOUT_MS = 20000;
+
+function renameTo(file, mime) {
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp';
+  const base = String(file.name || 'image').replace(/\.[^.]+$/, '') || 'image';
+  return `${base}.${ext}`;
+}
+
+function canvasToBlob(canvas, mime, quality) {
+  return new Promise((resolve) => {
+    if (typeof canvas.toBlob !== 'function') {
+      resolve(null);
+      return;
+    }
+    canvas.toBlob(
+      (blob) => resolve(blob),
+      mime,
+      quality,
+    );
+  });
+}
+
+/** worker 路线的能力门槛：三个条件缺一不可（缺了就老老实实在主线程压） */
+function canUseImageWorker() {
+  return (
+    isWorkerSupported() &&
+    typeof OffscreenCanvas === 'function' &&
+    typeof createImageBitmap === 'function'
+  );
+}
+
+/**
+ * 在 worker 里压一次。
+ *
+ * 返回 `{ ok, file }`：
+ *   - ok=true, file=File  → 压好了；
+ *   - ok=true, file=null  → worker 跑完了但「压不动 / 压了更大」，调用方应原样返回（不要在主线程重做一遍）；
+ *   - ok=false            → 这条路不通（超时、编码格式不支持…），调用方回退主线程。
+ */
+async function compressInWorker(file, { maxBytes, maxDim, mime }) {
+  try {
+    const bytes = await file.arrayBuffer();
+    const result = await runWorker(
+      IMAGE_WORKER_URL,
+      { bytes, name: String(file.name || 'image'), type: file.type, maxBytes, maxDim, mime },
+      // 原图字节移交所有权，避免几百 KB~几 MB 的无谓复制
+      { transfer: [bytes], timeoutMs: WORKER_TIMEOUT_MS },
+    );
+
+    if (!result || !(result.bytes instanceof ArrayBuffer) || result.bytes.byteLength === 0) {
+      return { ok: true, file: null };
+    }
+
+    const finalMime = typeof result.mime === 'string' && result.mime ? result.mime : mime;
+    const name = typeof result.name === 'string' && result.name ? result.name : renameTo(file, finalMime);
+    return {
+      ok: true,
+      file: new File([result.bytes], name, { type: finalMime, lastModified: Date.now() }),
+    };
+  } catch (error) {
+    // 失败是预期分支（浏览器差异），用 debug 级别，不打扰用户
+    console.debug('[image-compress] worker 压缩失败，回退主线程：', error?.message ?? error);
+    return { ok: false, file: null };
+  }
+}
+
+/**
+ * @param {File|Blob} file
+ * @param {{ maxBytes?: number, maxDim?: number, mime?: string }} [options]
+ * @returns {Promise<File>} 压缩后的文件；无法压缩时原样返回
+ */
+export async function compressImage(file, options = {}) {
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : DEFAULT_MAX_BYTES;
+  const maxDim = Number(options.maxDim) > 0 ? Number(options.maxDim) : DEFAULT_MAX_DIM;
+  const mime = typeof options.mime === 'string' && options.mime.startsWith('image/')
+    ? options.mime
+    : 'image/webp';
+
+  if (!file || typeof file.size !== 'number' || typeof file.type !== 'string') return file;
+  if (!file.type.startsWith('image/')) return file;
+  // 已经够小：不动它（避免无谓的有损重编码）
+  if (file.size <= maxBytes) return file;
+  // GIF 可能是动图：canvas 会把动画压成一张静态图，宁可原样返回让上层拒绝
+  if (file.type === 'image/gif') return file;
+
+  // ④ 先试 worker：大于 64KB 的图才值得为它起一个线程（小图在主线程也就几毫秒）
+  if (file.size > WORKER_MIN_BYTES && canUseImageWorker()) {
+    const attempt = await compressInWorker(file, { maxBytes, maxDim, mime });
+    if (attempt.ok) return attempt.file ?? file;
+  }
+
+  if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return file;
+
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return file;
+  }
+
+  try {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+
+    let best = null;
+    for (const dimScale of DIM_STEPS) {
+      const longest = Math.max(bitmap.width, bitmap.height);
+      const ratio = Math.min(1, (maxDim * dimScale) / longest);
+      const width = Math.max(1, Math.round(bitmap.width * ratio));
+      const height = Math.max(1, Math.round(bitmap.height * ratio));
+      canvas.width = width;
+      canvas.height = height;
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(bitmap, 0, 0, width, height);
+
+      for (const quality of QUALITY_STEPS) {
+        const blob = await canvasToBlob(canvas, mime, quality);
+        if (!blob) break;
+        if (!best || blob.size < best.size) best = blob;
+        if (blob.size <= maxBytes) {
+          return new File([blob], renameTo(file, blob.type || mime), {
+            type: blob.type || mime,
+            lastModified: Date.now(),
+          });
+        }
+      }
+      // 画布缩小到 1px 还不行就没必要继续了
+      if (width <= 32 || height <= 32) break;
+    }
+
+    if (best && best.size < file.size) {
+      return new File([best], renameTo(file, best.type || mime), {
+        type: best.type || mime,
+        lastModified: Date.now(),
+      });
+    }
+    return file;
+  } catch {
+    return file;
+  } finally {
+    try {
+      bitmap.close?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** 头像上限（与服务端 UserAvatar/GroupAvatar/BotAvatar 的 512KB 约束一致） */
+export const IMAGE_MAX_BYTES = DEFAULT_MAX_BYTES;

@@ -1,0 +1,75 @@
+/**
+ * 会话键（conversation key）：把「群号」和「UID」两个命名空间真正拆开。
+ *
+ * 背景（v58）：服务端的 `User.id` / `BotConfig.id` / `Group.id` 是三个独立号池，
+ * 允许重号（schema.sql 里写得很清楚）。但前端过去把会话键直接当成裸号码：
+ *   `store.state.peers` 是 `id -> peer`，IndexedDB 的 `messages.peerId` 也是裸号码。
+ * 于是「群号 10000」和「官方客服 UID 10000」写入同一条会话记录，互相覆盖、
+ * 发消息还可能发错对象。路由层早在 v50 就给群加了 `/chat/group/<群号>` 前缀，
+ * 但那只解决了「打开哪个会话」，没有解决「存储键」。
+ *
+ * 规则（两段命名空间，互不相交）：
+ *   - 群     ：`group:<群号>`       例：`group:10000`
+ *   - 人/Bot ：`<UID>` 原样          例：`10000`、`2333333`
+ *   - 本机虚构会话（平台公告、老「使用说明」）：`announcement:platform`、`local:guide`
+ *     —— 它们不是数字，天然落在「人」这一段里且不会与 UID 冲突。
+ *
+ * 为什么只给群加前缀、不给 UID 也加 `user:`：
+ *   1. 群号是纯数字，`group:` 开头不可能是 UID，已经足够把两个命名空间分开；
+ *   2. UID 一段已经被大量**已上线、已验证**的路径引用（官方客服 10000 的旧会话清理、
+ *      加好友、备份/历史导出的 `peerId` 形状、好友面板按 ID 添加……），
+ *      再给它们套一层前缀只会把这些路径全部重写一遍，收益为零、回归风险不小。
+ * 因此这里的「拆分」是：**群一定带前缀，人一定是裸号**，两端永不相交。
+ */
+
+/** 群会话键前缀（唯一拼装入口） */
+export const GROUP_CONV_PREFIX = 'group:';
+
+/** 群号 -> 会话键 */
+export function groupConvKey(groupId) {
+  const id = typeof groupId === 'string' ? groupId : String(groupId ?? '');
+  return id ? `${GROUP_CONV_PREFIX}${id}` : '';
+}
+
+/** 会话键是不是群 */
+export function isGroupConv(key) {
+  return typeof key === 'string' && key.startsWith(GROUP_CONV_PREFIX);
+}
+
+/** 群会话键 -> 群号（非群键返回空串） */
+export function groupIdOfConv(key) {
+  return isGroupConv(key) ? key.slice(GROUP_CONV_PREFIX.length) : '';
+}
+
+/**
+ * peer 对象 -> 会话键。
+ * peer.kind 是 'group' 时用 `group:<id>`，其余（user / bot / system）用裸 id。
+ */
+export function convKeyOfPeer(peer) {
+  if (!peer) return '';
+  return peer.kind === 'group' ? groupConvKey(peer.id) : String(peer.id ?? '');
+}
+
+/**
+ * 已知「不是群」的 id -> 会话键（好友、Bot、私聊）。
+ * 存在的意义是让调用点写起来有语义，而不是散落的字符串拼接。
+ */
+export function personConvKey(id) {
+  return String(id ?? '');
+}
+
+/**
+ * 群数据（成员列表、群资料刷新、群操作）一律用**裸群号**调服务端；
+ * 只有本地存储/内存 map 用会话键。这个函数把「可能是会话键、可能是裸号」的入参归一成裸群号。
+ */
+export function rawGroupIdOf(idOrKey) {
+  return isGroupConv(idOrKey) ? groupIdOfConv(idOrKey) : String(idOrKey ?? '');
+}
+
+/**
+ * 会话键 -> 可展示的兜底名字（找不到 peer 时用）。
+ * 群键去掉前缀只留号码；人的键原样。
+ */
+export function displayIdOfConv(key) {
+  return isGroupConv(key) ? groupIdOfConv(key) : String(key ?? '');
+}

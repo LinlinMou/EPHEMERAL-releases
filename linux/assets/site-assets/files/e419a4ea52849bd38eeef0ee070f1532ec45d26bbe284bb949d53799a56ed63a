@@ -1,0 +1,911 @@
+/* =============================================================================
+   Token 红包（v24）
+   -----------------------------------------------------------------------------
+   三块界面共用这一个文件（index.html 与独立的 red.html 都链它）：
+     1) 消息流里的红包卡片（.msg__redpacket）；
+     2) 创建 / 详情对话框里的表单与明细（.red-form / .red-detail）；
+     3) 外链领取页（.redpage）。
+
+   视觉：红包用克制的砖红 + 米金（纸感），与站点的苔绿墨色形成明确区分；
+   两套主题共用同一组局部变量，浅色下只把金额文字压深一点。
+   ========================================================================== */
+
+/* ------------------------------- 消息卡片 ------------------------------- */
+
+/*
+ * 气泡本身退化成一个透明外壳：卡片的圆角/描边/渐变都在 .msg__redpacket 上，
+ * 否则会多出一圈气泡内边距和一层 --bubble-out 底色。
+ * 必须同时写 .msg--in / .msg--out 变体：`.msg--out .msg__bubble` 的优先级更高。
+ */
+.msg__bubble--redpacket,
+.msg--in .msg__bubble--redpacket,
+.msg--out .msg__bubble--redpacket {
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+.msg__bubble--redpacket:hover,
+.msg--in .msg__bubble--redpacket:hover,
+.msg--out .msg__bubble--redpacket:hover {
+  border-color: transparent;
+}
+
+.msg__redpacket {
+  --rp-red-1: #cf5a4c;
+  --rp-red-2: #a9372f;
+  --rp-ink: #fdf3e3;
+  --rp-gold: #f0cf92;
+  --rp-gold-ink: #45201a;
+
+  display: grid;
+  gap: 5px;
+  width: 272px;
+  max-width: 100%;
+  padding: 12px 13px 11px;
+  border-radius: var(--r-md);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background:
+    radial-gradient(120% 90% at 84% -20%, rgba(255, 255, 255, 0.24), transparent 60%),
+    linear-gradient(140deg, var(--rp-red-1), var(--rp-red-2) 72%);
+  color: var(--rp-ink);
+  white-space: normal;
+  font-family: var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  box-shadow: var(--shadow-1), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  transition: transform var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out),
+    filter var(--dur-2) var(--ease-out);
+}
+
+.msg__redpacket:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-2), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.msg__redpacket:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-line), var(--shadow-1);
+}
+
+/* 领完 / 过期 / 撤销：整体去饱和，一眼看出「这张卡已经没戏了」 */
+.msg__redpacket[data-status='done'],
+.msg__redpacket[data-status='expired'],
+.msg__redpacket[data-status='cancelled'] {
+  filter: saturate(0.42);
+}
+
+.msg__redpacket.is-busy {
+  cursor: progress;
+}
+
+.msg__redpacket-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.msg__redpacket-mark {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--rp-gold);
+}
+
+.msg__redpacket-title {
+  font-family: var(--font-display);
+  font-size: var(--text-md);
+  letter-spacing: 0.02em;
+}
+
+.msg__redpacket-tag {
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: rgba(255, 255, 255, 0.16);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.msg__redpacket-tag--exclusive {
+  background: var(--rp-gold);
+  color: var(--rp-gold-ink);
+  font-weight: 600;
+}
+
+.msg__redpacket-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  opacity: 0.95;
+  overflow-wrap: anywhere;
+}
+
+.msg__redpacket-facts,
+.msg__redpacket-deadline {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.msg__redpacket-facts {
+  opacity: 0.88;
+}
+
+.msg__redpacket-deadline {
+  opacity: 0.68;
+}
+
+.msg__redpacket-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.msg__redpacket-owner {
+  font-size: var(--text-xs);
+  opacity: 0.92;
+}
+
+.msg__redpacket-claimcount {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  opacity: 0.72;
+}
+
+.msg__redpacket-claimed {
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  background: rgba(255, 255, 255, 0.16);
+  font-size: var(--text-xs);
+}
+
+.msg__redpacket-muted {
+  font-size: var(--text-xs);
+  opacity: 0.66;
+}
+
+.msg__redpacket-btn {
+  margin-left: auto;
+  padding: 5px 15px;
+  border-radius: var(--r-pill);
+  background: var(--rp-gold);
+  color: var(--rp-gold-ink);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.5;
+  transition: filter var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
+}
+
+.msg__redpacket-btn:hover {
+  filter: brightness(1.06);
+}
+
+.msg__redpacket-btn:disabled {
+  opacity: 0.68;
+}
+
+.msg__redpacket-btn--ghost {
+  background: rgba(255, 255, 255, 0.13);
+  color: var(--rp-ink);
+  font-weight: 500;
+}
+
+.msg__redpacket-error {
+  margin: 0;
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  color: #ffe4dc;
+}
+
+/* ----------------------------- 创建对话框表单 ---------------------------- */
+
+.red-form {
+  display: grid;
+  gap: var(--sp-3);
+}
+
+.red-form--upstream {
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.red-form__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  color: var(--text-dim);
+}
+
+.red-form__head svg {
+  color: var(--accent);
+}
+
+.red-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-3);
+}
+
+/* 数字输入用等宽字体，位数对齐更好扫读 */
+.red-form input[type='number'] {
+  font-family: var(--font-mono);
+}
+
+/* 原生下拉箭头需要留位，否则「Anthropic（/v1/messages）」会压到箭头上 */
+.red-form select.input {
+  padding-right: 30px;
+}
+
+/* ------------------------------ 专属领取人 ------------------------------ */
+
+.red-targets {
+  display: grid;
+  gap: 6px;
+}
+
+.red-targets__list {
+  display: grid;
+  gap: 1px;
+  max-height: 152px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+.red-targets__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--r-xs);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.red-targets__item:hover {
+  background: var(--surface-3);
+}
+
+.red-targets__item input {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.red-targets__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.red-targets__id {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.red-targets__reload {
+  justify-self: start;
+}
+
+/* --------------------------- 可用模型（客户端拉取） --------------------------- */
+
+/* 输入框 + 拉取按钮同一行；窄屏自动折行，按钮占满一行 */
+.red-models__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.red-models__row .input {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.red-models__fetch {
+  flex: none;
+  height: 40px;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+/* 按钮里的图标：钉成图标本身大小，避免行高把按钮撑高一两像素 */
+.red-models__icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  line-height: 0;
+}
+
+/* 拉取中：别再按 0.45 的禁用透明度，加载态要看得清 */
+.red-models__fetch.is-busy:disabled {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.red-models__hint {
+  margin: 0;
+}
+
+.red-models__hint--error {
+  color: var(--danger);
+}
+
+.red-models__hint--ok {
+  color: var(--accent);
+}
+
+.red-models__panel {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+/* 本文件的组件规则里有 display: grid，必须显式兜住 hidden（与 base.css 同口径） */
+.red-models__panel[hidden] {
+  display: none;
+}
+
+.red-models__bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.red-models__bar .red-models__filter {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+
+.red-models__bar-actions {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+/* 模型可能有几十上百个：给固定高度 + 内部滚动，别把对话框撑到顶 */
+.red-models__list {
+  display: grid;
+  gap: 1px;
+  max-height: 168px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  -webkit-overflow-scrolling: touch;
+}
+
+.red-models__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--r-xs);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.red-models__item:hover {
+  background: var(--surface-2);
+}
+
+.red-models__item input {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.red-models__name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.red-models__empty {
+  margin: 0;
+  padding: 6px;
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.red-models__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.red-models__count {
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  font-family: var(--font-mono);
+}
+
+/* ------------------------------- 详情面板 ------------------------------- */
+
+.red-detail {
+  display: grid;
+  gap: var(--sp-3);
+}
+
+.red-detail__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--text-md);
+}
+
+.red-detail__mark {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.red-detail__note {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.red-detail__grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 10px;
+}
+
+.red-detail__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  font-size: var(--text-xs);
+}
+
+.red-detail__label {
+  flex: none;
+  color: var(--text-mute);
+}
+
+.red-detail__value {
+  min-width: 0;
+  text-align: right;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.red-detail__grid--secret .red-detail__value {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+
+.red-detail__claims {
+  display: grid;
+  gap: 4px;
+}
+
+.red-detail__claims-title {
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+}
+
+.red-detail__claim {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  font-size: var(--text-xs);
+}
+
+.red-detail__claim-index {
+  font-family: var(--font-mono);
+  color: var(--text-mute);
+}
+
+.red-detail__claim-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.red-detail__claim-amount {
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+
+.red-detail__claim-status {
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+}
+
+.red-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.red-copy-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ------------------------------ 外链领取页 ------------------------------ */
+
+.redpage {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: var(--sp-5) var(--sp-4);
+  background: var(--bg);
+}
+
+.redpage__card {
+  display: grid;
+  gap: var(--sp-3);
+  width: min(420px, 100%);
+  padding: var(--sp-5);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+}
+
+.redpage__brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.redpage__theme {
+  margin-left: auto;
+  width: 34px;
+  height: 34px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  cursor: pointer;
+  flex: none;
+  transition: border-color var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out),
+    background-color var(--dur-2) var(--ease-out);
+}
+
+.redpage__theme:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.redpage__brand-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: linear-gradient(140deg, #cf5a4c, #a9372f);
+  color: #f6dcae;
+  flex: none;
+}
+
+.redpage__brand-name {
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+}
+
+.redpage__brand-sub {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+  color: var(--text-mute);
+}
+
+.redpage__heading {
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.redpage__heading-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.redpage__chip {
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+  font-size: var(--text-2xs);
+  line-height: 1.6;
+}
+
+.redpage__chip--open {
+  color: var(--ok);
+  border-color: color-mix(in oklab, var(--ok) 38%, transparent);
+}
+
+.redpage__chip--done,
+.redpage__chip--expired,
+.redpage__chip--cancelled {
+  color: var(--text-mute);
+}
+
+.redpage__note {
+  margin: 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.redpage__amount {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: var(--sp-2) 0;
+}
+
+.redpage__amount-num {
+  font-family: var(--font-display);
+  font-size: var(--text-4xl);
+  line-height: 1;
+  color: #b23c34;
+}
+
+.redpage__amount-unit {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.06em;
+  color: var(--text-mute);
+}
+
+.redpage__facts {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+}
+
+.redpage__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px dashed var(--line);
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.redpage__hint {
+  margin: 0;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  line-height: 1.7;
+}
+
+.redpage__hint--small {
+  font-size: var(--text-xs);
+}
+
+.redpage__claim {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 46px;
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-pill);
+  background: linear-gradient(140deg, #cf5a4c, #a9372f);
+  color: #fdf3e3;
+  font-size: var(--text-md);
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+  transition: filter var(--dur-1) var(--ease-out), opacity var(--dur-1) var(--ease-out);
+}
+
+.redpage__claim:hover {
+  filter: brightness(1.05);
+}
+
+.redpage__claim:disabled {
+  opacity: 0.66;
+  cursor: progress;
+}
+
+.redpage__status {
+  margin: 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  text-align: center;
+}
+
+.redpage__error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.redpage__state {
+  display: grid;
+  gap: 3px;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.redpage__state-label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.redpage__state-text {
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.redpage__success {
+  display: grid;
+  gap: 4px;
+  padding: var(--sp-4);
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in oklab, var(--ok) 32%, transparent);
+  background: color-mix(in oklab, var(--ok) 12%, var(--surface));
+}
+
+.redpage__success-label {
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+}
+
+.redpage__success-amount {
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  color: var(--ok);
+}
+
+.redpage__success-hint {
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--text-mute);
+}
+
+.redpage__state-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.redpage__foot {
+  margin: 0;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line-soft);
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  line-height: 1.6;
+  text-align: center;
+}
+
+/* -------------------------------- 窄屏兜底 -------------------------------- */
+
+@media (max-width: 520px) {
+  .red-pair {
+    grid-template-columns: 1fr;
+  }
+
+  .red-detail__grid {
+    grid-template-columns: 1fr;
+  }
+
+  .red-detail__claim {
+    grid-template-columns: 30px minmax(0, 1fr) auto;
+  }
+
+  .red-detail__claim-status {
+    display: none;
+  }
+
+  .msg__redpacket {
+    width: 100%;
+    min-width: 232px;
+  }
+
+  .redpage {
+    padding: var(--sp-4) var(--sp-3);
+  }
+
+  .redpage__card {
+    padding: var(--sp-4);
+  }
+}
+
+/* 320px 窄屏：拉取按钮独占一行，过滤框与「使用选中」拉满，模型名继续省略号截断 */
+@media (max-width: 380px) {
+  .red-models__row .input {
+    flex: 1 1 100%;
+  }
+
+  .red-models__fetch {
+    width: 100%;
+  }
+
+  .red-models__bar .red-models__filter {
+    flex: 1 1 100%;
+  }
+
+  .red-models__bar-actions {
+    width: 100%;
+  }
+
+  .red-models__bar-actions .btn {
+    flex: 1;
+  }
+
+  .red-models__foot .btn {
+    flex: 1;
+  }
+}

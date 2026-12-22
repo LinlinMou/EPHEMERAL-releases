@@ -1,0 +1,181 @@
+/**
+ * 状态（Presence）语义层。
+ *
+ * 与后端约定：
+ *   - 自己可设置：online / away / busy / dnd / invisible
+ *   - 别人的状态只会是：online / away / busy / dnd / offline
+ *     （invisible 在服务端被折叠成 offline，且自定义文案一起剥离，前端不能"猜"回来）
+ *
+ * 视觉上刻意不复用任何 IM 既有素材：绿点、黄月、红减号、灰空心点，全部用 Lucide 线条图标重绘。
+ */
+
+import { el } from './dom.js';
+import { icon } from './icons.js';
+
+export const PRESENCE_META = {
+  online: {
+    label: '在线',
+    tone: 'online',
+    glyph: 'circle',
+    hint: '消息即时送达',
+  },
+  away: {
+    label: '离开',
+    tone: 'away',
+    glyph: 'moon',
+    hint: '暂时离开，消息会先存进对方的离线队列',
+  },
+  busy: {
+    label: '忙碌',
+    tone: 'busy',
+    glyph: 'minus',
+    hint: '专注中，回复会慢一些',
+  },
+  dnd: {
+    label: '勿扰',
+    tone: 'dnd',
+    glyph: 'bell-off',
+    hint: '请勿打扰；消息依然会送达',
+  },
+  invisible: {
+    label: '隐身',
+    tone: 'invisible',
+    glyph: 'circle-dashed',
+    hint: '他人看到的是「离线」，但消息照常接收',
+  },
+  offline: {
+    label: '离线',
+    tone: 'offline',
+    glyph: 'circle',
+    hint: '离线消息会在对方上线后投递',
+  },
+};
+
+/** 自己可以主动设置的状态（与后端 PRESENCE_STATES 完全一致） */
+export const SELF_STATES = ['online', 'away', 'busy', 'dnd', 'invisible'];
+
+export const EMOJI_PICKS = ['✨', '🌙', '☕', '🎧', '📚', '🎯', '🌿', '🔥', '💤', '🍜', '🚀', '🧠'];
+
+export function normalizeState(raw) {
+  return Object.prototype.hasOwnProperty.call(PRESENCE_META, raw) ? raw : 'offline';
+}
+
+export function stateLabel(state) {
+  return PRESENCE_META[normalizeState(state)].label;
+}
+
+/** 状态点：在线绿点 / 离开黄月 / 忙碌红减 / 隐身灰点 / 离线灰点 */
+export function presenceDot(state, options = {}) {
+  const meta = PRESENCE_META[normalizeState(state)];
+  const node = document.createElement('span');
+  node.className = `dot${options.className ? ` ${options.className}` : ''}`;
+  node.dataset.state = meta.tone;
+  node.title = meta.label;
+  node.setAttribute('role', 'img');
+  node.setAttribute('aria-label', meta.label);
+  return node;
+}
+
+/** 状态面板里的图标（线条图形，不填充色块） */
+export function presenceGlyph(state, size = 14) {
+  const meta = PRESENCE_META[normalizeState(state)];
+  return icon(meta.glyph, { size, stroke: state === 'busy' ? 2.2 : 1.8 });
+}
+
+/**
+ * 文本行里的状态指示：
+ *   在线 → 绿点；离开 → 黄月亮；忙碌 → 红减号；勿扰 → 红铃铛划掉；
+ *   离线/隐身 → 灰色空心点（隐身再多一圈虚线）
+ */
+export function presenceIndicator(state, size = 13) {
+  const meta = PRESENCE_META[normalizeState(state)];
+  if (meta.tone === 'online' || meta.tone === 'offline' || meta.tone === 'invisible') {
+    return presenceDot(state);
+  }
+  return el(
+    'span',
+    {
+      class: 'state-glyph',
+      dataset: { state: meta.tone },
+      role: 'img',
+      title: meta.label,
+      'aria-label': meta.label,
+    },
+    icon(meta.glyph, { size, stroke: 2 }),
+  );
+}
+
+/**
+ * 头像右下角的状态徽标：圆底 + 状态符号。
+ * 在线用实心绿点、隐身用灰色虚线圆环，其余用对应线条图标。
+ */
+export function presenceBadge(state, options = {}) {
+  const meta = PRESENCE_META[normalizeState(state)];
+  const badge = el('span', {
+    class: `presence-badge${options.className ? ` ${options.className}` : ''}`,
+    dataset: { state: meta.tone },
+    role: 'img',
+    title: meta.label,
+    'aria-label': meta.label,
+  });
+
+  if (meta.tone === 'online') {
+    badge.append(el('span', { class: 'presence-badge__dot' }));
+  } else if (meta.tone === 'offline' || meta.tone === 'invisible') {
+    badge.append(el('span', { class: 'presence-badge__ring' }));
+  } else {
+    badge.append(icon(meta.glyph, { size: 10, stroke: 2 }));
+  }
+  return badge;
+}
+
+/** 自定义状态的一行展示（emoji + 文本），空则返回 '' */
+export function customStatusText(view) {
+  if (!view) return '';
+  const parts = [];
+  if (view.emoji) parts.push(view.emoji);
+  if (view.customText) parts.push(view.customText);
+  return parts.join(' ');
+}
+
+/**
+ * 合并单条状态，按 updated_at 丢弃过期广播。
+ * 服务端的状态广播有限流（默认 5 次/分钟），被压住的尾随补发可能晚于新状态到达，
+ * 所以这里必须做单调性保护，否则 UI 会来回跳。
+ */
+export function mergePresence(map, wire) {
+  if (!wire || typeof wire.user_id !== 'string') return false;
+  const prev = map.get(wire.user_id);
+  if (prev && typeof prev.updatedAt === 'number' && wire.updated_at < prev.updatedAt) return false;
+
+  const next = {
+    userId: wire.user_id,
+    state: normalizeState(wire.state),
+    customText: wire.custom_text ?? '',
+    emoji: wire.emoji ?? '',
+    updatedAt: typeof wire.updated_at === 'number' ? wire.updated_at : Date.now(),
+  };
+  map.set(wire.user_id, next);
+  return true;
+}
+
+export function presenceOf(map, userId) {
+  return map.get(userId) ?? null;
+}
+
+export function publicStateOf(map, userId) {
+  const view = map.get(userId);
+  return view ? view.state : 'offline';
+}
+
+/**
+ * 自己设置的"显示名"：只剩去掉首尾空白、截断。
+ * 后端还会再做一次控制字符清洗与长度限制，这里只是提前反馈用户体验。
+ */
+export function sanitizeCustomText(value) {
+  return Array.from(String(value ?? '').trim()).slice(0, 32).join('');
+}
+
+export function sanitizeEmoji(value) {
+  return Array.from(String(value ?? '').trim()).slice(0, 24).join('');
+}

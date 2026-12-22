@@ -1,0 +1,93 @@
+:root {
+  color-scheme: dark;
+  --bg: #0a0b0c;
+  --green: #b7d47f;
+  --text: #f4f3ee;
+  --dim: #9aa39b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(100% 80% at 50% -10%, rgba(183, 212, 127, 0.1), transparent 60%),
+    var(--bg);
+  color: var(--text);
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+  user-select: none;
+}
+
+.error {
+  width: min(440px, calc(100vw - 48px));
+  padding: 34px 30px 28px;
+  border: 1px solid rgba(183, 212, 127, 0.16);
+  border-radius: 18px;
+  background: rgba(23, 28, 24, 0.86);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.4);
+  text-align: center;
+}
+
+.error__logo {
+  width: 58px;
+  height: 58px;
+  border-radius: 16px;
+}
+
+.error__title {
+  margin: 14px 0 8px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.error__message {
+  margin: 0 0 22px;
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+.error__actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
+
+.error__button {
+  height: 34px;
+  padding: 0 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.error__button:hover {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.error__button--primary {
+  border-color: rgba(183, 212, 127, 0.55);
+  background: rgba(183, 212, 127, 0.12);
+  color: var(--green);
+}
+
+.error__button--primary:hover {
+  background: rgba(183, 212, 127, 0.2);
+}

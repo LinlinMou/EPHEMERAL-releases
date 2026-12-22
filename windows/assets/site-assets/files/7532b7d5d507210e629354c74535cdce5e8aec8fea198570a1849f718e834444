@@ -1,0 +1,669 @@
+/**
+ * 转发 / 合并转发：**纯数据层**（没有任何 DOM 操作，也不碰 store / socket）。
+ *
+ * 为什么单独一层：同一条消息要被三个地方按同一口径解释 ——
+ *   1) 发送：把本地消息数组压成一份 forward 信封（buildForwardEnvelope / buildSingleForward）；
+ *   2) 会话列表 / 引用 / 本地搜索：一行可读预览（forwardPreviewOf）；
+ *   3) 消息流里的卡片与详情弹窗（components/forward-view.js 只负责画）。
+ * 三处口径必须一致，否则会出现「卡片写 3 条、点开只有 2 条」「预览里是 JSON」这类对不上的问题。
+ *
+ * 与 `src/messages/forward.ts` 的常量必须逐项对齐：服务端**不信任客户端**，会用同一组上限
+ * 再规范化一次（丢弃坏节点、截断正文、超限就 413）。前端提前裁剪，是为了让用户在点「发送」
+ * 之前就知道内容被截掉了，而不是发出去之后才收到一个 invalid_request。
+ */
+
+import { byteLength } from './dom.js';
+
+/* ------------------------------ 与服务端对齐的常量 ------------------------------ */
+
+/** body 里的版本号（形状变化时用于读路径兼容） */
+export const FORWARD_BODY_VERSION = 1;
+/** 单次转发最多多少个节点 */
+export const MAX_FORWARD_ITEMS = 50;
+/** 单个节点正文最多多少码点（按码点截断，不劈开 emoji） */
+export const MAX_FORWARD_TEXT_CODEPOINTS = 2000;
+/** 整个 body 的序列化上限（服务端留 2KB 给外层信封） */
+export const MAX_FORWARD_BODY_BYTES = 30 * 1024;
+/** 一个节点最多携带几个媒体引用 */
+export const MAX_FORWARD_MEDIA_PER_ITEM = 4;
+/** 标题 / 来源 / 预览的展示长度上限 */
+export const MAX_FORWARD_TITLE_CODEPOINTS = 60;
+export const MAX_FORWARD_SOURCE_CODEPOINTS = 60;
+export const MAX_FORWARD_PREVIEW_CODEPOINTS = 100;
+/** 没给标题时的默认标题（服务端同一份兜底文案） */
+export const DEFAULT_FORWARD_TITLE = '聊天记录';
+
+/** 节点允许的类型；未知类型一律按纯文本处理（与服务端 FORWARD_ITEM_TYPES 一致） */
+const ITEM_TYPES = ['text', 'markdown', 'image', 'file', 'audio', 'system'];
+/** 附件类消息类型（会映射成节点里的 media 引用） */
+const MEDIA_TYPES = new Set(['image', 'file', 'audio']);
+/** 提醒等提及最多带多少个（与服务端一致） */
+const MAX_MENTIONS = 20;
+
+/** 控制符 / 双向控制符：单行展示文本里必须全部去掉，否则会打乱排版 */
+const CONTROL_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+/**
+ * 正文用的控制符表：**保留 \n**（\u000a）。
+ *
+ * 换行是聊天记录内容的一部分（代码、歌词、分行发的消息），压掉它等于改写了别人的话；
+ * 但其它 C0/C1 字符（回车、垂直制表、DEL…）和 bidi 控制符仍然要清掉 ——
+ * 它们能把气泡排版搞乱，且用户自己也看不见。
+ */
+const CONTROL_BODY_RE =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+/** 外链只认 http(s)：`javascript:` / `data:` 绝不能出现在媒体引用里 */
+const HTTP_URL_RE = /^https?:\/\//i;
+/** 平台媒体 id（uuid）。与 media.js / 服务端 MEDIA_NAME_RE 同形 */
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const UUID_FULL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MENTION_ID_RE = /^(\d{5,20}|all)$/;
+
+const MEDIA_TYPE_LABEL = { image: '[图片]', file: '[文件]', audio: '[语音]' };
+
+/* --------------------------------- 小工具 ---------------------------------- */
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 按码点截断（不是 UTF-16 码元，避免把 emoji / 生僻字劈成半个代理对） */
+function clampPoints(text, max) {
+  const points = Array.from(String(text ?? ''));
+  return points.length > max ? points.slice(0, max).join('') : points.join('');
+}
+
+/**
+ * 单行展示文本：去控制符 + 压平空白 + 按码点截断。
+ *
+ * 用于名字、标题、来源、预览 —— 它们必须是一行，否则会话列表/引用气泡会被撑高。
+ */
+function cleanText(raw, maxCodepoints) {
+  if (typeof raw !== 'string') return '';
+  const flattened = raw.replace(CONTROL_RE, '').replace(/\s+/g, ' ').trim();
+  return clampPoints(flattened, maxCodepoints);
+}
+
+/**
+ * 正文清洗：**保留换行**，只去掉控制符。
+ *
+ * 与服务端 `forward.ts` 的 cleanBodyText 逐条对齐：\r\n→\n、去掉 C0/C1 与 bidi 控制符、
+ * 压掉行尾空格、连续 3 个以上空行压成 2 个、按码点截断。
+ * 为什么不能复用 cleanText：那会把换行压成空格，一条分行发的消息转发出去就变成一大坨，
+ * 「聊天记录」也就失去了可读性。
+ */
+function cleanBodyText(raw, maxCodepoints) {
+  if (typeof raw !== 'string') return '';
+  const normalized = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(CONTROL_BODY_RE, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return clampPoints(normalized, maxCodepoints);
+}
+
+function finiteNumber(raw) {
+  const value = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+  return Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * 时间归一化：接受秒或毫秒，统一成毫秒。
+ * 明显越界的时间钳到当前时间，免得做出一条「1970 年的聊天记录」把详情里的时间画乱。
+ */
+function normalizeTime(raw, now) {
+  const value = finiteNumber(raw);
+  if (value === undefined || value <= 0) return now;
+  const ms = value < 100_000_000_000 ? value * 1000 : value;
+  if (ms < 1 || ms > now + 24 * 60 * 60 * 1000) return now;
+  return Math.round(ms);
+}
+
+/** 从消息体里取出平台媒体 id（兼容裸 uuid / media: / /api/media/ 三种写法） */
+function mediaIdOf(body) {
+  if (typeof body !== 'string') return '';
+  const raw = body.trim();
+  if (!raw) return '';
+  const prefixed = raw.startsWith('media:') ? raw.slice(6) : raw.replace(/^.*\/api\/media\//, '');
+  const match = UUID_RE.exec(prefixed);
+  return match ? match[0].toLowerCase() : '';
+}
+
+/** 一条消息的权威时间：服务端确认时间优先（与 message-list 的排序口径一致） */
+function forwardTimeOf(message) {
+  const server = Number(message?.serverCreatedAt);
+  if (Number.isFinite(server) && server > 0) return Math.round(server);
+  const at = Number(message?.createdAt);
+  return Number.isFinite(at) && at > 0 ? Math.round(at) : Date.now();
+}
+
+/** 还没被服务端 ACK 的乐观消息：id 形如 `local:<clientMsgId>` */
+function isPendingMessage(message) {
+  return String(message?.id ?? '').startsWith('local:');
+}
+
+function senderKindOf(type, fromKind) {
+  if (type === 'system' || fromKind === 'system') return 'system';
+  return fromKind === 'bot' ? 'bot' : 'user';
+}
+
+/* ------------------------------- 预览 / 摘要 -------------------------------- */
+
+/** 媒体节点的可读占位（预览、降级文本、外链卡片都用它） */
+export function forwardMediaLabel(media) {
+  if (!isPlainObject(media)) return '';
+  const name = typeof media.name === 'string' ? media.name : '';
+  switch (media.type) {
+    case 'image':
+      return '[图片]';
+    case 'audio': {
+      const seconds = Math.max(0, Math.round((Number(media.duration_ms) || 0) / 1000));
+      return seconds > 0 ? `[语音] ${seconds}″` : '[语音]';
+    }
+    default:
+      return name ? `[文件 ${name}]` : '[文件]';
+  }
+}
+
+/** 一个节点的**单行**摘要：「发送者：内容 / [媒体占位]」（预览用，必然压平换行） */
+export function forwardItemPreview(item) {
+  if (!isPlainObject(item)) return '';
+  const text = typeof item.text === 'string' ? item.text.trim() : '';
+  const media = Array.isArray(item.media) ? item.media : [];
+  const body = text || media.map(forwardMediaLabel).filter(Boolean).join(' ');
+  return cleanText(`${item.name ?? '成员'}：${body}`, MAX_FORWARD_PREVIEW_CODEPOINTS);
+}
+
+/**
+ * 一行预览：`[聊天记录] 张三：你好 等 3 条`。
+ * 会话列表 / 引用 / 离线通知共用这一份文案（服务端同形）。
+ */
+export function buildForwardPreview(items, title = DEFAULT_FORWARD_TITLE) {
+  const list = Array.isArray(items) ? items : [];
+  const name = cleanText(title, MAX_FORWARD_TITLE_CODEPOINTS) || DEFAULT_FORWARD_TITLE;
+  if (list.length === 0) return `[${name}]`;
+  const first = forwardItemPreview(list[0]);
+  const suffix = list.length > 1 ? ` 等 ${list.length} 条` : '';
+  return cleanText(`[${name}] ${first}${suffix}`, MAX_FORWARD_PREVIEW_CODEPOINTS);
+}
+
+/* ------------------------------ 读路径（宽容） ------------------------------ */
+
+function normalizeMention(raw) {
+  if (!isPlainObject(raw)) return null;
+  const rawId = raw.id;
+  const id = typeof rawId === 'string' ? rawId.trim() : typeof rawId === 'number' ? String(rawId) : '';
+  if (!MENTION_ID_RE.test(id)) return null;
+  const name = cleanText(raw.name, 32) || (id === 'all' ? '全体成员' : id);
+  const kind = id === 'all' ? 'all' : raw.kind === 'bot' ? 'bot' : 'user';
+  return { id, name, kind };
+}
+
+function normalizeMentions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (out.length >= MAX_MENTIONS) break;
+    const mention = normalizeMention(entry);
+    if (!mention || seen.has(mention.id)) continue;
+    seen.add(mention.id);
+    out.push(mention);
+  }
+  return out;
+}
+
+function normalizeMedia(raw) {
+  if (!isPlainObject(raw)) return null;
+  const type = raw.type === 'image' ? 'image' : raw.type === 'audio' || raw.type === 'voice' ? 'audio' : 'file';
+  const rawId = typeof raw.media_id === 'string' ? raw.media_id.trim().toLowerCase() : '';
+  const mediaId = UUID_FULL_RE.test(rawId) ? rawId : '';
+  const url =
+    typeof raw.url === 'string' && HTTP_URL_RE.test(raw.url.trim()) ? raw.url.trim().slice(0, 2048) : '';
+  // 既没有合法 media id 也没有合法外链：这个引用没法渲染，直接丢弃
+  if (!mediaId && !url) return null;
+  const ref = { type };
+  if (mediaId) ref.media_id = mediaId;
+  if (url) ref.url = url;
+  const name = cleanText(raw.name, 100);
+  if (name) ref.name = name;
+  const size = finiteNumber(raw.size);
+  if (size !== undefined && size >= 0) ref.size = Math.trunc(size);
+  const mime = cleanText(raw.mime, 100);
+  if (mime) ref.mime = mime;
+  const duration = finiteNumber(raw.duration_ms ?? raw.durationMs);
+  if (duration !== undefined && duration >= 0) ref.duration_ms = Math.trunc(Math.min(duration, 24 * 60 * 60 * 1000));
+  return ref;
+}
+
+/**
+ * 单个节点规范化。形状不对时返回 null（只丢这一条，不让整份记录读不出来）——
+ * 读路径必须宽容：发送端可能是老版本客户端或第三方实现。
+ */
+function normalizeItem(raw, now) {
+  if (!isPlainObject(raw)) return null;
+  const rawType = typeof raw.type === 'string' ? raw.type : 'text';
+  const type = ITEM_TYPES.includes(rawType) ? rawType : 'text';
+
+  const rawFrom = typeof raw.from === 'string' ? raw.from.trim().slice(0, 64) : '';
+  const from = rawFrom || (type === 'system' ? 'system' : '');
+  if (!from) return null;
+
+  const kind = senderKindOf(type, raw.kind);
+  const name = cleanText(raw.name, 32) || (kind === 'system' ? '系统' : '成员');
+  // 正文保留换行：服务端存的就是原样正文，读路径压平会导致「本机两行、对方一行」
+  const text = cleanBodyText(raw.text, MAX_FORWARD_TEXT_CODEPOINTS);
+
+  const media = [];
+  if (Array.isArray(raw.media)) {
+    for (const entry of raw.media) {
+      const ref = normalizeMedia(entry);
+      if (!ref) continue;
+      media.push(ref);
+      if (media.length >= MAX_FORWARD_MEDIA_PER_ITEM) break;
+    }
+  }
+  // 纯文本节点必须有内容；媒体节点可以没有文字（图片/语音本身就是内容）
+  if (!text && media.length === 0) return null;
+
+  const item = { from, name, kind, time: normalizeTime(raw.time, now), type, text };
+  const mentions = normalizeMentions(raw.mentions);
+  if (mentions.length > 0) item.mentions = mentions;
+  if (media.length > 0) item.media = media;
+  const caption = cleanText(raw.caption, 1000);
+  if (caption) item.caption = caption;
+  return item;
+}
+
+/**
+ * 解析 forward body。解析失败 / 形状不对时返回空数组，绝不抛异常：
+ * 消息流里一条坏数据不应该让整列渲染崩掉。
+ *
+ * @param {unknown} body
+ * @returns {Array<object>}
+ */
+export function parseForwardBody(body) {
+  if (typeof body !== 'string' || body.length === 0) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return [];
+  }
+  // 兼容 `{ v: 1, items: [...] }` 与裸数组（老客户端 / 手写 body）
+  const list = Array.isArray(parsed) ? parsed : isPlainObject(parsed) ? parsed.items : null;
+  if (!Array.isArray(list)) return [];
+  const now = Date.now();
+  const items = [];
+  for (const entry of list) {
+    if (items.length >= MAX_FORWARD_ITEMS) break;
+    const item = normalizeItem(entry, now);
+    if (item) items.push(item);
+  }
+  return items;
+}
+
+/** 从消息里读节点（非 forward 消息返回空数组） */
+export function forwardItemsOf(message) {
+  if (!message || message.type !== 'forward') return [];
+  return parseForwardBody(message.body);
+}
+
+/** 标题：服务端规范化过，但第三方实现可能没给，统一兜底 */
+function titleOf(message) {
+  const meta = isPlainObject(message?.meta) ? message.meta : {};
+  return cleanText(meta.title, MAX_FORWARD_TITLE_CODEPOINTS) || DEFAULT_FORWARD_TITLE;
+}
+
+/**
+ * forward 消息的展示元信息（卡片 / 详情 / 预览都读这一份）。
+ *
+ * 尽量以 body 里真实的节点为准：meta.count 可能被伪造或过期，
+ * 而「点开看到几条」才是用户能验证的事实。
+ */
+export function forwardMetaOf(message) {
+  const meta = isPlainObject(message?.meta) ? message.meta : {};
+  const items = forwardItemsOf(message);
+  const title = titleOf(message);
+  const count = items.length > 0 ? items.length : Math.max(0, Math.trunc(Number(meta.count) || 0));
+  const rawPreview =
+    typeof meta.preview === 'string' ? cleanText(meta.preview, MAX_FORWARD_PREVIEW_CODEPOINTS) : '';
+  const preview = rawPreview || buildForwardPreview(items, title);
+  const source = cleanText(meta.source, MAX_FORWARD_SOURCE_CODEPOINTS);
+  return { title, count, preview, source, items };
+}
+
+/**
+ * 会话列表 / 引用气泡里的一行预览（`[聊天记录] 张三：你好 等 3 条`）。
+ * 注意：它**必然是单行**（cleanText 压平换行），卡片里的正文才保留换行。
+ *
+ * @param {object} message
+ * @returns {string}
+ */
+export function forwardPreviewOf(message) {
+  return forwardMetaOf(message).preview;
+}
+
+/* ------------------------------ 写路径（严格） ------------------------------ */
+
+/** 默认发送者展示名：消息快照字段优先，都缺失时才降级成「我 / 成员 / Bot / 系统」 */
+function defaultSenderNameOf(message) {
+  if (!message) return '成员';
+  const snapshot = [message.senderCard, message.senderName]
+    .map((value) => (typeof value === 'string' ? value.trim() : ''))
+    .find((value) => value.length > 0);
+  if (snapshot) return clampPoints(snapshot, 32);
+  const kind = senderKindOf(message.type, message.fromKind);
+  if (kind === 'system') return '系统';
+  if (kind === 'bot') return 'Bot';
+  return message.direction === 'out' ? '我' : '成员';
+}
+
+/** 附件消息 -> 节点里的 media 引用；引用不可用时返回 null（调用方降级成文本占位） */
+function mediaRefOf(kind, message, meta) {
+  const type = kind === 'audio' ? 'audio' : kind === 'file' ? 'file' : 'image';
+  const body = typeof message.body === 'string' ? message.body.trim() : '';
+  const ref = { type };
+  const mediaId = mediaIdOf(body);
+  if (mediaId) ref.media_id = mediaId;
+  else if (HTTP_URL_RE.test(body)) ref.url = body.slice(0, 2048);
+  else return null;
+
+  const name = cleanText(meta.name, 100);
+  if (name) ref.name = name;
+  const size = finiteNumber(meta.size);
+  if (size !== undefined && size >= 0) ref.size = Math.trunc(size);
+  const mime = cleanText(meta.mime, 100);
+  if (mime) ref.mime = mime;
+  if (type === 'audio') {
+    const duration = finiteNumber(meta.durationMs ?? meta.duration_ms);
+    if (duration !== undefined && duration > 0) ref.duration_ms = Math.trunc(Math.min(duration, 24 * 60 * 60 * 1000));
+  }
+  return ref;
+}
+
+function itemMentionsOf(meta) {
+  return normalizeMentions(meta?.mentions);
+}
+
+/**
+ * 把一条本地消息转成一个转发节点。
+ *
+ * @param {object} message 本地消息（store 数组里的同一引用）
+ * @param {string} [senderName] 发送者展示名（群名片 > 昵称；不给就按消息快照兜底）
+ * @returns {object | null} 节点；无法表达这条消息时返回 null
+ */
+export function forwardItemOf(message, senderName) {
+  if (!isPlainObject(message)) return null;
+  const type = typeof message.type === 'string' && message.type ? message.type : 'text';
+  const meta = isPlainObject(message.meta) ? message.meta : {};
+  const name = cleanText(senderName, 32) || defaultSenderNameOf(message);
+  // from 必须是稳定标识：服务端会按它渲染头像/去重，空值会让整个节点被丢弃。
+  // 极少数导入的历史没有 from，这里给一个不会与他人冲突的本机占位值。
+  const from =
+    String(message.from ?? '').trim() ||
+    (type === 'system' ? 'system' : message.direction === 'out' ? 'self' : 'member');
+  const kind = senderKindOf(type, message.fromKind);
+  const base = { from, name, kind, time: forwardTimeOf(message) };
+
+  if (type === 'text' || !message.type) {
+    // 正文保留换行（cleanBodyText）；预览/卡片另走压平路径
+    const text = cleanBodyText(message.body, MAX_FORWARD_TEXT_CODEPOINTS);
+    if (!text) return null;
+    const item = { ...base, type: 'text', text };
+    const mentions = itemMentionsOf(meta);
+    if (mentions.length > 0) item.mentions = mentions;
+    return item;
+  }
+
+  if (type === 'markdown') {
+    // Markdown 也按原文存：渲染层可以选择渲染、也可以当纯文本显示，压平会毁掉列表/代码块
+    const text = cleanBodyText(message.body, MAX_FORWARD_TEXT_CODEPOINTS);
+    if (!text) return null;
+    const item = { ...base, type: 'markdown', text };
+    const mentions = itemMentionsOf(meta);
+    if (mentions.length > 0) item.mentions = mentions;
+    return item;
+  }
+
+  if (type === 'system') {
+    const text = cleanBodyText(message.body, MAX_FORWARD_TEXT_CODEPOINTS);
+    return text ? { ...base, type: 'system', text } : null;
+  }
+
+  if (type === 'redpacket') {
+    // 红包正文只是服务端红包 id，原样转出去在别的会话里根本不存在；
+    // 合并转发把它压成一行可读文本，作为「聊天记录」里的一条，语义上仍然成立。
+    const note = cleanText(meta.note, 100);
+    return { ...base, type: 'text', text: note ? `[Token红包] ${note}` : '[Token红包]' };
+  }
+
+  if (MEDIA_TYPES.has(type)) {
+    const media = mediaRefOf(type, message, meta);
+    if (!media) {
+      // 既不是平台媒体 id 也不是 http(s) 外链：这个节点没法渲染成附件。
+      // 这里降级成一行占位文本，而不是返回 null —— 否则用户会看到
+      // 「选了 5 条、只转发出去 4 条」这种静默丢内容的行为。
+      const label = MEDIA_TYPE_LABEL[type] ?? '[附件]';
+      const fileName = cleanText(meta.name, 100);
+      return { ...base, type: 'text', text: fileName ? `${label} ${fileName}` : label };
+    }
+    const item = { ...base, type, text: '', media: [media] };
+    const caption = cleanText(meta.caption, 1000);
+    if (caption) item.caption = caption;
+    const mentions = itemMentionsOf(meta);
+    if (mentions.length > 0) item.mentions = mentions;
+    return item;
+  }
+
+  // 未知类型（video / 位置等）：不猜它的语义，宁可不转发也不发一条乱码出去
+  return null;
+}
+
+/** body 序列化（与服务端 buildForwardBody 同形） */
+function serializeItems(items) {
+  return JSON.stringify({ v: FORWARD_BODY_VERSION, items });
+}
+
+/**
+ * 按 30KB 上限裁剪节点数组：先整条丢末尾，只剩一条还超就按码点二分截断正文。
+ *
+ * 为什么从末尾丢：用户在合并转发里是按时间顺序选的，越靠后越「次要」；
+ * 而单条正文才需要截断——那是最后手段，截断也尽量保留可读内容。
+ */
+function fitBodyBytes(items) {
+  let list = items.slice(0, MAX_FORWARD_ITEMS);
+  while (list.length > 1 && byteLength(serializeItems(list)) > MAX_FORWARD_BODY_BYTES) {
+    list = list.slice(0, -1);
+  }
+  if (list.length === 0) return list;
+  if (byteLength(serializeItems(list)) <= MAX_FORWARD_BODY_BYTES) return list;
+
+  const only = list[0];
+  const points = Array.from(typeof only.text === 'string' ? only.text : '');
+  // 二分而不是逐字符删：2000 码点的逐次 stringify 是 O(n²)，用户会感到卡顿
+  let low = 0;
+  let high = points.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = { ...only, text: points.slice(0, mid).join('') };
+    if (byteLength(serializeItems([candidate])) <= MAX_FORWARD_BODY_BYTES) low = mid;
+    else high = mid - 1;
+  }
+  return [{ ...only, text: points.slice(0, low).join('') }];
+}
+
+/**
+ * 合并转发：把一批本地消息压成一条 `type:'forward'` 的信封。
+ *
+ * @param {Array<object>} messages 选中的消息（顺序即节点顺序）
+ * @param {{
+ *   title?: string,
+ *   source?: string,
+ *   nameOf?: (message: object) => string,
+ * }} [options]
+ *   title  —— 卡片标题（默认「聊天记录」）；
+ *   source —— 来源会话名（可选，卡片上显示「来自 XX」）；
+ *   nameOf —— 发送者取名回调（群名片优先这类口径由调用方给，数据层不猜）。
+ * @returns {null | { type: 'forward', body: string, meta: object }} 没有可转发内容时返回 null
+ */
+export function buildForwardEnvelope(messages, options = {}) {
+  const nameOf =
+    typeof options.nameOf === 'function' ? options.nameOf : (message) => defaultSenderNameOf(message);
+  const items = [];
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || message.recalled) continue;
+    // 本地乐观消息（local:）还没被服务端 ACK：别的设备/接收方拿不到它的媒体与正文，
+    // 放进去只会得到一条内容残缺的节点。
+    if (isPendingMessage(message)) continue;
+    if (items.length >= MAX_FORWARD_ITEMS) break;
+
+    if (message.type === 'forward') {
+      // 合并转发一条「聊天记录」时展开它的节点，而不是再套一层：
+      // 否则 A 转 B、B 转 C 会变成无限嵌套的俄罗斯套娃（也与 OneBot 侧扁平化一致）。
+      for (const nested of forwardItemsOf(message)) {
+        if (items.length >= MAX_FORWARD_ITEMS) break;
+        items.push(nested);
+      }
+      continue;
+    }
+    const item = forwardItemOf(message, nameOf(message));
+    if (item) items.push(item);
+  }
+  if (items.length === 0) return null;
+
+  const trimmed = fitBodyBytes(items);
+  if (trimmed.length === 0) return null;
+  const title = cleanText(options.title, MAX_FORWARD_TITLE_CODEPOINTS) || DEFAULT_FORWARD_TITLE;
+  const source = cleanText(options.source, MAX_FORWARD_SOURCE_CODEPOINTS);
+  const meta = {
+    title,
+    count: trimmed.length,
+    preview: buildForwardPreview(trimmed, title),
+  };
+  if (source) meta.source = source;
+  return { type: 'forward', body: serializeItems(trimmed), meta };
+}
+
+/**
+ * 单条「转发」：复制原消息的 type/body/meta，去掉只在本会话里有意义的字段。
+ *
+ * 为什么不能直接把原消息的 envelope 重发：
+ *   - `meta.reply_to` 指向的那条消息只存在于本会话，换到别的会话对方永远找不到；
+ *   - `meta.context` 是给当前 Bot 的对话上下文，转发出去等于把与本会话的私聊内容泄露给新对象；
+ *   - `meta.forwarded` 是上一次转发的署名，必须换成「谁把它转发给你」。
+ * 注意：forward 类型的信封在服务端会被 normalizeForwardEnvelope 规范化，只保留
+ * title/count/preview/source/reply_to，所以 meta.forwarded 对「转发一条聊天记录」不会生效；
+ * UI 上也就不承诺「转发的」标签（标题保持原样，由 title 本身表达）。
+ *
+ * @param {object} message
+ * @param {{ name?: string }} [options]
+ * @returns {{ ok: true, envelope: object } | { ok: false, reason: string }}
+ */
+export function buildSingleForward(message, options = {}) {
+  const ability = forwardabilityOf(message);
+  if (!ability.single) {
+    const reason =
+      message && message.type === 'redpacket'
+        ? '红包不支持单独转发，请改用「合并转发」'
+        : ability.reason || '这条消息不能转发';
+    return { ok: false, reason };
+  }
+
+  const type = typeof message.type === 'string' && message.type ? message.type : 'text';
+  const origMeta = isPlainObject(message.meta) ? message.meta : {};
+  const from = String(message.from ?? '').trim();
+  const forwarded = { name: cleanText(options.name, 32) || defaultSenderNameOf(message) };
+  if (from) forwarded.from = from.slice(0, 64);
+
+  const meta = {};
+  for (const [key, value] of Object.entries(origMeta)) {
+    if (key === 'reply_to' || key === 'context' || key === 'forwarded') continue;
+    if (value === undefined || value === null) continue;
+    meta[key] = value;
+  }
+  meta.forwarded = forwarded;
+
+  if (type === 'forward') {
+    // 转发一份聊天记录 = 原样复制节点与标题：标题会在服务端保留，但 meta.forwarded 会被丢掉，
+    // 所以这里不造「转发的」前缀（否则本机看到的名字和接收方看到的不一致）。
+    const items = forwardItemsOf(message);
+    meta.title = cleanText(origMeta.title, MAX_FORWARD_TITLE_CODEPOINTS) || DEFAULT_FORWARD_TITLE;
+    meta.count = items.length;
+    meta.preview = buildForwardPreview(items, meta.title);
+    return { ok: true, envelope: { type: 'forward', body: String(message.body ?? ''), meta } };
+  }
+
+  /**
+   * 普通消息：正文**原样复制**，不再过 cleanBodyText ——
+   * 原消息是用户自己发的，换行/缩进都是内容；转发只是一次拷贝，不是二次编辑。
+   */
+  return { ok: true, envelope: { type, body: String(message.body ?? ''), meta } };
+}
+
+/* ------------------------------- 菜单可用性 -------------------------------- */
+
+/**
+ * 这条消息能怎么转发（右键菜单 / 长按菜单 / 多选入口共用这一份判断）。
+ *
+ * @param {object} message
+ * @returns {{ single: boolean, merge: boolean, reason: string }}
+ *   single —— 能否「转发」（要求能原样重发一条等价消息）；
+ *   merge  —— 能否进入「合并转发」（要求能变成一个可读节点）；
+ *   reason —— 不可用时的中文原因（用于禁用项的说明气泡）。
+ */
+export function forwardabilityOf(message) {
+  const result = { single: false, merge: false, reason: '' };
+  if (!isPlainObject(message)) return result;
+  const type = typeof message.type === 'string' && message.type ? message.type : 'text';
+
+  if (type === 'system') {
+    result.reason = '系统提示不能转发';
+    return result;
+  }
+  if (message.recalled) {
+    result.reason = '已撤回的消息不能转发';
+    return result;
+  }
+  if (isPendingMessage(message)) {
+    result.reason = '这条消息还没发送完成，暂时不能转发';
+    return result;
+  }
+
+  const body = typeof message.body === 'string' ? message.body : '';
+
+  if (type === 'redpacket') {
+    // 红包的 body 是服务端红包 id：单条转发到别的会话里根本不存在这个 id，
+    // 打开必然失败。合并转发会把它压成一行文本，因此仍可用。
+    result.merge = true;
+    result.reason = '红包不支持单独转发，可以「合并转发」';
+    return result;
+  }
+
+  if (type === 'forward') {
+    const items = forwardItemsOf(message);
+    result.single = items.length > 0;
+    result.merge = items.length > 0;
+    if (items.length === 0) result.reason = '这条聊天记录没有可转发的内容';
+    return result;
+  }
+
+  if (type === 'text' || type === 'markdown' || !message.type) {
+    result.single = body.trim().length > 0;
+    result.merge = result.single;
+    if (!result.single) result.reason = '这条消息没有内容';
+    return result;
+  }
+
+  if (MEDIA_TYPES.has(type)) {
+    // 上传中的附件 body 还是空的：此时转发出去对方拿不到文件
+    result.single = body.trim().length > 0;
+    result.merge = result.single;
+    if (!result.single) result.reason = '附件还没上传完成，暂时不能转发';
+    return result;
+  }
+
+  result.reason = '这种消息暂不支持转发';
+  return result;
+}

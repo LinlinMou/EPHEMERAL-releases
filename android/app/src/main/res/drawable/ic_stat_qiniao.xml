@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  通知栏小图标（24dp）。系统只保留 alpha，所以整图纯白描边、无填充。
+  图形同样来自 public/favicon.svg 的两条 path；translate 0.5 把墨迹的几何中心 (11.5, 11.5)
+  对到 24dp 正中，墨迹实际占约 20.8dp（含描边 1.6..22.4），符合通知图标的留白要求。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <group
+        android:translateX="0.5"
+        android:translateY="0.5">
+
+        <!-- 叶片轮廓 -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="1.8" />
+
+        <!-- 叶脉 -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="1.8" />
+    </group>
+</vector>

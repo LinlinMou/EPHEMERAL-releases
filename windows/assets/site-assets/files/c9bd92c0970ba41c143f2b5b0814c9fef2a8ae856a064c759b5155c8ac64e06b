@@ -1,0 +1,601 @@
+/**
+ * 图片查看器（v75，灯箱）：双指 pinch 缩放（1–5×）、单指拖动平移、双击放大/还原、
+ * 滚轮缩放、切换图片重置、边界回弹；保留原有的「点背景 / 点叉 / Esc 关闭」。
+ *
+ * 为什么单独成模块（而不是留在 components/attachment.js）：
+ *   灯箱的交互（手势、几何、回弹）与「消息附件渲染」是两件事，分开之后
+ *   `attachment.js` 只负责气泡，空间/资料卡/媒体缓存页也能复用同一个查看器。
+ *   对外契约保持不变：`openLightbox({ url, name })` / `closeActiveLightbox()`，
+ *   DOM 结构（`.lightbox` / `.lightbox__panel` / `.lightbox__pic` / `.lightbox__bar` /
+ *   `.lightbox__name` / `.lightbox__close`）与 CSS（css/media.css）继续沿用，
+ *   所以 actions.js 的 `closeActiveLightbox()`、space.js 的 `openLightbox()` 都不用改。
+ *
+ * 几何约定：
+ *   · 图片本身用 `transform: translate(tx,ty) scale(k)` 变换，`k` 以**布局尺寸**为基准
+ *     （即页面未缩放时看到的那个框），范围 1–5；
+ *   · `tx/ty` 的边界 = (渲染尺寸 − 视口尺寸) / 2，1× 时恒为 0（图刚好放下，不能拖出空边）；
+ *   · 拖到边界外按 1/2.6 的阻尼跟随（橡皮筋），松手用 200ms 缓动回弹。
+ *
+ * 不引第三方库，不读任何业务状态，纯 UI。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+
+const MIN_SCALE = 1;
+const MAX_SCALE = 5;
+const DOUBLE_TAP_SCALE = 2.4;
+/** 拖拽与点击的分界：超过这个像素就算拖动，松手不再当成「点背景关闭」 */
+const DRAG_THRESHOLD = 6;
+/** 橡皮筋阻尼：拖出边界后每 2.6px 只跟随 1px */
+const RUBBER_BAND = 2.6;
+const BOUNCE_MS = 200;
+
+/** 当前打开的查看器（同一时间只允许一个，与 lightbox 的既有行为一致） */
+let active = null;
+
+/* --------------------------------- 工具 --------------------------------- */
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function normalizeItems(input) {
+  const raw = Array.isArray(input) ? input : [];
+  const items = [];
+  for (const item of raw) {
+    if (!item || typeof item.url !== 'string' || !item.url) continue;
+    items.push({ url: item.url, name: typeof item.name === 'string' ? item.name : '图片' });
+  }
+  return items;
+}
+
+/* --------------------------------- 主体 --------------------------------- */
+
+/**
+ * 打开大图查看器。
+ *
+ * @param {{
+ *   url: string,
+ *   name?: string,
+ *   items?: Array<{ url: string, name?: string }>,  // 同一个会话的图片列表（可选，用于左右切换）
+ *   index?: number,                                 // items 里的起点
+ *   onClose?: () => void,
+ *   loadOriginal?: () => Promise<string>,
+ * }} options
+ * @returns {{ close: () => void }}
+ */
+export function openLightbox(options = {}) {
+  // 同一时间只允许一个灯箱：先关掉旧的（它的出场动画会自己把节点移除）
+  closeActiveLightbox();
+
+  const items = normalizeItems(options.items);
+  const startUrl = typeof options.url === 'string' ? options.url : '';
+  let list = items.length > 0 ? items : startUrl ? [{ url: startUrl, name: options.name || '图片' }] : [];
+  if (startUrl && items.length > 0 && !items.some((item) => item.url === startUrl)) {
+    list = [{ url: startUrl, name: options.name || '图片' }, ...items];
+  }
+  if (list.length === 0) return { close() {} };
+
+  const startIndex = clamp(
+    Number.isFinite(options.index) ? Number(options.index) : list.findIndex((item) => item.url === startUrl),
+    0,
+    list.length - 1,
+  );
+  let index = startIndex < 0 ? 0 : startIndex;
+
+  const portal = document.getElementById('portal') ?? document.body;
+
+  const picture = el('img', {
+    class: 'lightbox__pic',
+    alt: list[index].name || '图片',
+    draggable: 'false',
+    decoding: 'async',
+  });
+
+  const nameNode = el('span', { class: 'lightbox__name', text: list[index].name || '图片' });
+
+  const prevBtn = el(
+    'button',
+    { type: 'button', class: 'lightbox__nav lightbox__nav--prev', title: '上一张（←）', 'aria-label': '上一张' },
+    icon('chevron-down', { size: 20, className: 'lightbox__nav-icon lightbox__nav-icon--prev' }),
+  );
+  const nextBtn = el(
+    'button',
+    { type: 'button', class: 'lightbox__nav lightbox__nav--next', title: '下一张（→）', 'aria-label': '下一张' },
+    icon('chevron-down', { size: 20, className: 'lightbox__nav-icon' }),
+  );
+
+  const downloadBtn = el(
+    'button',
+    { type: 'button', class: 'lightbox__close lightbox__tool', title: '下载', 'aria-label': '下载这张图片' },
+    icon('download', { size: 16 }),
+  );
+
+  const originalLabel = el('span', { text: '加载原图' });
+  const originalBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'lightbox__original',
+      title: '加载原图',
+      'aria-label': '加载原图',
+      hidden: typeof options.loadOriginal !== 'function',
+    },
+    icon('image', { size: 14 }),
+    originalLabel,
+  );
+
+  const closeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'lightbox__close',
+      title: '关闭（Esc）',
+      'aria-label': '关闭预览',
+      onClick: () => close(),
+    },
+    icon('x', { size: 18 }),
+  );
+
+  const pager = el('span', { class: 'lightbox__pager', 'aria-live': 'polite' });
+
+  const bar = el(
+    'div',
+    { class: 'lightbox__bar' },
+    nameNode,
+    el('div', { class: 'lightbox__tools' }, pager, originalBtn, downloadBtn, closeBtn),
+  );
+
+  const panel = el(
+    'div',
+    { class: 'lightbox__panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': list[index].name || '图片预览' },
+    picture,
+    bar,
+  );
+
+  const overlay = el('div', { class: 'lightbox' }, prevBtn, panel, nextBtn);
+
+  if (list.length > 1) {
+    prevBtn.hidden = false;
+    nextBtn.hidden = false;
+  } else {
+    prevBtn.hidden = true;
+    nextBtn.hidden = true;
+  }
+
+  /* ------------------------------ 变换状态 ------------------------------ */
+
+  let scale = 1;
+  let tx = 0;
+  let ty = 0;
+  let closed = false;
+  let originalLoaded = false;
+  let loadingOriginal = null;
+
+  function syncOriginalButton() {
+    const available = typeof options.loadOriginal === 'function' && index === startIndex && !originalLoaded;
+    originalBtn.hidden = !available;
+    originalBtn.disabled = Boolean(loadingOriginal);
+    originalLabel.textContent = loadingOriginal ? '正在加载…' : '加载原图';
+    originalBtn.title = loadingOriginal ? '正在加载原图' : '加载原图';
+    originalBtn.setAttribute('aria-label', originalBtn.title);
+  }
+
+  async function ensureOriginal() {
+    if (originalLoaded) return list[startIndex].url;
+    if (typeof options.loadOriginal !== 'function' || index !== startIndex) return list[index].url;
+    if (loadingOriginal) return loadingOriginal;
+
+    const item = list[startIndex];
+    const previousUrl = item.url;
+    loadingOriginal = (async () => {
+      try {
+        const url = await options.loadOriginal();
+        if (typeof url !== 'string' || !url) throw new Error('原图不可用');
+        if (closed) return '';
+        item.url = url;
+        if (index === startIndex) {
+          picture.src = url;
+          if (typeof picture.decode === 'function') {
+            try {
+              await picture.decode();
+            } catch {
+              if (!picture.naturalWidth) throw new Error('原图加载失败');
+            }
+          }
+        }
+        originalLoaded = true;
+        return url;
+      } catch (error) {
+        item.url = previousUrl;
+        if (index === startIndex && !closed) picture.src = previousUrl;
+        if (!closed) toast('原图加载失败，请稍后重试', { tone: 'danger' });
+        throw error;
+      } finally {
+        loadingOriginal = null;
+        syncOriginalButton();
+      }
+    })();
+    syncOriginalButton();
+    return loadingOriginal;
+  }
+
+  function layoutSize() {
+    // offsetWidth/Height 是**未变换**的布局尺寸：max-width/max-height 已经把图限制在视口内
+    return { width: picture.offsetWidth || 0, height: picture.offsetHeight || 0 };
+  }
+
+  function limits(nextScale = scale) {
+    const box = layoutSize();
+    const viewW = overlay.clientWidth || window.innerWidth;
+    const viewH = overlay.clientHeight || window.innerHeight;
+    return {
+      x: Math.max(0, (box.width * nextScale - viewW) / 2),
+      y: Math.max(0, (box.height * nextScale - viewH) / 2),
+    };
+  }
+
+  function paint({ animate = false } = {}) {
+    picture.style.transition = animate
+      ? `transform ${BOUNCE_MS}ms var(--ease-out)`
+      : 'none';
+    picture.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
+    overlay.dataset.zoom = scale > 1.01 ? 'true' : 'false';
+    overlay.dataset.scale = scale.toFixed(2);
+  }
+
+  /** 把偏移夹回边界（不带动画；需要动画时由调用方包一层 paint({animate})） */
+  function settle() {
+    const limit = limits();
+    tx = clamp(tx, -limit.x, limit.x);
+    ty = clamp(ty, -limit.y, limit.y);
+  }
+
+  function resetTransform({ animate = false } = {}) {
+    scale = 1;
+    tx = 0;
+    ty = 0;
+    paint({ animate });
+  }
+
+  /** 以视口中心为原点、相对坐标 (px,py) 的锚点缩放 */
+  function zoomAt(nextScale, px = 0, py = 0, { animate = false } = {}) {
+    const wanted = clamp(nextScale, MIN_SCALE, MAX_SCALE);
+    if (Math.abs(wanted - scale) < 0.001) return;
+    if (wanted === MIN_SCALE) {
+      // 缩回 1× 直接归位：避免「缩到底还停着半个图在边上」
+      resetTransform({ animate });
+      return;
+    }
+    const ratio = wanted / scale;
+    tx = px - (px - tx) * ratio;
+    ty = py - (py - ty) * ratio;
+    scale = wanted;
+    settle();
+    paint({ animate });
+  }
+
+  function anchorOf(event) {
+    const rect = overlay.getBoundingClientRect();
+    return {
+      x: event.clientX - (rect.left + rect.width / 2),
+      y: event.clientY - (rect.top + rect.height / 2),
+    };
+  }
+
+  /* ------------------------------ 指针手势 ------------------------------ */
+
+  /** pointerId -> { x, y } */
+  const pointers = new Map();
+  let dragStart = null;
+  let pinchStart = null;
+  let moved = 0;
+  let lastTap = { at: 0, x: 0, y: 0 };
+
+  function pointerDistance() {
+    const list = [...pointers.values()];
+    if (list.length < 2) return 0;
+    return Math.hypot(list[0].x - list[1].x, list[0].y - list[1].y);
+  }
+
+  function pointerMidpoint() {
+    const list = [...pointers.values()];
+    if (list.length < 2) return { x: 0, y: 0 };
+    return { x: (list[0].x + list[1].x) / 2, y: (list[0].y + list[1].y) / 2 };
+  }
+
+  function onPointerDown(event) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    // 工具条/导航按钮上的按下不参与手势（否则点「关闭」会被当成开始拖拽）
+    if (event.target instanceof Element && event.target.closest('button')) return;
+
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    try {
+      overlay.setPointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+
+    if (pointers.size === 1) {
+      dragStart = { x: event.clientX, y: event.clientY, tx, ty };
+      moved = 0;
+      const now = Date.now();
+      const near = Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 24;
+      if (now - lastTap.at < 320 && near) {
+        // 双击 / 双击轻点：1× ↔ 2.4×
+        const anchor = anchorOf(event);
+        zoomAt(scale > 1.05 ? MIN_SCALE : DOUBLE_TAP_SCALE, anchor.x, anchor.y, { animate: true });
+        lastTap = { at: 0, x: 0, y: 0 };
+        dragStart = null;
+      } else {
+        lastTap = { at: now, x: event.clientX, y: event.clientY };
+      }
+      return;
+    }
+
+    if (pointers.size === 2) {
+      dragStart = null;
+      const rect = overlay.getBoundingClientRect();
+      const mid = pointerMidpoint();
+      pinchStart = {
+        distance: pointerDistance() || 1,
+        scale,
+        tx,
+        ty,
+        ax: mid.x - (rect.left + rect.width / 2),
+        ay: mid.y - (rect.top + rect.height / 2),
+      };
+      moved = DRAG_THRESHOLD;
+    }
+  }
+
+  function onPointerMove(event) {
+    if (!pointers.has(event.pointerId)) return;
+    const previous = pointers.get(event.pointerId);
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    moved = Math.max(
+      moved,
+      Math.hypot(event.clientX - (dragStart?.x ?? previous.x), event.clientY - (dragStart?.y ?? previous.y)),
+    );
+
+    if (pointers.size >= 2 && pinchStart) {
+      event.preventDefault();
+      const distance = pointerDistance();
+      if (distance <= 0) return;
+      const nextScale = clamp(
+        pinchStart.scale * (distance / pinchStart.distance),
+        MIN_SCALE,
+        MAX_SCALE,
+      );
+      const ratio = nextScale / pinchStart.scale;
+      const rect = overlay.getBoundingClientRect();
+      const mid = pointerMidpoint();
+      const ax = mid.x - (rect.left + rect.width / 2);
+      const ay = mid.y - (rect.top + rect.height / 2);
+      tx = ax - (pinchStart.ax - pinchStart.tx) * ratio;
+      ty = ay - (pinchStart.ay - pinchStart.ty) * ratio;
+      scale = nextScale;
+      // pinch 过程中也用橡皮筋阻尼，避免「贴着边界硬卡」
+      const limit = limits();
+      tx = clamp(tx, -limit.x - 40, limit.x + 40);
+      ty = clamp(ty, -limit.y - 40, limit.y + 40);
+      paint();
+      return;
+    }
+
+    if (!dragStart) return;
+    if (scale <= 1.001) return; // 1× 时没有可拖的余量
+    event.preventDefault();
+
+    const limit = limits();
+    let nextX = dragStart.tx + (event.clientX - dragStart.x);
+    let nextY = dragStart.ty + (event.clientY - dragStart.y);
+    // 橡皮筋：超出边界后按阻尼跟随，松手回弹
+    if (nextX > limit.x) nextX = limit.x + (nextX - limit.x) / RUBBER_BAND;
+    if (nextX < -limit.x) nextX = -limit.x + (nextX + limit.x) / RUBBER_BAND;
+    if (nextY > limit.y) nextY = limit.y + (nextY - limit.y) / RUBBER_BAND;
+    if (nextY < -limit.y) nextY = -limit.y + (nextY + limit.y) / RUBBER_BAND;
+    tx = nextX;
+    ty = nextY;
+    paint();
+  }
+
+  function endPointer(event) {
+    if (!pointers.has(event.pointerId)) return;
+    pointers.delete(event.pointerId);
+    try {
+      overlay.releasePointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (pointers.size < 2) pinchStart = null;
+    if (pointers.size === 0) {
+      dragStart = null;
+      // 回弹：把越界的偏移夹回边界（有动画，用户能看到「弹回来」）
+      if (scale > 1.001) {
+        const limit = limits();
+        const outOfBounds = tx > limit.x || tx < -limit.x || ty > limit.y || ty < -limit.y;
+        if (outOfBounds) {
+          settle();
+          paint({ animate: true });
+        }
+      }
+    }
+  }
+
+  function onWheel(event) {
+    event.preventDefault();
+    const delta =
+      event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 240 : event.deltaY;
+    if (!delta) return;
+    const anchor = anchorOf(event);
+    zoomAt(scale * Math.pow(1.0016, -delta), anchor.x, anchor.y);
+  }
+
+  /* ------------------------------ 切换 / 关闭 ------------------------------ */
+
+  function setIndex(nextIndex) {
+    if (list.length <= 1) return;
+    index = (nextIndex + list.length) % list.length;
+    const item = list[index];
+    picture.src = item.url;
+    picture.alt = item.name || '图片';
+    nameNode.textContent = item.name || '图片';
+    panel.setAttribute('aria-label', item.name || '图片预览');
+    pager.textContent = `${index + 1} / ${list.length}`;
+    syncOriginalButton();
+    // 切换图片必须重置缩放与平移：上一张的放大状态套到下一张会让人找不到图
+    resetTransform();
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKeydown, true);
+    window.removeEventListener('resize', onResize);
+    overlay.dataset.exiting = 'true';
+    const node = overlay;
+    window.setTimeout(() => node.remove(), 180);
+    if (active && active.overlay === overlay) active = null;
+    try {
+      options.onClose?.();
+    } catch {
+      /* 回调异常不影响关闭 */
+    }
+  }
+
+  function onKeydown(event) {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      close();
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      if (list.length > 1) {
+        event.preventDefault();
+        setIndex(index - 1);
+      }
+      return;
+    }
+    if (event.key === 'ArrowRight') {
+      if (list.length > 1) {
+        event.preventDefault();
+        setIndex(index + 1);
+      }
+      return;
+    }
+    if (event.key === '+' || event.key === '=') {
+      event.preventDefault();
+      zoomAt(scale * 1.25, 0, 0, { animate: true });
+      return;
+    }
+    if (event.key === '-') {
+      event.preventDefault();
+      zoomAt(scale / 1.25, 0, 0, { animate: true });
+      return;
+    }
+    if (event.key === '0') {
+      event.preventDefault();
+      resetTransform({ animate: true });
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    // 焦点陷阱：灯箱是 aria-modal，Tab 跑到背后的页面等于丢失位置
+    const focusable = [prevBtn, nextBtn, originalBtn, downloadBtn, closeBtn].filter(
+      (node) => node && !node.hidden && !node.disabled && node.offsetParent !== null,
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    } else if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  }
+
+  function onResize() {
+    settle();
+    paint();
+  }
+
+  /* ------------------------------- 绑定 -------------------------------- */
+
+  prevBtn.addEventListener('click', () => setIndex(index - 1));
+  nextBtn.addEventListener('click', () => setIndex(index + 1));
+  originalBtn.addEventListener('click', () => {
+    void ensureOriginal().catch(() => {});
+  });
+  downloadBtn.addEventListener('click', async () => {
+    const item = list[index];
+    let url = item.url;
+    if (index === startIndex && typeof options.loadOriginal === 'function') {
+      try {
+        url = await ensureOriginal();
+      } catch {
+        return;
+      }
+    }
+    if (!url || closed) return;
+    const anchor = el('a', { href: url, download: item.name || 'image', rel: 'noopener' });
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+  });
+
+  overlay.addEventListener('pointerdown', onPointerDown);
+  overlay.addEventListener('pointermove', onPointerMove);
+  overlay.addEventListener('pointerup', endPointer);
+  overlay.addEventListener('pointercancel', endPointer);
+  overlay.addEventListener('lostpointercapture', endPointer);
+  overlay.addEventListener('wheel', onWheel, { passive: false });
+  // 拖动结束后浏览器还会补一个 click：用 moved 区分「拖动」与「点背景关闭」
+  overlay.addEventListener('click', (event) => {
+    if (event.target !== overlay) return;
+    if (moved > DRAG_THRESHOLD || scale > 1.01) return;
+    close();
+  });
+  picture.addEventListener('dblclick', (event) => event.preventDefault());
+  overlay.addEventListener('contextmenu', (event) => event.preventDefault());
+
+  document.addEventListener('keydown', onKeydown, true);
+  window.addEventListener('resize', onResize);
+
+  overlay.dataset.zoom = 'false';
+  portal.append(overlay);
+  picture.src = list[index].url;
+  if (list.length > 1) pager.textContent = `${index + 1} / ${list.length}`;
+  else pager.hidden = true;
+
+  // 图片解码完成后才知道布局尺寸：在此之前 layoutSize() 可能为 0，夹取不生效
+  if (!picture.complete) {
+    picture.addEventListener(
+      'load',
+      () => {
+        if (closed) return;
+        settle();
+        paint();
+      },
+      { once: true },
+    );
+  }
+
+  active = { overlay, close };
+  requestAnimationFrame(() => closeBtn.focus?.());
+
+  return { close };
+}
+
+/** 关闭当前灯箱（退出登录 / 切换会话时由 actions.js 调用） */
+export function closeActiveLightbox() {
+  active?.close();
+}
+
+/** 供测试与调用方判断是否已经有一个灯箱打开着 */
+export function isLightboxOpen() {
+  return Boolean(active) || Boolean(document.querySelector('.lightbox'));
+}

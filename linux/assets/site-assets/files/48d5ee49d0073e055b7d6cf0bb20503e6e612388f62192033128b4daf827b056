@@ -1,0 +1,155 @@
+/**
+ * Token 红包 API 封装（v24）。
+ *
+ * 全部挂在 `/api/redpackets` 下（JWT Bearer；后端见 src/redpackets/routes.ts）：
+ *   POST   /                创建（group / private / external）
+ *   GET    /mine            我创建的红包（含领取明细）
+ *   GET    /grants          我领到的授权（Bot 设置用；另一个模块负责界面）
+ *   GET    /:id             公开视图（创建者额外拿到 claims / api_key_hint）
+ *   POST   /:id/claim       领取
+ *   POST   /:id/cancel      创建者撤销未领完的份额
+ *
+ * 为什么单独一个模块、不塞进 api.js：
+ *   api.js 是「会话 / 群 / 备份」核心接口的薄封装，已经很厚；红包是一组**可选**功能，
+ *   独立文件让 `components/red-packet.js` 与独立的 `/red/<id>` 页面都能按需加载它。
+ *
+ * 安全：
+ *   * 返回里**永远没有**明文 api_key（只有 `api_key_hint`）；本模块也不缓存任何凭据，
+ *     创建时的 api_key 只活在那一次请求体里；
+ *   * 所有错误统一成 ApiError，`humanError()` 能翻译成中文。
+ */
+
+import { ApiError, apiUrl, getToken } from './api.js';
+
+/** 红包 id：16 位小写 hex（与 src/redpackets/service.ts 的 RED_PACKET_ID_RE 一致） */
+export const RED_PACKET_ID_RE = /^[0-9a-f]{16}$/;
+
+/** 领取页路径（服务端 `/red/:id` 直接发 public/red.html） */
+export function redPacketPath(id) {
+  return `/red/${encodeURIComponent(String(id ?? ''))}`;
+}
+
+/** 绝对领取链接（外链红包要发给站外的人） */
+export function redPacketUrl(id) {
+  const path = redPacketPath(id);
+  try {
+    return `${window.location.origin}${path}`;
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * 统一请求：带 Bearer、同源、no-store，错误统一成 ApiError。
+ *
+ * @param {string} path `/redpackets` 之后的路径（'' 表示集合本身）
+ * @param {{ method?: string, body?: unknown, timeout?: number }} [options]
+ */
+async function request(path = '', { method = 'GET', body, timeout = 20000 } = {}) {
+  const token = getToken();
+  if (!token) {
+    throw new ApiError({ status: 401, code: 'unauthorized', message: '登录已过期，请重新登录' });
+  }
+
+  const headers = { Authorization: `Bearer ${token}` };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  let response;
+  try {
+    response = await fetch(apiUrl(`/redpackets${path}`), {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch (err) {
+    throw new ApiError({
+      code: 'network',
+      message:
+        err instanceof Error && err.name === 'AbortError'
+          ? '红包服务响应超时，请稍后再试'
+          : '无法连接服务器，请检查网络或服务是否已启动',
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  const text = await response.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    throw new ApiError({
+      status: response.status,
+      code: data?.error ?? 'http_error',
+      message: data?.message ?? `请求失败 (${response.status})`,
+      field: data?.details?.field ?? '',
+      details: data?.details ?? null,
+    });
+  }
+  return data;
+}
+
+/* --------------------------------- 创建 ---------------------------------- */
+
+/**
+ * 创建红包。
+ *
+ * @param {{
+ *   scope: 'group'|'private'|'external',
+ *   group_id?: string, recipient_id?: string, targets?: string[],
+ *   kind: 'normal'|'lucky', total_tokens: number, count?: number,
+ *   api_base_url: string, api_key: string, model_scope?: string[],
+ *   protocol?: 'openai'|'anthropic', claim_hours?: number, grant_hours?: number,
+ *   note?: string, skip_delivery?: boolean,
+ * }} payload
+ * @returns {Promise<{ packet: object, claim_path: string, message_id: string|null }>}
+ */
+export async function createRedPacket(payload) {
+  return request('', { method: 'POST', body: payload, timeout: 30000 });
+}
+
+/* --------------------------------- 查询 ---------------------------------- */
+
+/** 公开视图（创建者额外拿到 claims / api_base_url / api_key_hint） */
+export async function getRedPacket(id) {
+  return request(`/${encodeURIComponent(String(id ?? ''))}`, { timeout: 15000 });
+}
+
+/** 我创建的红包（按创建时间倒序；含每份的领取与用量） */
+export async function listMyRedPackets() {
+  return request('/mine', { timeout: 15000 });
+}
+
+/** 我领到的授权（Bot 设置页用；绝不含 Key 明文） */
+export async function listRedPacketGrants() {
+  return request('/grants', { timeout: 15000 });
+}
+
+/* --------------------------------- 动作 ---------------------------------- */
+
+/**
+ * 领取一份。
+ * @param {string} id
+ * @param {{ groupId?: string }} [options] 群红包带 group_id 让服务端做群校验
+ */
+export async function claimRedPacket(id, { groupId } = {}) {
+  return request(`/${encodeURIComponent(String(id ?? ''))}/claim`, {
+    method: 'POST',
+    body: groupId ? { group_id: String(groupId) } : {},
+    timeout: 30000,
+  });
+}
+
+/** 创建者撤销未领完的份额（已领走的 Grant 不受影响） */
+export async function cancelRedPacket(id) {
+  return request(`/${encodeURIComponent(String(id ?? ''))}/cancel`, { method: 'POST', body: {} });
+}

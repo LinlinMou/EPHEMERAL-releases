@@ -1,0 +1,757 @@
+/**
+ * 入口：主题 → 会话恢复 → 路由 → 视图挂载。
+ *
+ * 「单页应用软刷新」的三层含义都在这里落地：
+ *   1) 路由用 History API，站内跳转不整页加载（后端为 SPA 路径回退 index.html）；
+ *   2) F5 / Ctrl+R 被接管为 softRefresh()：重连 WS、补拉离线消息、从 IndexedDB 重放；
+ *   3) 视图切换只替换主区域，侧栏与连接状态保持不动。
+ */
+
+import { initialBootLoading } from './boot-loading.js';
+import { initClientUpdates } from './client-updates.js';
+import { el } from './dom.js';
+import { icon } from './icons.js';
+import { store } from './store.js';
+import { initTheme } from './theme.js';
+import { installImageLongPressGuard } from './longpress.js';
+import { initTouchOverscroll } from './touch-overscroll.js';
+import { boot, enterPeer, markRead, setActiveRoute, softRefresh } from './actions.js';
+import { convKeyOfPeer, groupConvKey } from './conversation.js';
+import { navigate, parseRoute, startRouter } from './router.js';
+import { readSession } from './api.js';
+import { maybePromptIdentity } from './components/identity-dialog.js';
+import { applyAccent, readStoredAccent } from './accent.js';
+import { closeDialog } from './components/dialog.js';
+import { closePresenceMenu } from './components/presence-menu.js';
+import { closeActionMenu } from './components/action-menu.js';
+// 路由切换品牌加载动画：视图模块按需 import()，聊天路由还会等待本地会话数据读取
+import { showPageLoading } from './components/page-loading.js';
+import { toast } from './toast.js';
+import { buildStamp, fetchBuild } from './build.js';
+// v49：页面启动时打印一次浏览器能力摘要（核数 / Worker / OffscreenCanvas / WebCodecs / WebGL），
+// 便于排查「为什么这台机器没走并行」；只打一行，不参与任何业务逻辑。
+import { logRuntimeOnce } from './runtime.js';
+
+/**
+ * 视图按需加载（v42）。
+ *
+ * 之前六个视图全是静态 import：不管用户进的是登录页、聊天页还是设置页，浏览器都要
+ * 先把 admin / bots / settings / auth 整个子树（含备份面板、历史迁移、录音机…）
+ * 一起下载、解析、编译一遍，首屏多出 ~300 KB、10 个请求。改成 `import()` 之后，
+ * 只加载**当前路由真正用到的那个视图**；`import()` 的模块会被浏览器按 URL 缓存，
+ * 来回切路由不会重复请求。
+ *
+ * 版本号不需要在这里拼：服务端发 JS 时会给每个相对 import 接上**被引用的那个文件
+ * 自己的**版本（src/http/assets.ts），所以裸路径在任何环境下都成立。
+ */
+const VIEW_LOADERS = {
+  admin: () => import('./views/admin.js'),
+  auth: () => import('./views/auth.js'),
+  bots: () => import('./views/bots.js'),
+  bugs: () => import('./views/bugs.js'),
+  suggestions: () => import('./views/suggestions.js'),
+  chat: () => import('./views/chat.js'),
+  chatSettings: () => import('./views/chat-settings.js'),
+  user: () => import('./views/user.js'),
+  settings: () => import('./views/settings.js'),
+  mediaCache: () => import('./views/media-cache.js'),
+  notFound: () => import('./views/not-found.js'),
+};
+
+/**
+ * v78 / v80：`/chat` 的「列表优先」断点。
+ *
+ * - 竖屏 ≤860：完整的两级页面导航（layout.css 的
+ *   `(max-width: 860px) and (orientation: portrait)`）——列表是一整页，
+ *   进会话后隐藏底部 dock，靠头部「返回会话列表」回来；
+ * - 矮横屏（高度 ≤540，如 844×390 / 1024×500）：横屏保持桌面三栏、侧边
+ *   全部可见，但 `/chat` 先展示列表与空聊天区，不自动打开最近会话；
+ * - 桌面（>860 且非矮横屏）：仍自动打开最近一条，避免「有会话却空白」。
+ *
+ * 横屏之所以仍算「列表优先」，是因为侧栏一直在，用户点一下列表就能进会话；
+ * 这样 `/chat` 的地址语义在横屏也成立（列表页，而不是悄悄跳到某个会话）。
+ */
+const LIST_FIRST_QUERY = '(max-width: 860px), (orientation: landscape) and (max-height: 540px)';
+
+function listFirst() {
+  return window.matchMedia(LIST_FIRST_QUERY).matches;
+}
+
+// 登录页不需要聊天外壳；已登录时与 boot() 并行预取，避免额外串行往返。
+let shellModule = null;
+let shellLoader = null;
+function loadShell() {
+  if (shellModule) return Promise.resolve(shellModule);
+  if (!shellLoader) {
+    shellLoader = import('./shell.js')
+      .then((module) => {
+        shellModule = module;
+        return module;
+      })
+      .catch((err) => {
+        shellLoader = null;
+        throw err;
+      });
+  }
+  return shellLoader;
+}
+
+function loadView(name) {
+  const loader = VIEW_LOADERS[name];
+  if (!loader) return Promise.reject(new Error(`unknown view: ${name}`));
+  return loader();
+}
+
+/**
+ * 每个路由切过去时显示什么加载状态（v65）。
+ *
+ * `label` 会作为品牌动画下方的状态文案，并由 role=status / aria-live=polite 播报；
+ * `variant` 保留路由类别，供诊断与样式选择使用。视图导入照常立即开始；不足 600ms 的加载直接切换。
+ */
+const ROUTE_LOADING = {
+  settings: { label: '正在加载设置…', variant: 'settings' },
+  admin: { label: '正在加载平台管理…', variant: 'admin' },
+  mediaCache: { label: '正在加载媒体缓存…', variant: 'list' },
+  bots: { label: '正在加载 Bot 管理…', variant: 'list' },
+  bugs: { label: '正在加载 Bug 反馈…', variant: 'list' },
+  suggestions: { label: '正在加载功能建议…', variant: 'list' },
+  chat: { label: '正在准备会话…', variant: 'chat' },
+  chatSettings: { label: '正在加载会话设置…', variant: 'settings' },
+  user: { label: '正在加载用户主页…', variant: 'plain' },
+  unknown: { label: '正在加载页面…', variant: 'plain' },
+};
+const DEFAULT_LOADING = { label: '正在加载…', variant: 'plain' };
+
+const appEl = document.getElementById('app');
+const bootEl = document.getElementById('boot');
+
+/**
+ * 「登录后回到哪」的本机暂存键（v24：外链红包 /red/<id> 与站内深链共用）。
+ *
+ * 为什么要记：未登录打开 /settings、/chat/<id> 这类 SPA 深链时，boot() / renderOnce()
+ * 会把地址换成 /auth，原来的路径就丢了。登录成功后 views/auth.js 读这个键（优先读
+ * `?next=`）再跳回去。只接受同源绝对路径（以单个 `/` 开头），避免被塞进站外地址。
+ */
+const RETURN_PATH_KEY = 'eim.returnTo';
+
+function rememberReturnPath() {
+  try {
+    const path = `${window.location.pathname}${window.location.search}`;
+    if (!path.startsWith('/') || path.startsWith('//') || path.length <= 1) return;
+    if (path.startsWith('/auth')) return;
+    window.sessionStorage.setItem(RETURN_PATH_KEY, path);
+  } catch {
+    /* 隐私模式写不进 sessionStorage：退化成登录后去 /chat */
+  }
+}
+
+/**
+ * 关闭所有挂在 #portal 上的浮层。
+ *
+ * 退出登录时只重建了 #app，而好友面板 / 动态 / 搜索 / 通用对话框 / 状态面板
+ * 都是 append 到 #portal 的独立图层 —— 不主动关掉就会盖在登录页上，
+ * 用户只能靠 Esc 逃出来（手机上连 Esc 都没有）。
+ */
+function closeAllOverlays() {
+  closeDialog();
+  closePresenceMenu();
+  closeActionMenu();
+  // 只关闭已经载入的浮层，清理动作本身不应触发登录页下载整个聊天外壳。
+  shellModule?.closeShellOverlays();
+}
+
+initClientUpdates();
+initTheme();
+// v49：一次能力探测（缓存）→ 控制台一行摘要；探测失败静默，不影响启动
+logRuntimeOnce();
+// 主题色在首屏就应用（localStorage 防闪烁；服务端偏好由好友设置页同步）
+const storedAccent = readStoredAccent();
+if (storedAccent) applyAccent(storedAccent, { persist: false, notify: false });
+
+let shell = null;
+let view = null;
+let authView = null;
+let running = false;
+let queue = null;
+let identityPrompted = false;
+let bootLoading = initialBootLoading;
+let routeLoading = null;
+
+/* -------------------------------- 视图挂载 -------------------------------- */
+
+async function ensureShell() {
+  if (shell) return true;
+  const { mountShell } = await loadShell();
+  // 等待模块期间可能已退出登录或进入错误态，交给串行队列里的下一次路由处理。
+  if (store.state.phase !== 'app') return false;
+  authView?.destroy?.();
+  authView = null;
+  view?.destroy?.();
+  view = null;
+  appEl.className = '';
+  appEl.hidden = false;
+  appEl.replaceChildren();
+  shell = mountShell(appEl);
+  return true;
+}
+
+async function renderAuth() {
+  if (authView && authView.element.isConnected) return;
+  closeAllOverlays();
+  shell?.destroy();
+  shell = null;
+  view?.destroy?.();
+  view = null;
+  authView?.destroy?.();
+  appEl.className = '';
+  appEl.hidden = false;
+  // 新视图在加载层下面就绪，finally 非阻塞地散开收尾。
+  appEl.replaceChildren();
+  appEl.setAttribute('aria-busy', 'true');
+  const loading = bootLoading ? null : showPageLoading(appEl, '正在准备登录页…', { variant: 'auth' });
+  if (loading) routeLoading = loading;
+  try {
+    const { createAuthView } = await loadView('auth');
+    authView = createAuthView();
+    appEl.append(authView.element);
+    requestAnimationFrame(() => authView?.focus?.());
+  } finally {
+    appEl.removeAttribute('aria-busy');
+    if (loading) {
+      void loading.remove().finally(() => {
+        if (routeLoading === loading) routeLoading = null;
+      });
+    }
+  }
+}
+
+function renderFatal() {
+  closeAllOverlays();
+  shell?.destroy();
+  shell = null;
+  view?.destroy?.();
+  view = null;
+  authView?.destroy?.();
+  authView = null;
+  appEl.className = '';
+  appEl.hidden = false;
+  appEl.replaceChildren(
+    el(
+      'div',
+      { class: 'chat__empty' },
+      el('span', { class: 'chat__empty-mark' }, icon('wifi-off', { size: 26 })),
+      el('h1', { text: '无法使用本地存储' }),
+      el('p', {
+        text: store.state.bootError ?? '这个浏览器禁用了 IndexedDB。',
+      }),
+      el(
+        'button',
+        { type: 'button', class: 'btn', onClick: () => window.location.reload() },
+        '重新加载',
+      ),
+    ),
+  );
+}
+
+async function renderOnce(route) {
+  routeLoading?.cancel();
+  routeLoading = null;
+  setActiveRoute(route);
+
+  if (store.state.phase === 'error') {
+    renderFatal();
+    return;
+  }
+
+  if (store.state.phase !== 'app') {
+    if (route.name !== 'auth') {
+      // 被踢回登录页之前先把原路径记下来：登录成功后可以回到这里
+      rememberReturnPath();
+      navigate('/auth', { replace: true });
+      return;
+    }
+    await renderAuth();
+    return;
+  }
+
+  if (route.name === 'auth') {
+    navigate('/chat', { replace: true });
+    return;
+  }
+
+  if (!(await ensureShell())) return;
+
+  // 首次进入：允许把随机分配的数字 ID 改成自己喜欢的（只弹一次）
+  if (!identityPrompted) {
+    identityPrompted = true;
+    maybePromptIdentity();
+  }
+
+  view?.destroy?.();
+  view = null;
+  shell.main.replaceChildren();
+
+  /**
+   * 准备路由内容，并在需要时延迟显示品牌加载动画。
+   *
+   * 首次启动由全屏启动层覆盖，不再叠第二层；后续路由等待 600ms，超过门槛才显示动画。
+   * 真实视图在等待期间照常准备，并挂载到加载层下方。
+   */
+  const loadingSpec = ROUTE_LOADING[route.name] ?? DEFAULT_LOADING;
+  const mainIsHidden = getComputedStyle(shell.main).display === 'none';
+  const targetIsChatList = route.name === 'chat' && !route.params.peerId && listFirst();
+  const loadingTarget = mainIsHidden || targetIsChatList ? appEl : shell.main;
+  loadingTarget.setAttribute('aria-busy', 'true');
+  const loading = bootLoading
+    ? null
+    : showPageLoading(loadingTarget, loadingSpec.label, {
+        variant: loadingSpec.variant,
+      });
+  if (loading) routeLoading = loading;
+  try {
+    await mountRouteView(route);
+  } finally {
+    loadingTarget.removeAttribute('aria-busy');
+    if (loading) {
+      void loading.remove().finally(() => {
+        if (routeLoading === loading) routeLoading = null;
+      });
+    }
+  }
+}
+
+/**
+ * 按路由挂载视图。
+ *
+ * 从 renderOnce 里拆出来只为一件事：统一按路由挂载视图。首屏由全屏启动动画覆盖，后续
+ * 路由则由 renderOnce 在需要时添加品牌加载层。调用前 shell 已就绪，主区域已清空。
+ */
+async function mountRouteView(route) {
+  if (route.name === 'settings') {
+    const { createSettingsView } = await loadView('settings');
+    view = createSettingsView({ section: route.params.section ?? '' });
+    shell.main.append(view.element);
+  } else if (route.name === 'user') {
+    const search = window.location.search;
+    const { createUserView } = await loadView('user');
+    const params = new URLSearchParams(search);
+    const rawFrom = params.get('from') ?? '';
+    // 只接受同站内约定的 group:<群号>，其余一律忽略（避免把任意字符串带进视图）
+    const from = /^group:\d{1,20}$/.test(rawFrom) ? rawFrom : '';
+    view = createUserView({ userId: route.params.userId, from });
+    shell.main.append(view.element);
+  } else if (route.name === 'chatSettings') {
+    const { createChatSettingsView } = await loadView('chatSettings');
+    view = createChatSettingsView({
+      peerId: route.params.peerId,
+      kind: route.params.kind === 'group' ? 'group' : 'user',
+    });
+    shell.main.append(view.element);
+  } else if (route.name === 'admin') {
+    const { createAdminView } = await loadView('admin');
+    view = createAdminView();
+    shell.main.append(view.element);
+  } else if (route.name === 'mediaCache') {
+    const { createMediaCacheView } = await loadView('mediaCache');
+    view = createMediaCacheView();
+    shell.main.append(view.element);
+  } else if (route.name === 'bots') {
+    const { createBotsView } = await loadView('bots');
+    view = createBotsView();
+    shell.main.append(view.element);
+  } else if (route.name === 'bugs') {
+    // 反馈页要 JWT（提交与「我的反馈」都带 Authorization），所以只在 app 阶段挂载
+    const { createBugsView } = await loadView('bugs');
+    view = createBugsView();
+    shell.main.append(view.element);
+  } else if (route.name === 'suggestions') {
+    // 功能建议同样要 JWT（提交与「我的建议」都带 Authorization）
+    const { createSuggestionsView } = await loadView('suggestions');
+    view = createSuggestionsView();
+    shell.main.append(view.element);
+  } else if (route.name === 'chat') {
+    let peerId = route.params.peerId ?? null;
+    // 路由里的号码是**服务端口径**（群号 / UID）；内存 map 与本地库用会话键，这里换算一次。
+    // 群号与 UID 允许重号，所以 /chat/group/<群号> 必须优先按 group: 取，
+    // 否则一条 UID 恰好等于群号的私聊会把群会话顶掉。
+    if (peerId && route.params.kind === 'group') {
+      peerId = groupConvKey(peerId);
+    } else if (peerId && !store.state.peers.has(peerId)) {
+      // 老链接 /chat/<群号>：本地有对应群会话时按群打开（裸号码找不到才会走到这里）
+      const asGroup = groupConvKey(peerId);
+      if (store.state.peers.has(asGroup)) peerId = asGroup;
+    }
+    /**
+     * v78 / v80：/chat 在**桌面**仍然自动打开最近有动静的一条，避免「有会话却空白」；
+     * 手机 / 平板（列表优先，见 LIST_FIRST_QUERY）先展示会话列表——
+     * 竖屏由 shell 的 data-chat-page="list" + layout.css 呈现整页列表；
+     * 横屏则是三栏里的列表栏 + 空聊天区，侧边不会被隐藏。
+     */
+    if (!peerId && !listFirst()) {
+      const recent = [...store.state.peers.values()]
+        .filter((peer) => peer.hidden !== true)
+        .sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))[0];
+      peerId = recent ? convKeyOfPeer(recent) : null;
+    }
+    if (peerId) await enterPeer(peerId);
+    const { createChatView } = await loadView('chat');
+    view = createChatView({ peerId });
+    shell.main.append(view.element);
+  } else if (route.name === 'unknown') {
+    // 未知路由：渲染站内 404 视图，**不改写地址栏** —— 用户能看见自己输错了什么。
+    const { createNotFoundView } = await loadView('notFound');
+    view = createNotFoundView({ path: route.params.path ?? route.path });
+    shell.main.append(view.element);
+  } else {
+    navigate('/chat', { replace: true });
+    return;
+  }
+
+  // 主区域进入动画（CSS 里定义；重播前先移除再强制回流）
+  shell.main.classList.remove('view-enter');
+  void shell.main.offsetWidth;
+  shell.main.classList.add('view-enter');
+}
+
+/** 串行处理路由：渲染过程中触发的新导航不会丢，也不会并发挂载两个视图 */
+async function onRoute(route) {
+  queue = route;
+  if (running) return;
+  running = true;
+  try {
+    while (queue) {
+      const next = queue;
+      queue = null;
+      try {
+        await renderOnce(next);
+      } catch (err) {
+        console.error('[router] render failed', err);
+        if (!queue) toast('页面渲染出错，试试软刷新或重新加载', { tone: 'danger' });
+      }
+    }
+  } finally {
+    running = false;
+  }
+}
+
+/* --------------------------------- 启动 ---------------------------------- */
+
+const VERSION_CHECK_INTERVAL_MS = 90_000;
+
+/**
+ * 版本巡检：**长开的标签页会一直跑内存里的旧模块**。
+ *
+ * HTML 是 `no-store`、静态资源是 `no-cache` + ETag，所以「重新加载文档」一定能拿到新代码；
+ * 但一个开着几小时的面板不会自己重新加载 —— 新加的界面（例如 Token 消耗卡）就会看起来
+ * 「根本没做」。这里定期（以及回到前台时）问一次 `/healthz` 的 build，变了就提示刷新，
+ * 只说一次（刷新后自然消失）。拿不到 build（老服务端/离线）就静默跳过。
+ */
+function watchBuildChanges() {
+  let stamped = '';
+  let notified = false;
+
+  const check = async () => {
+    if (notified) return;
+    const current = await fetchBuild();
+    if (!current) return;
+    if (!stamped) {
+      stamped = current;
+      return;
+    }
+    if (current === stamped) return;
+    notified = true;
+
+    /**
+     * v76：先让桌面 / Android 套壳接管 —— 它们会弹原生对话框（是 / 否 / 不再询问），
+     * 并负责 `reloadIgnoringCache()` / `clearCache + reload()`。
+     *
+     * 用 cancelable CustomEvent 而不是直接调 window.qiniaoHost：
+     * 浏览器里没有套壳时事件没人监听，dispatchEvent 返回 true，仍走原来的 toast；
+     * 套壳注入脚本监听后 preventDefault，return false，网页不再弹重复提示。
+     */
+    let handled = false;
+    try {
+      handled = !window.dispatchEvent(
+        new CustomEvent('qiniao:site-update', {
+          cancelable: true,
+          detail: { build: current, previous: stamped },
+        }),
+      );
+    } catch {
+      handled = false;
+    }
+    if (handled) return;
+
+    toast('站点已经更新，刷新一下页面即可加载新界面（Ctrl+F5 强制刷新）。', {
+      tone: 'info',
+      title: '有新版本',
+      timeout: 0,
+    });
+  };
+
+  void (async () => {
+    stamped = await buildStamp();
+    window.setInterval(() => void check(), VERSION_CHECK_INTERVAL_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void check();
+    });
+    window.addEventListener('focus', () => void check());
+  })();
+}
+
+let bootExitPromise = null;
+
+function hideBoot() {
+  if (!bootEl) return Promise.resolve();
+  if (bootExitPromise) return bootExitPromise;
+  bootExitPromise = (async () => {
+    await bootLoading?.remove();
+    bootLoading = null;
+    bootEl.remove();
+  })();
+  return bootExitPromise;
+}
+
+/**
+ * 手机软键盘高度 → 全局 CSS 变量 `--kb-inset` + `app:keyboard` 事件（v83）。
+ *
+ * 用户反馈：「唤醒手机端输入法后在部分情况下消息列表不会跟着往上走」。根因是
+ * 软键盘弹起时 `.app` 还是 `100dvh`（布局视口高度），输入区被键盘盖住、消息列表
+ * 也不会重排。这里用一个全局监听把「键盘占了多高」换算成一个 CSS 变量，两个平台
+ * 各走自己那条路，且不会重复减：
+ *
+ *   1) iOS Safari：键盘弹起时**布局视口不变**（innerHeight 仍是 844），只有
+ *      visualViewport 变矮/上移。inset = innerHeight - vv.height - vv.offsetTop，
+ *      layout.css 里 `.app` 用 `calc(100dvh - var(--kb-inset, 0px))` 跟着缩，
+ *      输入框就不会被键盘盖住。
+ *   2) Android Chrome / WebView：index.html 的 viewport 带
+ *      `interactive-widget=resizes-content`，键盘弹起时布局视口自己变矮 ——
+ *      innerHeight 与 vv.height 一起变，inset 恒为 0（不重复减），
+ *      聊天页由 window.resize（高度变小 + 焦点在输入区）负责把消息列表贴底。
+ *
+ * 桌面 / 没有 visualViewport 的老浏览器：inset 恒为 0，只写一个 0px 变量，行为不变。
+ * 小于 80px 的差值不算键盘：那是 iOS 地址栏 / 工具栏伸缩造成的 ±50px 抖动，
+ * 把它当键盘会让 `--kb-inset` 一直抖。
+ *
+ * 只在 `bindGlobalHandlers()` 里装一次（SPA 从头到尾一份），不随视图切换重建。
+ */
+const KB_MIN_INSET = 80;
+
+function installKeyboardViewport() {
+  const viewport = window.visualViewport;
+  // 没有 visualViewport（老浏览器）：什么都不做，CSS 的 var(--kb-inset, 0px) 回退 0。
+  if (!viewport) return;
+
+  const root = document.documentElement;
+  let inset = 0;
+  let frame = 0;
+
+  /** 键盘现在盖住了多少「布局视口像素」（含 iOS 把页面顶上去的 offsetTop） */
+  const measure = () =>
+    Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop));
+
+  /**
+   * 写变量 + 派事件。
+   * 只在**值真的变化**时写：键盘升起/收起是逐帧动画，vv 的 resize 会连着来几十次，
+   * 每次都写 DOM 会让整页反复重排。聊天页拿到的 detail 是稳定的 { open, inset }。
+   */
+  const apply = () => {
+    frame = 0;
+    const raw = measure();
+    const next = raw >= KB_MIN_INSET ? raw : 0;
+    if (next === inset) return;
+    inset = next;
+    root.style.setProperty('--kb-inset', `${next}px`);
+    window.dispatchEvent(
+      new CustomEvent('app:keyboard', { detail: { open: next > 0, inset: next } }),
+    );
+  };
+
+  /** 合并到下一帧：resize / scroll 在键盘动画里会高频触发 */
+  const schedule = () => {
+    if (frame) return;
+    frame = window.requestAnimationFrame(apply);
+  };
+
+  // resize：键盘弹起/收起，visualViewport 尺寸变化；
+  // scroll：iOS 为了保证光标可见会把 visual viewport 往上推（offsetTop 变化）。
+  viewport.addEventListener('resize', schedule);
+  viewport.addEventListener('scroll', schedule);
+  // 兜底：个别 WebView 只在布局视口变化时给事件；Android 的 insets 会算成 0，
+  // 这里只是让 --kb-inset 在旋转/地址栏伸缩后不会残留旧值。
+  window.addEventListener('resize', schedule);
+}
+
+function bindGlobalHandlers() {
+  // 产品要求：禁止页面缩放（触屏捏合 + 桌面 Ctrl/Cmd+滚轮 + 浏览器缩放快捷键）。
+  // viewport 里已经写了 user-scalable=no，这里兜住桌面端与浏览器差异。
+  window.addEventListener(
+    'wheel',
+    (event) => {
+      if (event.ctrlKey || event.metaKey) event.preventDefault();
+    },
+    { passive: false },
+  );
+  document.addEventListener(
+    'gesturestart',
+    (event) => {
+      event.preventDefault();
+    },
+    { passive: false },
+  );
+  document.addEventListener(
+    'gesturechange',
+    (event) => {
+      event.preventDefault();
+    },
+    { passive: false },
+  );
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      if (event.key === '+' || event.key === '-' || event.key === '=' || event.key === '0') {
+        event.preventDefault();
+      }
+    },
+    { capture: true },
+  );
+
+  // F5 / Ctrl+R → 软刷新（只重建界面与连接，不重新加载文档）
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (store.state.phase !== 'app') return;
+      const isReload =
+        event.key === 'F5' ||
+        ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'r');
+      if (!isReload) return;
+      event.preventDefault();
+      softRefresh();
+    },
+    { capture: true },
+  );
+
+  // 回到前台 / 焦点回来时把当前会话标记为已读
+  const readActive = () => {
+    const peerId = store.state.activePeerId;
+    if (peerId) markRead(peerId);
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') readActive();
+  });
+  window.addEventListener('focus', readActive);
+
+  // 浏览器右键菜单一律禁用（鼠标右键、触屏长按、手写笔笔尾键都走 contextmenu）：
+  // 原生菜单里的「返回 / 重新加载 / 另存为 / 检查」会跳出应用；Android/iOS 长按还会弹
+  // 「保存图片 / 复制链接 / 分享」。产品要求全部关掉。
+  //   1) 只 preventDefault、不 stopPropagation —— 消息气泡的撤回/复制菜单、头像的戳一戳菜单
+  //      都挂着各自的 contextmenu 监听，仍然照常弹出；
+  //   2) 输入框与可编辑区域放行（长按选词、右键粘贴是输入体验的一部分）。
+  const isEditableTarget = (target) =>
+    target instanceof Element &&
+    target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]') !== null;
+
+  document.addEventListener(
+    'contextmenu',
+    (event) => {
+      if (isEditableTarget(event.target)) return;
+      event.preventDefault();
+    },
+    { capture: true },
+  );
+
+  // 右键手势：按住右键拖动、或把图片/链接拖出页面，浏览器没有可关的开关，
+  // 只能从拖拽起点拦下来 —— 非可编辑区域不起拖。页面自己的文件拖放（dragover/drop）不受影响。
+  document.addEventListener(
+    'dragstart',
+    (event) => {
+      if (isEditableTarget(event.target)) return;
+      event.preventDefault();
+    },
+    { capture: true },
+  );
+
+  // 兜底：把文件拖到**没有会话可发**的页面（设置 / Bot / 管理）时，浏览器默认行为是把
+  // 这个文件打开或下载，整个 SPA 会被导航走。聊天页由 composer 的 dropzone 在捕获阶段
+  // 先处理（它 preventDefault + 冒泡），所以这里只兜「没人接」的情况。
+  const isFileDrag = (event) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
+
+  document.addEventListener(
+    'dragover',
+    (event) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault();
+    },
+    { capture: true },
+  );
+
+  document.addEventListener('drop', (event) => {
+    if (!isFileDrag(event)) return;
+    const handled = event.defaultPrevented; // 聊天页的 dropzone 已经拦下了
+    event.preventDefault();
+    if (handled) return;
+    toast('先打开一个会话，再把文件拖进来', { tone: 'info' });
+  });
+
+  // 图片长按（第 2 层）：直接绑在图片节点上并做 500ms 计时拦截。
+  // 一些安卓 WebView（Via、微信 X5）不看纯 CSS，contextmenu 也不一定冒泡到 document，
+  // 只在 document 上拦会漏；MutationObserver 会把后插入的图片也补挂上。
+  installImageLongPressGuard();
+
+  // 触控端边界阻尼回弹（只在 (hover:none) and (pointer:coarse) 下挂 touch 监听；
+  // 桌面端零改动，滚动根节点见 touch-overscroll.js 的 ROOT_SELECTOR）
+  initTouchOverscroll();
+
+  // v83：手机软键盘高度（--kb-inset + app:keyboard），必须只装一次
+  installKeyboardViewport();
+
+  // 未知异常只进控制台（避免用户被无意义的 toast 打断），但保留一次提示
+  window.addEventListener('unhandledrejection', (event) => {
+    console.error('[unhandled]', event.reason);
+  });
+}
+
+async function start() {
+  /**
+   * 视图模块预热（v42）：按「当前 URL + 本地有没有登录态」猜一下真正要渲染的视图，
+   * 在 boot() 读 IndexedDB 的同时就把它拉下来 —— 路由切换时才不会多一次串行往返。
+   * 猜错只浪费一次按需下载（浏览器会缓存），不影响正确性。
+   */
+  try {
+    const initial = parseRoute();
+    const authed = Boolean(readSession());
+    if (authed) void loadShell().catch(() => {});
+    /**
+     * boot() 会在没有登录态时**静默**把地址换成 /auth（不等路由回调），
+     * 所以「原路径」必须在 boot 之前先记一次，否则深链在冷启动时就丢了。
+     */
+    if (!authed && initial.name !== 'auth') rememberReturnPath();
+    const guess = authed
+      ? initial.name === 'auth'
+        ? 'chat'
+        : VIEW_LOADERS[initial.name]
+          ? initial.name
+          : 'chat'
+      : 'auth';
+    void loadView(guess).catch(() => {});
+  } catch {
+    /* 预取失败不影响启动 */
+  }
+
+  try {
+    await boot();
+  } catch (err) {
+    console.error('[boot] failed', err);
+    store.state.phase = 'auth';
+    toast('启动时出现异常，请重新登录', { tone: 'danger' });
+  }
+
+  const initialRender = startRouter(onRoute);
+  bindGlobalHandlers();
+  watchBuildChanges();
+  await initialRender;
+  await hideBoot();
+}
+
+void start();

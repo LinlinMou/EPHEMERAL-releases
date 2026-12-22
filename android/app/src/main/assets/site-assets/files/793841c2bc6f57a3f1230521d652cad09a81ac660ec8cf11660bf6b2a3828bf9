@@ -1,0 +1,1049 @@
+/**
+ * 管理面板「Bug 反馈」分区。
+ *
+ * 分区契约（由 public/assets/js/views/admin.js 动态 import 后读取，见 admin-llm.js 顶部注释）：
+ *   export default { id, title, order, mount(container), unmount?() }
+ *
+ * 数据来源（src/bugs/routes.ts）：
+ *   GET    /api/admin/bugs?status=&severity=&area=&urgency=&triage=&q=&limit=&offset=
+ *   GET    /api/admin/bugs/:id            原文 + 附件 + triage 全量 + status.history
+ *   GET    /api/admin/bugs/:id/attachments/:file
+ *   PATCH  /api/admin/bugs/:id            { status, note }（fixed 必须写修复方法）
+ *   POST   /api/admin/bugs/:id/triage     重新分级（v53：入队 + 立刻 202，不同步等 LLM）
+ *   DELETE /api/admin/bugs/:id            丢弃（二次确认）
+ *
+ * 实现约束：
+ *   1) **不写内联样式**：所有类名在 admin.css 的 `.admin-bugs*` 段里；列表/卡片复用
+ *      admin 现有的 `.admin__section / .admin__user / .admin__tag / .admin__empty` 语言。
+ *   2) 附件接口要 JWT，`<img src>` 带不了 Authorization → 先 fetch 成 blob 再贴 objectURL，
+ *      切换反馈/卸载分区时统一 revoke（否则反复点列表会一直吃内存）。
+ *   3) 权限失败要说人话：401 →「登录已过期」，403 →「需要管理员权限」，不是把服务端英文
+ *      message 直接摊在页面上（那份 message 是给通用协议客户端看的）。
+ *   4) 这个文件属于「Bug 反馈」这一块，不碰 admin.js / api.js：管理端专用的请求封装写在
+ *      本文件内（只有几个接口，抽到 api.js 反而会跟正在改分区自注册的同事冲突）。
+ */
+
+import { ApiError, getToken, humanError } from '../api.js';
+import { openConfirmDialog } from '../components/dialog.js';
+import { createPager, DEFAULT_PAGE_SIZE, pageCountOf } from '../components/pager.js';
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+
+const STATUS_TEXT = {
+  received: '已送达',
+  working: '正在处理',
+  need_info: '需要更多信息',
+  intended: '有意为之',
+  fixed: '已处理',
+  rejected: '不作处理',
+};
+
+const STATUS_TONE = {
+  received: 'ok',
+  working: undefined,
+  need_info: 'danger',
+  intended: undefined,
+  fixed: 'ok',
+  rejected: 'danger',
+};
+
+const SEVERITY_TEXT = { high: '高危', medium: '中危', low: '低危' };
+const AREA_TEXT = { frontend: '前端', backend: '后端' };
+const URGENCY_TEXT = { urgent: '加急', normal: '普通' };
+const TRIAGE_TEXT = {
+  classified: '已分级',
+  failed: '分级失败',
+  unconfigured: '未分级（站点未配置 LLM）',
+  pending: '分级中',
+};
+
+/**
+ * 分级失败原因的**人话**（服务端写进 triage.json 的 error 码）。
+ *
+ * 这几种失败的处置方式完全不同，所以别把英文码直接甩给管理员：
+ *   invalid_json     → 模型没按要求输出（改提示词 / 换模型）；
+ *   invalid_severity → JSON 对了但字段名/取值不认识（多半是模型换了个词）；
+ *   truncated        → 输出预算被推理吃光（思考型模型），加 max_tokens 才有用；
+ *   llm_unavailable  → 接口本身不通/超时/HTTP 错。
+ *   unknown          → 老文件或人工改过。
+ */
+const TRIAGE_ERROR_TEXT = {
+  invalid_json: 'invalid_json · 模型没有按要求输出 JSON',
+  invalid_severity: 'invalid_severity · JSON 里没有可识别的 severity',
+  truncated: 'truncated · 输出预算被推理用光，回答被截断（思考型模型需要更大的 max_tokens）',
+  llm_unavailable: 'llm_unavailable · 站点 LLM 接口不可用或超时',
+  llm_not_configured: 'llm_not_configured · 站点还没有配置 LLM',
+};
+
+function triageErrorText(code) {
+  if (!code) return 'unknown';
+  return TRIAGE_ERROR_TEXT[code] ?? String(code);
+}
+
+const FILTER_STATUS = [
+  ['', '全部状态'],
+  ['received', '已送达'],
+  ['working', '正在处理'],
+  ['need_info', '需要更多信息'],
+  ['intended', '有意为之'],
+  ['fixed', '已处理'],
+  ['rejected', '不作处理'],
+];
+
+const FILTER_TRIAGE = [
+  ['', '全部分级状态'],
+  ['classified', '已分级'],
+  ['failed', '分级失败'],
+  ['unconfigured', '未分级'],
+  ['pending', '分级中'],
+];
+
+const FILTER_SEVERITY = [
+  ['', '全部级别'],
+  ['high', '高危'],
+  ['medium', '中危'],
+  ['low', '低危'],
+];
+
+const MIN_FIX_NOTE = 4;
+
+/* ------------------------------- 请求封装 ------------------------------- */
+
+/**
+ * 管理端请求：401/403 一律换成中文口径。
+ * 403 用一个不在 api.js 的 ERROR_TEXT 表里的 code，这样 humanError 会原样用我们给的中文。
+ */
+async function adminRequest(path, { method = 'GET', body } = {}) {
+  const token = getToken();
+  if (!token) {
+    throw new ApiError({ status: 401, code: 'unauthorized', message: '登录已过期，请重新登录' });
+  }
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new ApiError({ code: 'network', message: '无法连接服务器，请检查网络或服务是否已启动' });
+  }
+
+  const data = await res.json().catch(() => null);
+  if (res.ok) return data;
+  if (res.status === 403) {
+    throw new ApiError({ status: 403, code: 'admin_required', message: '需要管理员权限' });
+  }
+  throw new ApiError({
+    status: res.status,
+    code: data?.error ?? `http_${res.status}`,
+    message: data?.message ?? gatewayErrorText(res.status),
+    field: data?.details?.field ?? '',
+    details: data?.details ?? null,
+  });
+}
+
+/**
+ * 网关/反代自己吐的错误页（Cloudflare 的 520–524、502/504 …）**没有 JSON body**，
+ * 服务端根本没来得及处理请求。这种时候别把裸状态码当唯一信息：
+ * 真实反馈 20b02a46 的管理端 toast 就是「分级失败 / 请求失败（524）」，
+ * 管理员看不出「这次请求压根没生效、稍后重试即可」。
+ */
+function gatewayErrorText(status) {
+  switch (status) {
+    case 408:
+      return '请求超时（408），这次操作没有生效，稍后重试即可';
+    case 502:
+      return '上游网关无响应（502）：服务可能正在重启或上游模型故障，这次操作没有生效';
+    case 503:
+      return '服务暂不可用（503），请稍后重试（这次操作没有生效）';
+    case 504:
+      return '上游网关超时（504）：请求没有在网关时限内完成，这次操作没有生效';
+    case 520:
+    case 521:
+    case 522:
+    case 523:
+      return `上游网关异常（${status}）：网关没拿到源站响应，稍后重试即可`;
+    case 524:
+      return '上游网关超时（524）：请求一直没返回、网关先放弃了。这次操作没有生效，稍后重试即可';
+    default:
+      return `请求失败（${status}）`;
+  }
+}
+
+/* --------------------------------- 工具 --------------------------------- */
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  const date = new Date(Number(ts));
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fmtRemain(expiresAt) {
+  if (!expiresAt) return '';
+  const left = Number(expiresAt) - Date.now();
+  if (left <= 0) return '已到期';
+  const days = Math.floor(left / 86400000);
+  const hours = Math.floor((left % 86400000) / 3600000);
+  return days > 0 ? `还剩 ${days} 天 ${hours} 小时` : `还剩 ${hours} 小时`;
+}
+
+function shortId(id) {
+  return String(id ?? '').slice(0, 8);
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function tag(text, tone) {
+  return el('span', { class: 'admin__tag', ...(tone ? { dataset: { tone } } : {}), text });
+}
+
+function triageTags(item) {
+  const tags = [];
+  // v35：垃圾信息是分级结论的一部分（不再有独立状态、也不自动改状态），单独一枚红标
+  if (item?.spam) tags.push(tag('垃圾信息', 'danger'));
+  if (item?.severity) {
+    tags.push(tag(SEVERITY_TEXT[item.severity] ?? item.severity, item.severity === 'high' ? 'danger' : undefined));
+  }
+  if (item?.area) tags.push(tag(AREA_TEXT[item.area] ?? item.area));
+  if (item?.urgency) {
+    tags.push(tag(URGENCY_TEXT[item.urgency] ?? item.urgency, item.urgency === 'urgent' ? 'danger' : undefined));
+  }
+  return tags;
+}
+
+/** 分级状态徽章：未分级/失败必须显式说出来，不能留白让人误以为是低危 */
+function triageStateTag(state) {
+  const text = TRIAGE_TEXT[state] ?? state ?? '未分级';
+  if (state === 'classified') return tag(text, 'ok');
+  if (state === 'pending') return tag(text);
+  return tag(text, 'danger');
+}
+
+/* --------------------------------- 分区 --------------------------------- */
+
+const bugSection = {
+  id: 'bugs',
+  title: 'Bug 反馈',
+  // 放在「站点 LLM」（40）之后：先配模型，才谈得上自动分级
+  order: 50,
+
+  mount(container) {
+    /* ------------------------------ 模块状态 ------------------------------ */
+
+    let items = [];
+    let total = 0;
+    /** 列表分页（v55）：默认每页 10 条；筛选变化回到第 1 页 */
+    let page = 1;
+    let pageSize = DEFAULT_PAGE_SIZE;
+    let selectedId = null;
+    let loading = false;
+    let errorText = '';
+    let permissionDenied = false;
+    let disposed = false;
+    /** 当前详情里已经创建的 blob URL，切换/卸载时统一释放 */
+    let objectUrls = [];
+    /** 列表/详情请求的序号：点得快时旧响应不能覆盖新结果 */
+    let listSeq = 0;
+    let detailSeq = 0;
+    /**
+     * 「分级中」的行自动重读（v41）。
+     *
+     * 后台分级是提交后异步跑的（几秒到几分钟）：如果列表只在手动刷新时才重读，用户就会看到
+     * 「这条反馈已经分好级了，列表里却还挂着『分级中』/『未分级』」——也就是反馈里说的
+     * 「分组成功后不会在 bug 后更新分组」。这里按用户侧 /bugs 页同样的节奏轮询：
+     * 只要列表里还有 pending，就 3s 重读一次（最多 2 分钟，防止后台卡住时永远打接口）。
+     */
+    let pendingTimer = null;
+    let pendingRefreshes = 0;
+    const MAX_PENDING_REFRESH = 40;
+    /** 详情里正在展示的分级状态：轮询发现变了就重画，右侧不能一直写「分级中」 */
+    let detailTriageState = null;
+
+    const filters = { q: '', status: '', triage: '', severity: '' };
+
+    /* ------------------------------- 结构 ------------------------------- */
+
+    const searchInput = el('input', {
+      class: 'input',
+      type: 'search',
+      name: 'bug-search',
+      placeholder: '搜索标题 / 复现步骤 / 提交人 / id',
+      autocomplete: 'off',
+      'aria-label': '搜索 Bug 反馈',
+    });
+
+    const statusSelect = el(
+      'select',
+      { class: 'input admin-bugs__select', name: 'bug-status', 'aria-label': '按状态筛选' },
+      ...FILTER_STATUS.map(([value, label]) => el('option', { value, text: label })),
+    );
+
+    const triageSelect = el(
+      'select',
+      { class: 'input admin-bugs__select', name: 'bug-triage', 'aria-label': '按分级状态筛选' },
+      ...FILTER_TRIAGE.map(([value, label]) => el('option', { value, text: label })),
+    );
+
+    const severitySelect = el(
+      'select',
+      { class: 'input admin-bugs__select', name: 'bug-severity', 'aria-label': '按级别筛选' },
+      ...FILTER_SEVERITY.map(([value, label]) => el('option', { value, text: label })),
+    );
+
+    const refreshBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--sm', onClick: () => void loadList() },
+      icon('refresh-cw', { size: 14 }),
+      '刷新',
+    );
+
+    const countHint = el('span', { class: 'admin__row-desc', text: '加载中…' });
+    const errorBox = el('div', { class: 'admin__error', hidden: true, role: 'alert' });
+    const listBox = el('div', { class: 'admin-bugs__list', dataset: { bugsList: '1' } });
+    const detailBox = el('div', { class: 'admin-bugs__detail', hidden: true, dataset: { bugsDetail: '1' } });
+
+    /**
+     * 分页条（v55）：管理端原来是「一次拉一批、没有翻页入口」，反馈一多就得靠
+     * 搜索/筛选去捞。现在固定 10 条一页，换页后把列表滚回顶部。
+     */
+    const pager = createPager({
+      page,
+      pageSize,
+      total,
+      onChange: ({ page: nextPage, pageSize: nextSize }) => {
+        page = nextPage;
+        pageSize = nextSize;
+        listBox.scrollIntoView({ block: 'start' });
+        void loadList();
+      },
+    });
+
+    const filterForm = el(
+      'form',
+      {
+        class: 'admin-bugs__filters',
+        onSubmit: (event) => {
+          event.preventDefault();
+          filters.q = searchInput.value.trim();
+          page = 1;
+          void loadList();
+        },
+      },
+      el(
+        'div',
+        { class: 'admin__search' },
+        searchInput,
+        el('button', { type: 'submit', class: 'btn btn--sm' }, icon('search', { size: 14 }), '搜索'),
+      ),
+      el('div', { class: 'admin-bugs__filter-row' }, statusSelect, triageSelect, severitySelect, refreshBtn),
+    );
+
+    // 三个下拉框改动即筛选：多一次点击对「翻反馈」这种高频扫读是负担
+    for (const [select, key] of [
+      [statusSelect, 'status'],
+      [triageSelect, 'triage'],
+      [severitySelect, 'severity'],
+    ]) {
+      select.addEventListener('change', () => {
+        filters[key] = select.value;
+        // 筛选条件变了，页码必须回到第 1 页：停在第 3 页很可能直接是空页
+        page = 1;
+        void loadList();
+      });
+    }
+
+    const root = el(
+      'section',
+      { class: 'admin__section', dataset: { bugs: '1' } },
+      el(
+        'div',
+        { class: 'admin__row' },
+        el(
+          'div',
+          { class: 'admin__row-main' },
+          el('div', { class: 'admin__label', text: 'Bug 反馈 · 保留 7 天' }),
+          el('span', {
+            class: 'admin__row-desc',
+            text: '用户提交的原文与附件直接落在 data/bugs/<id>/，agent 可直接读取；提交时先入库（分级中），再由站点统一 LLM 在后台判定（高危/中危/低危 · 前端/后端 · 加急/普通），失败或未配置时明确显示「未分级」。',
+          }),
+        ),
+        el('div', { class: 'admin__controls' }, countHint),
+      ),
+      filterForm,
+      errorBox,
+      listBox,
+      pager.element,
+      detailBox,
+    );
+
+    container.append(root);
+
+    /* ------------------------------- 列表 ------------------------------- */
+
+    function renderError() {
+      errorBox.hidden = !errorText;
+      if (!errorText) {
+        errorBox.replaceChildren();
+        return;
+      }
+      errorBox.replaceChildren(
+        icon(errorText === '需要管理员权限' ? 'shield' : 'triangle-alert', { size: 14 }),
+        el('span', { text: errorText }),
+      );
+    }
+
+    function clearObjectUrls() {
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      objectUrls = [];
+    }
+
+    function closeDetail() {
+      selectedId = null;
+      detailTriageState = null;
+      detailSeq += 1;
+      clearObjectUrls();
+      detailBox.hidden = true;
+      detailBox.replaceChildren();
+      delete detailBox.dataset.bugId;
+      for (const row of listBox.querySelectorAll('.admin-bugs__row')) {
+        row.dataset.active = row.dataset.bugId === selectedId ? 'true' : 'false';
+      }
+    }
+
+    function renderList() {
+      listBox.replaceChildren();
+      if (permissionDenied) {
+        listBox.append(el('div', { class: 'admin__empty', text: '需要管理员权限' }));
+        countHint.textContent = '';
+        return;
+      }
+      if (loading && items.length === 0) {
+        listBox.append(el('div', { class: 'admin__empty', text: '正在加载反馈…' }));
+        return;
+      }
+      if (items.length === 0) {
+        const hint = filters.q || filters.status || filters.triage || filters.severity
+          ? '没有符合筛选条件的反馈'
+          : '还没有人提交反馈（用户侧入口在 /bugs）';
+        listBox.append(el('div', { class: 'admin__empty', text: hint }));
+        return;
+      }
+
+      for (const item of items) {
+        const row = el(
+          'div',
+          {
+            class: 'admin-bugs__row',
+            dataset: { bugId: item.id, active: item.id === selectedId ? 'true' : 'false' },
+            tabIndex: 0,
+            role: 'button',
+            'aria-label': `查看反馈：${item.title}`,
+            onClick: () => void openDetail(item.id),
+            onKeydown: (event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                void openDetail(item.id);
+              }
+            },
+          },
+          el(
+            'div',
+            { class: 'admin-bugs__row-main' },
+            el(
+              'div',
+              { class: 'admin-bugs__row-title' },
+              el('span', { class: 'admin-bugs__title', text: item.title }),
+              tag(STATUS_TEXT[item.status] ?? item.status, STATUS_TONE[item.status]),
+              ...triageTags(item),
+              item.triage_state !== 'classified' ? triageStateTag(item.triage_state) : null,
+            ),
+            el('div', {
+              class: 'admin-bugs__meta',
+              text: [
+                fmtTime(item.created_at),
+                item.user_name ? `提交人 ${item.user_name}` : null,
+                item.attachment_count > 0 ? `${item.attachment_count} 张截图` : null,
+                `id ${shortId(item.id)}`,
+                item.note ? `说明：${item.note}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · '),
+            }),
+          ),
+          el(
+            'div',
+            { class: 'admin-bugs__row-side' },
+            el('span', {
+              class: 'admin-bugs__id',
+              text: item.triage_state === 'classified' ? (SEVERITY_TEXT[item.severity] ?? '—') : '未分级',
+            }),
+          ),
+        );
+        listBox.append(row);
+      }
+      // 「正在加载」时先不排下一轮：loadList 的 finally 里还会 renderList 一次，
+      // 两处都排会把 2 分钟的轮询预算打对折。
+      if (!loading) schedulePendingRefresh();
+    }
+
+    /**
+     * 列表里还有「分级中」就 3s 后重读一次。
+     *
+     * 重置规则：没有 pending 了 → 计数清零（下次有新反馈提交时重新给满 2 分钟预算）；
+     * 有 pending 但已经重试 40 次 → 停（后台队列卡住时不能让这个页面一直打接口）。
+     * 轮询期间用户点筛选/刷新也没问题：loadList 内部用序号丢弃慢响应。
+     */
+    function schedulePendingRefresh() {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      if (disposed) return;
+      const hasPending = items.some((item) => item.triage_state === 'pending');
+      if (!hasPending) {
+        pendingRefreshes = 0;
+        return;
+      }
+      if (pendingRefreshes >= MAX_PENDING_REFRESH) return;
+      pendingRefreshes += 1;
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (!disposed) void loadList();
+      }, 3000);
+    }
+
+    async function loadList() {
+      if (disposed) return;
+      const seq = ++listSeq;
+      loading = true;
+      refreshBtn.disabled = true;
+      errorText = '';
+      renderError();
+      renderList();
+      countHint.textContent = '正在加载…';
+      try {
+        const params = new URLSearchParams();
+        if (filters.q) params.set('q', filters.q);
+        if (filters.status) params.set('status', filters.status);
+        if (filters.triage) params.set('triage', filters.triage);
+        if (filters.severity) params.set('severity', filters.severity);
+        // v55：分页（默认每页 10 条）。服务端返回 total，页码以它为准再夹一次。
+        params.set('limit', String(pageSize));
+        params.set('offset', String((page - 1) * pageSize));
+        const query = params.toString();
+        const data = await adminRequest(`/api/admin/bugs${query ? `?${query}` : ''}`);
+        // 连点筛选/刷新时，慢的那个旧响应不能覆盖新结果
+        if (disposed || seq !== listSeq) return;
+        items = Array.isArray(data?.items) ? data.items : [];
+        total = Number(data?.total ?? items.length);
+        permissionDenied = false;
+        errorText = '';
+        // 数据被丢弃/过期后在末尾留下空页：夹回最后一页重读，别给管理员看空列表
+        if (items.length === 0 && total > 0 && page > 1) {
+          page = pageCountOf(total, pageSize);
+          loading = false;
+          refreshBtn.disabled = false;
+          if (!disposed) void loadList();
+          return;
+        }
+        page = Math.min(page, pageCountOf(total, pageSize));
+        const pendingCount = items.filter((item) => item.triage_state === 'pending').length;
+        const pages = pageCountOf(total, pageSize);
+        countHint.textContent =
+          total === 0
+            ? '0 条'
+            : `${total} 条 · 第 ${page}/${pages} 页 · 按提交时间倒序${pendingCount > 0 ? ` · ${pendingCount} 条分级中，会自动刷新` : ''}`;
+        pager.setState({ total, page, pageSize });
+        // 详情里那条可能已被丢弃/过期：关掉详情，别留一份过期内容
+        if (selectedId && !items.some((item) => item.id === selectedId)) {
+          closeDetail();
+        }
+      } catch (err) {
+        if (disposed || seq !== listSeq) return;
+        permissionDenied = err?.status === 403;
+        errorText = humanError(err);
+        items = [];
+        total = 0;
+        countHint.textContent = '';
+        // 出错时把分页条收起来：留着上一轮的页码只会让人以为列表还在
+        pager.setState({ total: 0, page: 1, pageSize });
+      } finally {
+        if (seq === listSeq) {
+          loading = false;
+          refreshBtn.disabled = false;
+          if (!disposed) {
+            renderError();
+            renderList();
+            // 选中的详情如果分级状态变了（后台刚判完），右侧也要跟着换掉「分级中」
+            if (selectedId && detailTriageState !== null) {
+              const selected = items.find((item) => item.id === selectedId);
+              if (selected && selected.triage_state !== detailTriageState) void openDetail(selectedId);
+            }
+          }
+        }
+      }
+    }
+
+    /* ------------------------------- 详情 ------------------------------- */
+
+    function infoRow(label, value, { mono = false } = {}) {
+      return el(
+        'div',
+        { class: 'admin-bugs__info' },
+        el('span', { class: 'admin-bugs__info-label', text: label }),
+        el('span', { class: `admin-bugs__info-value${mono ? ' admin-bugs__mono' : ''}`, text: value || '—' }),
+      );
+    }
+
+    function block(label, text) {
+      if (!text) return null;
+      return el(
+        'div',
+        { class: 'admin-bugs__block' },
+        el('div', { class: 'admin-bugs__block-label', text: label }),
+        el('pre', { class: 'admin-bugs__pre', text }),
+      );
+    }
+
+    async function loadAttachmentBlob(url) {
+      const parsedUrl = new URL(String(url ?? ''), location.origin);
+      if (parsedUrl.origin !== location.origin || !parsedUrl.pathname.startsWith('/api/')) {
+        throw new Error('非法的附件地址');
+      }
+      const token = getToken();
+      if (!token) throw new Error('登录已过期');
+      const res = await fetch(parsedUrl.href, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' });
+      if (!res.ok) throw new Error('附件读取失败');
+      const blobUrl = URL.createObjectURL(await res.blob());
+      objectUrls.push(blobUrl);
+      return blobUrl;
+    }
+
+    function renderAttachments(report) {
+      const list = Array.isArray(report.attachments) ? report.attachments : [];
+      if (list.length === 0) return el('div', { class: 'admin__row-desc', text: '用户没有上传附件。' });
+
+      const wrap = el('div', { class: 'admin-bugs__attachments' });
+      for (const item of list) {
+        const name = String(item.name || item.file || '附件');
+        const isImage = String(item.mime ?? '').startsWith('image/');
+        const preview = isImage
+          ? el('img', { class: 'admin-bugs__thumb-img', alt: name })
+          : el(
+              'div',
+              { class: 'admin-bugs__file-chip' },
+              icon('file-text', { size: 26 }),
+              el('span', { text: name, title: name }),
+            );
+        const downloadLink = el('a', {
+          class: 'admin-bugs__thumb-download',
+          text: '下载',
+          href: '#',
+          download: name,
+        });
+        const card = el(
+          'div',
+          { class: 'admin-bugs__thumb' },
+          preview,
+          el(
+            'div',
+            { class: 'admin-bugs__thumb-meta' },
+            el('span', { class: 'admin-bugs__mono', text: name }),
+            el('span', { text: ` · ${formatBytes(item.size)} · ` }),
+            downloadLink,
+          ),
+        );
+        wrap.append(card);
+        // 图片与下载链接都要带 JWT：先取 blob，再把同一个地址给 <img> 与 <a download>
+        void loadAttachmentBlob(item.url)
+          .then((blobUrl) => {
+            if (isImage) preview.src = blobUrl;
+            downloadLink.href = blobUrl;
+          })
+          .catch(() => {
+            card.replaceChildren(el('div', { class: 'admin__row-desc', text: `${name}（读取失败）` }));
+          });
+      }
+      return wrap;
+    }
+
+    function renderTimeline(history) {
+      const events = Array.isArray(history) ? history : [];
+      if (events.length === 0) return el('div', { class: 'admin__row-desc', text: '暂无进度记录。' });
+      return el(
+        'ol',
+        { class: 'admin-bugs__timeline' },
+        ...events.map((event) =>
+          el(
+            'li',
+            { class: 'admin-bugs__timeline-item', dataset: { status: event.status } },
+            el('span', { class: 'admin-bugs__timeline-time', text: fmtTime(event.at) }),
+            el(
+              'div',
+              { class: 'admin-bugs__timeline-main' },
+              el('span', {
+                class: 'admin-bugs__timeline-status',
+                text: `${STATUS_TEXT[event.status] ?? event.status} · ${event.by || '未知'}`,
+              }),
+              event.note ? el('span', { class: 'admin-bugs__timeline-note', text: event.note }) : null,
+            ),
+          ),
+        ),
+      );
+    }
+
+    function renderTriage(triage, state) {
+      const wrap = el('div', { class: 'admin-bugs__triage' });
+      wrap.append(
+        el('div', { class: 'admin-bugs__triage-head' }, triageStateTag(state), ...triageTags(triage ?? {})),
+      );
+      if (state === 'classified' && triage) {
+        if (triage.spam) {
+          wrap.append(
+            el('div', {
+              class: 'admin-bugs__triage-line',
+              text: `模型判定为垃圾信息/无效反馈：${triage.spam_reason || '（没有给出理由）'}`,
+            }),
+          );
+          wrap.append(
+            el('div', {
+              class: 'admin__row-desc',
+              text: 'v35：判成垃圾也不会自动改状态或丢数据 —— 要不要「不作处理」/「丢弃」是人的判断。',
+            }),
+          );
+        }
+        if (triage.summary) {
+          wrap.append(el('div', { class: 'admin-bugs__triage-line', text: `概括：${triage.summary}` }));
+        }
+        if (triage.reason) {
+          wrap.append(el('div', { class: 'admin-bugs__triage-line', text: `理由：${triage.reason}` }));
+        }
+        wrap.append(
+          el('div', {
+            class: 'admin__row-desc',
+            text: `模型 ${triage.model || '—'} · 判定于 ${fmtTime(triage.at)} · 第 ${triage.attempts ?? 1} 次`,
+          }),
+        );
+      } else if (state === 'failed') {
+        // v53：服务端会带上 error_hint（按「可重试 / 配置错」分开说人话）；
+        // 老数据没有它就退回按 error 码翻译。错误码保留在括号里，便于 agent 检索。
+        const hint = typeof triage?.error_hint === 'string' ? triage.error_hint.trim() : '';
+        wrap.append(
+          el('div', {
+            class: 'admin-bugs__triage-line',
+            text: hint
+              ? `LLM 分级失败：${hint}（错误码 ${triageErrorText(triage?.error)}）`
+              : `LLM 分级失败（${triageErrorText(triage?.error)}），反馈本身照常保存。可以点「重新分级」再试一次。`,
+          }),
+        );
+      } else if (state === 'pending') {
+        // v36：分级在后台排队，刚提交的反馈会先以「分级中」出现 —— 不是配置问题
+        wrap.append(
+          el('div', {
+            class: 'admin-bugs__triage-line',
+            text: '后台自动分级中…（提交时先入库、再排队判定，正常几秒；点右上角「刷新」或下方「重新分级」可立刻重跑，列表有「分级中」时会每 3 秒自动刷新）',
+          }),
+        );
+      } else {
+        wrap.append(
+          el('div', {
+            class: 'admin-bugs__triage-line',
+            text: '站点还没有配置统一 LLM，因此这条反馈没有自动分级，需要人工判断轻重缓急。',
+          }),
+        );
+      }
+      return wrap;
+    }
+
+    function buildStatusForm(detail) {
+      const current = detail?.status?.status ?? 'received';
+      const statusSelectEl = el(
+        'select',
+        { class: 'input admin-bugs__select', name: 'bug-new-status', 'aria-label': '新的进度状态' },
+        ...Object.entries(STATUS_TEXT).map(([value, label]) =>
+          el('option', { value, text: value === current ? `${label}（当前）` : label }),
+        ),
+      );
+      statusSelectEl.value = current;
+
+      const noteInput = el('textarea', {
+        class: 'input admin-bugs__note-input',
+        name: 'bug-status-note',
+        rows: '3',
+        maxlength: '500',
+        placeholder: '写给用户看的说明：修好了就写修复方法（必填），不作处理就写原因',
+        'aria-label': '进度说明',
+      });
+
+      const hint = el('div', {
+        class: 'admin__hint',
+        text: `「已处理」必须写修复方法（至少 ${MIN_FIX_NOTE} 个字）；「需要更多信息」「有意为之」留空会自动带上默认说明。`,
+      });
+
+      const saveBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--primary btn--sm' },
+        icon('check', { size: 14 }),
+        '保存进度',
+      );
+
+      saveBtn.addEventListener('click', async () => {
+        const status = statusSelectEl.value;
+        const note = noteInput.value.trim();
+        if (status === 'fixed' && Array.from(note).length < MIN_FIX_NOTE) {
+          toast(`「已处理」必须写修复方法（至少 ${MIN_FIX_NOTE} 个字），例如「已修复：v28 修正对齐」`, {
+            tone: 'warn',
+            title: '还差修复说明',
+          });
+          noteInput.focus();
+          return;
+        }
+        saveBtn.disabled = true;
+        saveBtn.classList.add('is-busy');
+        try {
+          await adminRequest(`/api/admin/bugs/${encodeURIComponent(detail.id)}`, {
+            method: 'PATCH',
+            body: { status, note },
+          });
+          toast(`进度已更新为「${STATUS_TEXT[status] ?? status}」`, { tone: 'ok', title: '已保存' });
+          await loadList();
+          await openDetail(detail.id);
+        } catch (err) {
+          toast(humanError(err), { tone: 'danger', title: '保存失败' });
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.classList.remove('is-busy');
+        }
+      });
+
+      return el(
+        'div',
+        { class: 'admin-bugs__status-form', dataset: { bugsStatusForm: '1' } },
+        el('div', { class: 'admin__label', text: '改进度' }),
+        el('div', { class: 'admin-bugs__status-row' }, statusSelectEl, saveBtn),
+        noteInput,
+        hint,
+      );
+    }
+
+    function buildActions(detail) {
+      const retriageBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--sm' },
+        icon('sparkles', { size: 14 }),
+        '重新分级',
+      );
+      retriageBtn.addEventListener('click', async () => {
+        retriageBtn.disabled = true;
+        retriageBtn.classList.add('is-busy');
+        try {
+          /*
+           * v53：这个接口现在是「入队 + 立刻 202」，不再同步等 LLM。
+           * 以前它要等模型（思考型 8–13s，上游卡住时 100s+，还会被网关 524 掐断），
+           * 管理员对着按钮转圈、最后只拿到「请求失败（524）」（真实反馈 20b02a46）。
+           * 现在：立刻拿到 pending → 列表 3s 自动重读 → 结论自己出现，跟后台自动分级一个体验。
+           */
+          const data = await adminRequest(`/api/admin/bugs/${encodeURIComponent(detail.id)}/triage`, {
+            method: 'POST',
+          });
+          const state = data?.triage_state ?? data?.triage?.state;
+          if (state === 'classified') {
+            // 老服务端（同步实现）仍可能直接回结论，保留这条分支兼容
+            const labels = Array.isArray(data?.triage?.labels) ? data.triage.labels.join(' · ') : '';
+            toast(`已分级${labels ? `：${labels}` : ''}`, { tone: 'ok', title: '分级完成' });
+          } else if (state === 'failed') {
+            const hint = typeof data?.triage?.error_hint === 'string' ? data.triage.error_hint : '';
+            toast(hint || '分级失败（LLM 不可用或返回内容无法解析），反馈仍保留', {
+              tone: 'warn',
+              title: '未分级',
+            });
+          } else if (state === 'unconfigured') {
+            toast('站点还没有配置统一 LLM，无法分级', { tone: 'warn', title: '未分级' });
+          } else {
+            toast('已加入后台分级队列：结论出来会自己刷新（不用守在这里等）', {
+              tone: 'ok',
+              title: '分级中',
+            });
+            // 手动重跑 = 新的等待，把自动刷新预算重新给满（原来可能已经被上一轮用光）
+            pendingRefreshes = 0;
+            if (pendingTimer) {
+              clearTimeout(pendingTimer);
+              pendingTimer = null;
+            }
+          }
+          await loadList();
+          await openDetail(detail.id);
+        } catch (err) {
+          toast(humanError(err), { tone: 'danger', title: '分级失败' });
+        } finally {
+          retriageBtn.disabled = false;
+          retriageBtn.classList.remove('is-busy');
+        }
+      });
+
+      const discardBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--danger btn--sm' },
+        icon('trash-2', { size: 14 }),
+        '丢弃反馈',
+      );
+      discardBtn.addEventListener('click', () => {
+        openConfirmDialog({
+          title: '丢弃这条反馈',
+          desc: `将丢弃 data/bugs/${detail.id}/（原文、附件、进度）：用户侧立刻 404；文件保留 24 小时后物理删除，之后无法恢复。仅在「没有复现步骤 / 明显无效」时使用。`,
+          confirmText: '丢弃',
+          danger: true,
+          onConfirm: async () => {
+            await adminRequest(`/api/admin/bugs/${encodeURIComponent(detail.id)}`, { method: 'DELETE' });
+            toast('反馈已丢弃', { tone: 'info', title: '已删除' });
+            closeDetail();
+            await loadList();
+          },
+        });
+      });
+
+      return el('div', { class: 'admin__actions admin-bugs__actions' }, retriageBtn, discardBtn);
+    }
+
+    function renderDetail(detail) {
+      clearObjectUrls();
+      const report = detail?.report ?? {};
+      const status = detail?.status ?? {};
+      const history = Array.isArray(status.history) ? status.history : [];
+
+      const head = el(
+        'div',
+        { class: 'admin-bugs__detail-head' },
+        el(
+          'div',
+          { class: 'admin-bugs__detail-title' },
+          el('h3', { class: 'admin-bugs__title-lg', text: report.title || '（无标题）' }),
+          tag(STATUS_TEXT[status.status] ?? status.status, STATUS_TONE[status.status]),
+        ),
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => closeDetail() },
+          icon('x', { size: 14 }),
+          '关闭',
+        ),
+      );
+
+      const meta = el(
+        'div',
+        { class: 'admin-bugs__info-grid' },
+        infoRow('提交人', report.user_name || report.user_id),
+        infoRow('用户 ID', report.user_id, { mono: true }),
+        infoRow('提交时间', fmtTime(report.created_at)),
+        infoRow('保留期限', `${fmtTime(detail.expires_at)}（${fmtRemain(detail.expires_at)}）`),
+        infoRow('客户端版本', report.app_version),
+        infoRow('反馈 ID', report.id, { mono: true }),
+        infoRow('浏览器 / 设备', report.ua),
+      );
+
+      const body = [
+        head,
+        meta,
+        block('复现步骤', report.steps),
+        block('期望结果', report.expected),
+        block('实际结果', report.actual),
+        el(
+          'div',
+          { class: 'admin-bugs__block' },
+          el('div', { class: 'admin-bugs__block-label', text: '截图' }),
+          renderAttachments(report),
+        ),
+        el(
+          'div',
+          { class: 'admin-bugs__block' },
+          el('div', { class: 'admin-bugs__block-label', text: '自动分级' }),
+          renderTriage(detail.triage, detail.triage_state),
+        ),
+        el(
+          'div',
+          { class: 'admin-bugs__block' },
+          el('div', { class: 'admin-bugs__block-label', text: '进度时间线' }),
+          renderTimeline(history),
+        ),
+        buildStatusForm({ ...detail, id: report.id }),
+        buildActions({ ...detail, id: report.id }),
+        el('div', {
+          class: 'admin__hint',
+          text: `原始文件：data/bugs/${report.id}/（report.json / status.json / triage.json / attachments）。agent 也可以用 node scripts/bug-status.mjs ${shortId(report.id)} --show 查看。`,
+        }),
+      ].filter(Boolean);
+
+      detailBox.dataset.bugId = report.id;
+      detailBox.replaceChildren(...body);
+      // 记下详情当前展示的分级状态：轮询发现列表里的值变了就重画右侧
+      detailTriageState = detail.triage_state ?? null;
+      detailBox.hidden = false;
+    }
+
+    function renderDetailSkeleton(id) {
+      detailBox.replaceChildren(el('div', { class: 'admin__empty', text: '正在读取反馈详情…' }));
+      detailBox.dataset.bugId = id;
+      detailBox.hidden = false;
+    }
+
+    async function openDetail(id) {
+      if (disposed || !id) return;
+      const seq = ++detailSeq;
+      selectedId = id;
+      for (const row of listBox.querySelectorAll('.admin-bugs__row')) {
+        row.dataset.active = row.dataset.bugId === id ? 'true' : 'false';
+      }
+      if (detailBox.dataset.bugId !== id) {
+        renderDetailSkeleton(id);
+      }
+      try {
+        const detail = await adminRequest(`/api/admin/bugs/${encodeURIComponent(id)}`);
+        if (disposed || seq !== detailSeq) return;
+        renderDetail(detail);
+      } catch (err) {
+        if (disposed || seq !== detailSeq) return;
+        const message = err?.status === 404 ? '这条反馈不存在或已过期（保留 7 天）' : humanError(err);
+        detailBox.replaceChildren(
+          el('div', { class: 'admin__error' }, icon('triangle-alert', { size: 14 }), el('span', { text: message })),
+          el(
+            'div',
+            { class: 'admin__actions' },
+            el('button', { type: 'button', class: 'btn btn--sm', onClick: () => closeDetail() }, '关闭'),
+          ),
+        );
+        detailBox.hidden = false;
+      }
+    }
+
+    /* ------------------------------- 启动 ------------------------------- */
+
+    void loadList();
+
+    // 分区被切换走时：停掉这次挂载的所有副作用
+    bugSection.__cleanup = () => {
+      disposed = true;
+      clearObjectUrls();
+      detailBox.replaceChildren();
+      listBox.replaceChildren();
+      root.remove();
+    };
+  },
+
+  unmount() {
+    bugSection.__cleanup?.();
+    bugSection.__cleanup = null;
+  },
+};
+
+export default bugSection;

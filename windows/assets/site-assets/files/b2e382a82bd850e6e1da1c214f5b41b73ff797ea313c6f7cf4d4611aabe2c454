@@ -1,0 +1,314 @@
+/**
+ * MIDI 高质合成（SoundFont）的**规划器**：纯函数、零依赖、零 DOM。
+ *
+ * 为什么单独一个文件：
+ *   - 这些决定都是「给定音符集合与这台机器的能力，怎么切、开几个线程、要不要开」
+ *     的纯计算，放进 worker / 主线程都能用，也方便在 Node 里直接单测（无浏览器、无音色库）；
+ *   - 渲染执行（真正的采样级混音）在 `soundfont-lane.js`，worker 协议在
+ *     `soundfont-worker.js` / `soundfont-pool.js` —— 规划与执行分开，改阈值不用碰混音代码。
+ *
+ * 这里的每个函数都必须是**确定性**的：同样的输入永远给出同样的输出（不读时间、不读随机数）。
+ * 这不是洁癖：合成产物要能跨机器、跨线程数复现（见 soundfont-synth.js 的说明）。
+ */
+
+/** 渲染通道数（lane）固定 8：产物字节与「这台机器有几个核」无关，换机器听同一份音频 */
+export const SF2_LANE_COUNT = 8;
+
+/**
+ * 低于这个「并行量」就不开 worker（单位：音符总发声秒数 Σ(ending−starting)）。
+ *
+ * worker 的固定成本是「起线程 + 搬采样 + 搬回结果」，实测单次 80~200 ms（4 个 worker 合计），
+ * 而合成速度约 2~3 ms / 发声秒（本机 Edge 158，44.1 kHz）。发声量太小时，省下的时间还不够
+ * 付线程启动的钱 —— 这种「短曲子」直接在主线程（或按串行路径）渲染更快。
+ */
+export const MIN_PARALLEL_VOICE_SECONDS = 45;
+
+/** 音符数低于这个值也别开（几个音大概率是「短提示音」，串行是几十毫秒的事） */
+export const MIN_PARALLEL_VOICES = 24;
+
+/**
+ * 预期加速比门槛：总发声量 / 最忙通道的发声量。
+ * 低于它说明「有一个通道/鼓组占了绝大部分工作」（比如整首只有鼓），多开线程也摊不开。
+ */
+export const MIN_EXPECTED_SPEEDUP = 1.3;
+
+/**
+ * 按发声量给音符算成本（帧）。只有一个音的曲子也要算 1 帧，
+ * 否则「长度为 0 的极短音」全被算成 0 成本，负载均衡会把它全塞进一个 lane。
+ */
+export function voiceCost(voice) {
+  const frames = Number(voice.releaseFrame) - Number(voice.startFrame);
+  if (!Number.isFinite(frames) || frames <= 0) return 1;
+  return frames;
+}
+
+/** 一个 lane 里音符的「规范顺序」：按发声起点（与原数组下标）升序 —— 与单线程时一致 */
+function compareVoices(voices, a, b) {
+  const diff = voices[a].startFrame - voices[b].startFrame;
+  return diff !== 0 ? diff : a - b;
+}
+
+/**
+ * 把音符分给 N 个 lane（确定性 LPT：按成本从大到小，放进当前最闲的 lane）。
+ *
+ * 两条硬约束：
+ *   1. **同一个 (通道, 互斥组)** 的音符必须在同一个 lane：鼓组的「闭镲掐断开镲」是在
+ *      同一通道同一 exclusiveClass 之间做的，跨 lane 就掐不到（听感是开镲一直拖着不掐）；
+ *   2. lane 内的音符顺序必须与「起点时间顺序」一致：混音是「后开始的音后写」，顺序一变
+ *      float 求和顺序就变，产物字节就跟着变。
+ *
+ * 为什么 LPT 而不是平均切：同一首曲子里钢琴可能要响 200 秒、短笛只有 2 秒，
+ * 按「音数」平均会让一个 lane 干 90% 的活，多核等于白开。
+ *
+ * @param {Array<{ startFrame:number, releaseFrame:number, channel:number, exclusiveClass?:number }>} voices
+ * @param {{ laneCount?: number }} [options]
+ * @returns {{
+ *   laneCount: number,
+ *   lanes: number[][],           // lane → 音符下标（已按起点排序）
+ *   loads: number[],             // lane → 成本合计（帧）
+ *   pinned: Array<{ channel:number, exclusiveClass:number, lane:number, voices:number }>,
+ * }}
+ */
+export function planLanes(voices, options = {}) {
+  const laneCount = Math.max(1, Math.floor(Number(options.laneCount) || SF2_LANE_COUNT));
+  const lanes = Array.from({ length: laneCount }, () => []);
+  const loads = new Array(laneCount).fill(0);
+
+  /** 互斥组（鼓组）整组是一个不可拆的单元 */
+  const pinnedUnits = new Map();
+  /** 其余音符各自一个单元 */
+  const freeUnits = [];
+
+  for (let index = 0; index < voices.length; index += 1) {
+    const voice = voices[index];
+    const cost = voiceCost(voice);
+    const exclusive = Number(voice.exclusiveClass) || 0;
+    if (exclusive > 0) {
+      const key = `${voice.channel}:${exclusive}`;
+      let unit = pinnedUnits.get(key);
+      if (!unit) {
+        unit = { cost: 0, indices: [], channel: voice.channel, exclusiveClass: exclusive };
+        pinnedUnits.set(key, unit);
+      }
+      unit.cost += cost;
+      unit.indices.push(index);
+    } else {
+      freeUnits.push({ cost, indices: [index] });
+    }
+  }
+
+  const units = [...pinnedUnits.values(), ...freeUnits];
+  // 稳定排序：成本降序；成本相同按首个音符下标升序（确定性）
+  units.sort((a, b) => b.cost - a.cost || a.indices[0] - b.indices[0]);
+
+  for (const unit of units) {
+    let target = 0;
+    for (let lane = 1; lane < laneCount; lane += 1) {
+      if (loads[lane] < loads[target]) target = lane;
+    }
+    for (const index of unit.indices) lanes[target].push(index);
+    loads[target] += unit.cost;
+  }
+
+  const pinned = [];
+  for (const unit of pinnedUnits.values()) {
+    let lane = -1;
+    for (let i = 0; i < laneCount; i += 1) {
+      if (lanes[i].includes(unit.indices[0])) {
+        lane = i;
+        break;
+      }
+    }
+    pinned.push({ channel: unit.channel, exclusiveClass: unit.exclusiveClass, lane, voices: unit.indices.length });
+  }
+
+  // lane 内按「起点 + 原下标」排序（与单线程混音顺序一致）
+  for (const lane of lanes) lane.sort((a, b) => compareVoices(voices, a, b));
+
+  return { laneCount, lanes, loads, pinned };
+}
+
+/**
+ * 复刻渲染循环的「切块」规则，一次性算出整首曲子的块边界（帧）。
+ *
+ * 单线程版是边渲染边算 `count`，多线程版必须**先**把块边界定下来：所有 lane 的 worker
+ * 必须按完全相同的块边界混音，否则相加时错位（每个采样对不上）。
+ *
+ * 规则（与 soundfont-synth.js 原来那段一模一样，别改）：
+ *   count = min(blockSize, capFrames - frame, max(minControlBlock, 下一个控制事件 - frame))
+ * —— 控制事件处切块，保证弯音/音量在块内是常量；事件极密时用 minControlBlock 兜底。
+ *
+ * @param {{
+ *   timelines: Array<Array<{ frame:number }>>,   // 每个通道一条控制事件时间线
+ *   capFrames: number,
+ *   blockSize: number,
+ *   minControlBlock: number,
+ * }} options
+ * @returns {Int32Array} 长度 = 块数 + 1：第 i 块的起点是 [i]，终点是 [i+1]
+ */
+export function planBlocks({ timelines, capFrames, blockSize, minControlBlock }) {
+  const safeCap = Math.max(1, Math.floor(Number(capFrames) || 0));
+  const size = Math.max(1, Math.floor(Number(blockSize) || 1));
+  const minBlock = Math.max(1, Math.floor(Number(minControlBlock) || 1));
+  const lineCount = timelines?.length ?? 0;
+  const indices = new Array(lineCount).fill(0);
+  const starts = [0];
+  let frame = 0;
+
+  while (frame < safeCap) {
+    let nextControlFrame = safeCap;
+    for (let line = 0; line < lineCount; line += 1) {
+      const events = timelines[line];
+      let index = indices[line];
+      while (index < events.length && events[index].frame <= frame) index += 1;
+      indices[line] = index;
+      const upcoming = index < events.length ? events[index].frame : Infinity;
+      if (upcoming < nextControlFrame) nextControlFrame = upcoming;
+    }
+    const count = Math.min(
+      size,
+      safeCap - frame,
+      Math.max(minBlock, nextControlFrame - frame),
+    );
+    frame += count;
+    starts.push(frame);
+  }
+
+  return Int32Array.from(starts);
+}
+
+/**
+ * 把块边界切成「一次交给 worker 的块区间」。
+ *
+ * 块本身可能只有 64 帧（密集弯音时），一次一条消息太碎；这里按**帧数**攒：
+ * 每块区间大约 chunkFrames 帧，最少一块。返回的是块下标区间 [fromBlock, toBlock)。
+ *
+ * @param {Int32Array} starts planBlocks() 的结果
+ * @param {number} chunkFrames 目标帧数（每块区间）
+ * @returns {Array<[number, number]>}
+ */
+export function planChunks(starts, chunkFrames) {
+  const blockCount = starts.length - 1;
+  const target = Math.max(1, Math.floor(Number(chunkFrames) || 1));
+  const chunks = [];
+  let from = 0;
+  while (from < blockCount) {
+    let to = from + 1;
+    while (to < blockCount && starts[to] - starts[from] < target) to += 1;
+    chunks.push([from, to]);
+    from = to;
+  }
+  return chunks;
+}
+
+/**
+ * 决定这次渲染「开不开 worker、开几个、每块多少帧」。
+ *
+ * 输入必须是可解释的原始事实（核数/内存/发声量），不要传时间戳或随机数 ——
+ * 这个函数在测试里会被逐条对拍（scripts/midi-smoke.mjs 的「多核规划」一节）。
+ *
+ * 适配的几种情况（也是「配置好算法」的具体含义）：
+ *   - 浏览器不支持 Worker / 老内核：串行；
+ *   - 单核或「只留一个核」的机器：串行（多线程只会互相抢 CPU）；
+ *   - 短曲子 / 音很少：串行（线程启动成本 > 省下的时间）；
+ *   - lane 负载严重不均（整首只有鼓组等不可拆的通道）：串行；
+ *   - 内存小（手机）：少开，`deviceMemory ≤ 2 GB` 直接串行，避免每份采样副本把内存打爆；
+ *   - 多核 + 长曲子：按核数/内存上限开 2~4 个（再多的收益被串行的 MP3 编码吃掉）。
+ *
+ * @param {{
+ *   cores: number,                 // 逻辑核（navigator.hardwareConcurrency）
+ *   deviceMemoryGB: number,        // deviceMemory（0 = 浏览器不提供，如 Firefox/Safari）
+ *   workers: boolean,              // 能不能 new Worker
+ *   laneCount: number,
+ *   voiceCount: number,
+ *   voiceFrames: number,           // Σ 音符时长（帧）
+ *   maxLaneLoad: number,           // 最忙 lane 的成本（帧）
+ *   totalLoad: number,             // 全部 lane 成本合计（帧）
+ *   sampleRate: number,
+ * }} input
+ * @returns {{
+ *   mode: 'parallel'|'serial',
+ *   workers: number,
+ *   laneCount: number,
+ *   chunkFrames: number,
+ *   expectedSpeedup: number,
+ *   reasons: string[],
+ * }}
+ */
+export function resolveRenderPlan(input) {
+  const laneCount = Math.max(1, Math.floor(Number(input.laneCount) || SF2_LANE_COUNT));
+  const sampleRate = Math.max(1, Number(input.sampleRate) || 44100);
+  const voiceCount = Math.max(0, Math.floor(Number(input.voiceCount) || 0));
+  const voiceFrames = Math.max(0, Number(input.voiceFrames) || 0);
+  const totalLoad = Math.max(0, Number(input.totalLoad) || 0);
+  const maxLaneLoad = Math.max(0, Number(input.maxLaneLoad) || 0);
+  const cores = Math.max(1, Math.floor(Number(input.cores) || 1));
+  const memory = Number(input.deviceMemoryGB) || 0;
+  const reasons = [];
+
+  const expectedSpeedup = maxLaneLoad > 0 ? Math.min(laneCount, totalLoad / maxLaneLoad) : 1;
+  const serial = (why, extra = {}) => ({
+    mode: 'serial',
+    workers: 1,
+    laneCount,
+    // 串行也按块渲染，块小一点才能在块之间让出主线程（进度条/取消按钮不冻结）
+    chunkFrames: Math.max(1152, Math.round(sampleRate * 0.5)),
+    expectedSpeedup,
+    reasons: [why, ...(extra.reasons ?? [])],
+  });
+
+  if (input.workers !== true) return serial('worker-unsupported');
+  if (cores <= 2) return serial('few-cores');
+  if (voiceCount < MIN_PARALLEL_VOICES) return serial('too-few-voices');
+  if (voiceFrames / sampleRate < MIN_PARALLEL_VOICE_SECONDS) return serial('too-short');
+
+  // 内存未知（Firefox/Safari）按「保守的 4 GB」处理：开 2 个够用，不会把手机打死
+  let memoryCap;
+  if (memory <= 0) memoryCap = 2;
+  else if (memory <= 2) memoryCap = 1;
+  else if (memory <= 4) memoryCap = 2;
+  else memoryCap = 4;
+
+  // 给主线程留一个核（它还要做 MP3 编码 + 界面），再按 lane 数封顶
+  const pool = Math.min(cores - 1, laneCount);
+  const workers = Math.max(1, Math.min(pool, memoryCap, laneCount));
+
+  if (workers < 2) {
+    reasons.push(memory > 0 && memory <= 2 ? 'low-memory' : 'single-worker');
+    return serial(reasons[0]);
+  }
+  if (expectedSpeedup < MIN_EXPECTED_SPEEDUP) {
+    return serial('lanes-unbalanced', { reasons: [`speedup≈${expectedSpeedup.toFixed(2)}`] });
+  }
+
+  // 每块区间 1.5 秒：够大（消息少、吞吐高）又够小（首块延迟低、取消响应快、内存可控）
+  return {
+    mode: 'parallel',
+    workers,
+    laneCount,
+    chunkFrames: Math.max(4096, Math.round(sampleRate * 1.5)),
+    expectedSpeedup,
+    reasons: ['parallel'],
+  };
+}
+
+/**
+ * lane → worker 的归属：连续切（worker 0 拿 lane 0..k，worker 1 拿 k+1..）。
+ *
+ * 连续切是为了让同一个 worker 拿到的 lane 尽量用同一批音色采样（采样副本更小），
+ * 也让「哪个 lane 归谁」这件事一眼能看懂（排查时不用算模运算）。
+ *
+ * @param {number} laneCount
+ * @param {number} workers
+ * @returns {number[][]} 每个 worker 负责的 lane 下标
+ */
+export function assignLanesToWorkers(laneCount, workers) {
+  const count = Math.max(1, Math.floor(Number(workers) || 1));
+  const lanes = Math.max(1, Math.floor(Number(laneCount) || 1));
+  const groups = Array.from({ length: count }, () => []);
+  for (let lane = 0; lane < lanes; lane += 1) {
+    const worker = Math.min(count - 1, Math.floor((lane * count) / lanes));
+    groups[worker].push(lane);
+  }
+  return groups;
+}

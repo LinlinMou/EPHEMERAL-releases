@@ -1,0 +1,2043 @@
+/**
+ * 消息流。
+ *
+ * 渲染策略：
+ *   - 切会话 → 整列重建（只渲染本地 IndexedDB 里的记录）；
+ *   - 新消息 → 增量 append（带进入动画，不重排已有节点，滚动位置不跳）；
+ *   - 状态/上传进度变化 → 只替换 `.msg__status` 与进度条宽度；
+ *   - 撤回 → 原地换成「撤回了一条消息」占位，**不删记录**。
+ *
+ * 正文安全策略（按消息类型分开）：
+ *   - text / system → textContent，天然免疫 XSS；
+ *   - markdown → 走 markdown.js（marked + KaTeX，输出必须过白名单重建），
+ *     严禁把 marked 的结果直接 innerHTML；
+ *   - image / file / audio → 由 attachment.js 构建 DOM，二进制一律经 blob: URL。
+ *
+ * 群聊差异：入群/退群/改名这类 `envelope.type === 'system'` 的消息居中浅色显示，
+ * 不给头像也不给气泡；普通群消息在气泡上方显示发送者（群名片优先）。
+ */
+
+import {
+  clampText,
+  copyText,
+  el,
+  fmtClock,
+  fmtDayLabel,
+} from '../dom.js';
+import { icon } from '../icons.js';
+import { avatar } from './avatar.js';
+import { avatarUrl } from '../api.js';
+import { attachPoke, closePokeMenu } from '../poke.js';
+import { normalizeReplyTo, sendPoke } from '../actions.js';
+import { toast } from '../toast.js';
+import { navigate, userPath } from '../router.js';
+import { renderMarkdownInto } from '../markdown.js';
+import { store } from '../store.js';
+import { canRecall, recallHint, recalledText } from '../groups.js';
+import { serverCreatedAtOf } from '../db.js';
+import { forwardPreviewOf, forwardabilityOf } from '../forward.js';
+import { renderRedPacketCard } from './red-packet.js';
+import { renderForwardCard } from './forward-view.js';
+import {
+  fileBubble,
+  hydrateMarkdownMedia,
+  imageBubble,
+  stopVoicePlayback,
+  voiceBubble,
+} from './attachment.js';
+
+const GROUP_WINDOW_MS = 4 * 60 * 1000;
+/** 与上一条消息间隔超过 3 分钟就重新显示时间气泡 */
+const TIME_GAP_MS = 3 * 60 * 1000;
+/** 一个时间气泡最多覆盖连续 10 分钟：距上一次显示时间戳的跨度超过它就再显示一次 */
+const TIME_SPAN_MS = 10 * 60 * 1000;
+/** 时间气泡里的星期文案（与 dom.js 的 fmtDayLabel 同一套中文口径） */
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const TYPE_LABEL = { image: '[图片]', file: '[文件]', audio: '[语音]' };
+const LONG_PRESS_MS = 520;
+/** @ 提及最多渲染多少个（与服务端 meta.mentions 的上限一致） */
+const MAX_RENDERED_MENTIONS = 20;
+/**
+ * 头像长按判定：与 longpress.js 的 HOLD_MS 一致（系统长按约 500ms，早一步自己处理掉）。
+ * 头像长按 = 追加 @，**不是**消息菜单，也不是保存图片。
+ */
+const AVATAR_HOLD_MS = 500;
+/*
+ * 左滑引用（触屏）的判定，全部按**屏宽比例**算，不写死像素 ——
+ * 同样的手感要能落在 320px 的小屏和 430px 的大屏上。
+ *
+ *   - 起点判定放宽：手指动 8px 即可锁定，且允许 18px 以内的上下偏移；
+ *   - 松手时位移不足屏宽 10% → 取消引用（回弹），否则引用这条消息；
+ *   - 0~30% 屏宽 1:1 跟手；30%~40% 走非线性缓冲（越拖越吃力）；
+ *   - 手指超过 40% 屏宽后气泡到顶，不再跟随。
+ */
+const SWIPE_START_PX = 8;
+/** 允许的上下偏移：小于这个值的纵向抖动不算「在滚动」 */
+const SWIPE_VERTICAL_SLOP_PX = 18;
+/** 超过这个纵向比例才判定为滚动（0.75 比 1:1 更宽松，斜着滑也能引用） */
+const SWIPE_AXIS_RATIO = 0.75;
+/** 松手时横向位移达到屏宽的多少比例才真的引用 */
+const SWIPE_RELEASE_RATIO = 0.1;
+/** 自由跟手区（屏宽比例） */
+const SWIPE_FOLLOW_RATIO = 0.3;
+/** 非线性缓冲区的右端点：手指到这里时气泡已经到顶（屏宽比例） */
+const SWIPE_SOFT_END_RATIO = 0.4;
+/** 气泡最大位移占屏宽的比例（落在 30%~40% 缓冲区内，留出「到顶」的余量） */
+const SWIPE_MAX_OFFSET_RATIO = 0.36;
+/** 松手回弹时长（与 components.css 的 .msg--swipe-settle 保持一致） */
+const SWIPE_SETTLE_MS = 200;
+/**
+ * 手指左滑位移 → 气泡实际偏移（都按屏宽比例）。
+ *
+ * 0~30%：完全跟手（offset === raw）；
+ * 30%~40%：正弦缓出，位移增长越来越慢，始终慢于手指，并且到 40% 时速度归零；
+ * ≥40%：到顶，不再移动（固定为 36% 屏宽）。
+ *
+ * @param {number} raw 手指向左的原始位移（px，≥0）
+ * @param {number} width 屏宽（px）
+ */
+function swipeOffsetFor(raw, width) {
+  const free = width * SWIPE_FOLLOW_RATIO;
+  const max = width * SWIPE_MAX_OFFSET_RATIO;
+  const softEnd = width * SWIPE_SOFT_END_RATIO;
+  if (raw <= free) return raw;
+  if (raw >= softEnd) return max;
+  const t = (raw - free) / (softEnd - free);
+  return free + (max - free) * Math.sin((t * Math.PI) / 2);
+}
+/** 引用块每个 kind 用哪个图标（icons.js 的静态子集，没有 at-sign） */
+const REPLY_ICON = { text: 'message-square', image: 'image', voice: 'mic', file: 'file-text' };
+
+/**
+ * 消息的权威时间：自己的消息用服务端确认时间（serverCreatedAt），其余用 createdAt。
+ *
+ * 本地乐观消息的 createdAt 是**客户端时钟**，收到的消息 / Bot 回复 / 云端补收记录
+ * 用的是**服务端时钟**。两边差几秒时（手机没开自动对时、系统时间被手动改过、
+ * 时区刚切换），刷新后按客户端时间重排就会把「后到的回复」排到「先发的提问」前面
+ * —— 线上反馈 1ce0a80e 的错乱。`message.sent` 回来时客户端已经把服务端的
+ * created_at 记在 serverCreatedAt 上（actions.js 的 handleSent），这里优先用它。
+ *
+ * 同一毫秒的确定性 tie-break：按消息 id 升序，与服务端离线队列的
+ * `ORDER BY created_at ASC, id ASC` 和 db.js 的排序口径完全一致。
+ * 渲染、增量 append、ack 后换 id 的重排**必须**共用这一对函数，否则「实时看到的」
+ * 和「刷新后重放的」会变成两种顺序。
+ */
+function orderAtOf(message) {
+  const server = Number(message?.serverCreatedAt);
+  if (Number.isFinite(server) && server > 0) return server;
+  /**
+   * 内存里的 store 补丁不带 serverCreatedAt（actions.js 的 handleSent 只把它写进
+   * IndexedDB）；db.js 在写入时留了一份同步镜像，这里按 clientMsgId 取。
+   * 少了这一步，实时列表仍在用客户端时钟排序，会和刷新后的顺序打架。
+   */
+  const remembered = serverCreatedAtOf(message?.clientMsgId);
+  if (remembered !== null) return remembered;
+  const at = Number(message?.createdAt);
+  return Number.isFinite(at) ? at : 0;
+}
+
+function compareMessages(a, b) {
+  const diff = orderAtOf(a) - orderAtOf(b);
+  if (diff !== 0) return diff;
+  const left = String(a?.id ?? '');
+  const right = String(b?.id ?? '');
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * 把正文里的 `@展示名` 渲染成高亮片段（`@我` 再加一层强调）。
+ *
+ * 只认 meta.mentions 里出现过的名字：正文里的其它 `@xxx` 保持纯文本，
+ * 免得把邮箱、代码里的 @ 也误当成提及。全部走 createTextNode，没有 innerHTML。
+ *
+ * 允许重名之后（@ 按 UID 定位），正文里可能有两种写法：
+ *   - `@展示名`：新消息（发送前已把 UID 换回展示名）与旧消息都是这种；
+ *   - `@<UID>`：旧草稿/旧版本客户端发出的正文里可能遗留裸编号 —— 也要高亮，
+ *     并且显示成 `@展示名`，否则历史记录里会看到一串账号编号。
+ * 匹配长写法优先（`@123456` 先于 `@12345`），并检查数字边界，避免前缀误伤。
+ */
+function renderTextWithMentions(node, text, mentions, selfId) {
+  const list = Array.isArray(mentions)
+    ? mentions
+        .filter((item) => item && typeof item.name === 'string' && item.name.length > 0)
+        .slice(0, MAX_RENDERED_MENTIONS)
+    : [];
+  if (list.length === 0) {
+    node.append(document.createTextNode(text));
+    return;
+  }
+
+  /** 每条提及展开成「展示名 / 遗留 UID」两个可匹配写法，展示文案统一用展示名 */
+  const tokens = [];
+  for (const item of list) {
+    const label = `@${item.name}`;
+    tokens.push({ ...item, needle: label, label, numeric: false });
+    const id = typeof item.id === 'string' ? item.id : '';
+    if (/^\d{5,20}$/.test(id)) {
+      tokens.push({ ...item, needle: `@${id}`, label, numeric: true });
+    }
+  }
+  tokens.sort((a, b) => b.needle.length - a.needle.length);
+
+  let cursor = 0;
+  for (;;) {
+    let hit = null;
+    for (const item of tokens) {
+      const index = text.indexOf(item.needle, cursor);
+      if (index < 0) continue;
+      // 数字边界：`@12345` 不能把 `@123456` 吃成「@12345 + 6」
+      if (item.numeric && /\d/.test(text[index + item.needle.length] ?? '')) continue;
+      if (!hit || index < hit.index) hit = { ...item, index };
+    }
+    if (!hit) break;
+
+    if (hit.index > cursor) node.append(document.createTextNode(text.slice(cursor, hit.index)));
+    node.append(
+      el(
+        'span',
+        {
+          class: 'msg__mention',
+          title: hit.kind === 'all' ? '全体成员' : `账号 ${hit.id}`,
+          dataset: {
+            kind: hit.kind ?? 'user',
+            ...(hit.id === selfId ? { self: 'true' } : {}),
+          },
+        },
+        hit.label,
+      ),
+    );
+    cursor = hit.index + hit.needle.length;
+  }
+  if (cursor < text.length) node.append(document.createTextNode(text.slice(cursor)));
+}
+
+/* ------------------------------- 引用（回复） ------------------------------ */
+
+/**
+ * 引用摘要：纯文本、≤100 码点（服务端也按同一个上限截断）。
+ *
+ * 语音**只写时长**（「[语音] 3″」），绝不把 base64 / blob 塞进 meta：
+ * reply_to 会随每条消息发给群里所有人，塞二进制等于给每个人都多传一份。
+ */
+function replyPreviewOf(message) {
+  const type = message.type ?? 'text';
+  if (type === 'audio') {
+    const seconds = Math.max(0, Math.round((Number(message.meta?.durationMs) || 0) / 1000));
+    return seconds > 0 ? `[语音] ${seconds}″` : '[语音]';
+  }
+  if (type === 'redpacket') {
+    // 正文是红包 id：引用摘要里必须换成可读文案，否则会引用一串 16 位 hex 出去
+    const note = typeof message.meta?.note === 'string' ? message.meta.note.replace(/\s+/g, ' ').trim() : '';
+    return note ? clampText(`[Token红包] ${note}`, 100) : '[Token红包]';
+  }
+  if (type === 'forward') {
+    // 正文是节点数组的 JSON：原样塞进引用会把一整段 JSON 发给群里所有人
+    return forwardPreviewOf(message);
+  }
+  if (type === 'image' || type === 'file') {
+    const name = typeof message.meta?.name === 'string' ? message.meta.name.trim() : '';
+    const label = type === 'image' ? '[图片]' : '[文件]';
+    return name ? `${label} ${clampText(name, 24)}` : label;
+  }
+  const text = String(message.body ?? '').replace(/\s+/g, ' ').trim();
+  return clampText(text, 100);
+}
+
+/** 契约里的 kind：语音叫 voice（不是 audio），其余三种与消息类型同名 */
+function replyKindOf(message) {
+  if (message.type === 'audio') return 'voice';
+  if (message.type === 'image') return 'image';
+  if (message.type === 'file') return 'file';
+  return 'text';
+}
+
+/**
+ * 群成员的展示名：服务端 `display_name` 已经是「群名片 > 昵称/用户名」，
+ * 优先用它；旧缓存字段不全时再按 card > nickname 兜底（绝不回退成裸 UID）。
+ */
+function memberDisplayNameOf(member) {
+  if (!member || typeof member !== 'object') return '';
+  return (
+    [member.display_name, member.card, member.nickname]
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .find((value) => value.length > 0) ?? ''
+  );
+}
+
+/**
+ * @param {{
+ *   onRetry?: (clientMsgId: string) => void,
+ *   onRecall?: (message: object) => void,
+ *   onQuote?: (request: { reply: object, mention: object | null }) => void,
+ *   onMention?: (member: { id: string, name: string }) => void,
+ *   onForward?: (message: object, mode: 'single') => void,
+ *   onEnterSelect?: (message: object, options?: { mergeOnly?: boolean }) => void,
+ *   onDeleteLocal?: (message: object) => void,
+ *   onSelectionChange?: (selectedIds: string[]) => void,
+ * }} [options]
+ */
+export function createMessageList(options = {}) {
+  const scroller = el('div', { class: 'chat__scroll scroll', tabindex: '-1' });
+  const stream = el('div', { class: 'chat__stream', role: 'log', 'aria-live': 'polite' });
+  scroller.append(stream);
+
+  let peer = null;
+  /**
+   * 时间气泡的两个游标（v75）：
+   *   - lastMessageTs：上一条消息的时间（含系统提示），用于「间隔 >3 分钟」；
+   *   - lastShownTs：上一次时间气泡的时间，用于「一个气泡最多覆盖 10 分钟」。
+   */
+  let lastMessageTs = 0;
+  let lastShownTs = 0;
+  let lastFrom = null;
+  let lastDirection = null;
+  let lastTs = 0;
+  let lastNode = null;
+  /** 已渲染的最后一条消息（用于判断增量 append 是否落在了序列中间） */
+  let lastRendered = null;
+  let menu = null;
+  /**
+   * 多选（转发用）状态。
+   *
+   * 为什么状态放在列表组件里而不是 chat 视图里：选中态是**逐条消息**的，
+   * 而「哪条消息在 DOM 里对应哪个节点」只有这里知道（ack 之后 id 会从 local: 换成服务端 id）。
+   * chat 视图只拿到 id 数组，负责画顶部的工具条。
+   */
+  let selectionMode = false;
+  const selectedIds = new Set();
+  /** Keep an initially opened history at the bottom while lazy media changes row heights. */
+  let stickToBottom = false;
+  let touchStartY = null;
+  let scrollTowardBottom = false;
+
+  function setScrollToBottom() {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  function onUserWheel(event) {
+    if (event.deltaY < 0) {
+      stickToBottom = false;
+      scrollTowardBottom = false;
+    } else if (event.deltaY > 0) {
+      scrollTowardBottom = true;
+    }
+  }
+
+  function onUserTouchStart(event) {
+    touchStartY = Number(event.touches?.[0]?.clientY);
+  }
+
+  function onUserTouchMove(event) {
+    const y = Number(event.touches?.[0]?.clientY);
+    if (Number.isFinite(y) && Number.isFinite(touchStartY) && y > touchStartY + 6) {
+      stickToBottom = false;
+      scrollTowardBottom = false;
+    } else if (Number.isFinite(y) && Number.isFinite(touchStartY) && y < touchStartY - 6) {
+      scrollTowardBottom = true;
+    }
+  }
+
+  function onUserKeydown(event) {
+    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) {
+      stickToBottom = false;
+      scrollTowardBottom = false;
+    } else if (['ArrowDown', 'PageDown', 'End'].includes(event.key) || (event.key === ' ' && !event.shiftKey)) {
+      scrollTowardBottom = true;
+    }
+  }
+
+  function onUserPointerDown(event) {
+    const rect = scroller.getBoundingClientRect();
+    if (scroller.offsetWidth > scroller.clientWidth && event.clientX >= rect.right - 12) {
+      stickToBottom = false;
+      scrollTowardBottom = false;
+    }
+  }
+
+  function onMediaLoad(event) {
+    if (stickToBottom && event.target instanceof HTMLImageElement) {
+      requestAnimationFrame(() => {
+        if (stickToBottom) setScrollToBottom();
+      });
+    }
+  }
+
+  scroller.addEventListener('wheel', onUserWheel, { passive: true });
+  scroller.addEventListener('touchstart', onUserTouchStart, { passive: true });
+  scroller.addEventListener('touchmove', onUserTouchMove, { passive: true });
+  scroller.addEventListener('keydown', onUserKeydown);
+  scroller.addEventListener('pointerdown', onUserPointerDown, { passive: true });
+  stream.addEventListener('load', onMediaLoad, true);
+
+  /**
+   * Keep the latest message aligned after lazy images or asynchronously rendered content resizes the stream.
+   * User input that scrolls toward earlier messages clears this pin.
+   */
+  const resizeObserver =
+    typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => {
+          if (stickToBottom) setScrollToBottom();
+        })
+      : null;
+  resizeObserver?.observe(stream);
+
+  function nearBottom() {
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140;
+  }
+
+  function onUserScroll() {
+    if (scrollTowardBottom && nearBottom()) stickToBottom = true;
+  }
+
+  scroller.addEventListener('scroll', onUserScroll, { passive: true });
+
+  function toBottom(instant = false) {
+    stickToBottom = true;
+    scrollTowardBottom = true;
+    requestAnimationFrame(() => {
+      if (!stickToBottom) return;
+      if (instant) {
+        setScrollToBottom();
+        return;
+      }
+      scroller.scrollTo({
+        top: scroller.scrollHeight,
+        behavior: 'smooth',
+      });
+    });
+  }
+
+  function setPeer(nextPeer) {
+    peer = nextPeer;
+    stickToBottom = false;
+    scrollTowardBottom = false;
+    closeMenu();
+    // 切会话时把没做完的滑动手势一起收掉，避免上一个会话的 --swipe-x 留在 DOM 上
+    endGesture();
+    // 防御：正常情况下 chat 视图销毁时会清一次，但 setPeer 是「这条列表换主人」的唯一入口，
+    // 漏清会让上一个会话的选中 id 落到新会话的消息上（id 可能恰好相同）。
+    if (selectionMode) setSelectionMode(false);
+  }
+
+  function selfId() {
+    return store.state.session?.user?.id ?? null;
+  }
+
+  function isGroup() {
+    return peer?.kind === 'group';
+  }
+
+  function bodyOf(message) {
+    if (message.type === 'text' || message.type === 'markdown' || !message.type) {
+      return String(message.body ?? '');
+    }
+    if (message.type === 'forward') {
+      // body 是 JSON，绝不能当正文：气泡/复制/无障碍文案统一用可读预览
+      return forwardPreviewOf(message);
+    }
+    if (message.type === 'redpacket') {
+      const note = message.meta && typeof message.meta.note === 'string' ? message.meta.note.trim() : '';
+      return note ? `[Token红包] ${note}` : '[Token红包]';
+    }
+    const label = TYPE_LABEL[message.type] ?? '[消息]';
+    const name = message.meta && typeof message.meta.name === 'string' ? message.meta.name : '';
+    return name ? `${label} ${name}` : label;
+  }
+
+  /* ------------------------------- 气泡内容 ------------------------------- */
+
+  function progressNode(message) {
+    const ratio = Math.max(0, Math.min(1, Number(message.progress) || 0));
+    return el(
+      'div',
+      { class: 'msg__progress', role: 'progressbar', 'aria-label': '上传进度' },
+      el('span', { style: { width: `${Math.round(ratio * 100)}%` } }),
+    );
+  }
+
+  /**
+   * 把气泡内容填进去（可重复调用）。
+   *
+   * 为什么单独拆出来：附件消息在「上传中」时 body 还是空的，
+   * 等 /api/media/upload 返回 id 之后 body 才有值 —— 图片/文件/语音都要拿到 id
+   * 才能下载或播放。所以 update() 里一旦发现 body 变了就重建一次气泡内容，
+   * 否则文件卡片会永远停在「没有有效的引用」。
+   */
+  function fillBubble(bubble, message) {
+    const type = message.type ?? 'text';
+
+    bubble.className = 'msg__bubble';
+    bubble.replaceChildren();
+
+    if (type === 'image') {
+      bubble.classList.add('msg__bubble--media', 'msg__bubble--image');
+      bubble.append(imageBubble(message));
+    } else if (type === 'file') {
+      bubble.classList.add('msg__bubble--media', 'msg__bubble--file');
+      bubble.append(fileBubble(message));
+    } else if (type === 'audio') {
+      bubble.classList.add('msg__bubble--media', 'msg__bubble--voice');
+      bubble.append(voiceBubble(message));
+    } else if (type === 'redpacket') {
+      /**
+       * Token 红包（v24）：卡片自己处理「领取 / 撤销 / 详情」，只拿一个群 id 用于
+       * 领取时的群校验（私聊/外链不带）。所有字段都从 message.meta 的快照读，
+       * 服务端没给的字段一律降级显示，不会抛错。
+       */
+      bubble.classList.add('msg__bubble--redpacket');
+      bubble.append(
+        renderRedPacketCard(message, {
+          ...(isGroup() ? { groupId: peer?.id } : {}),
+        }),
+      );
+    } else if (type === 'markdown') {
+      bubble.classList.add('msg__bubble--md');
+      // 库未就绪时内部会先降级成纯文本，加载完成后原地升级
+      renderMarkdownInto(bubble, String(message.body ?? ''), {
+        onRendered: (node) =>
+          hydrateMarkdownMedia(node, {
+            peerId: typeof message.peerId === 'string' ? message.peerId : '',
+            messageId: typeof message.id === 'string' ? message.id : '',
+          }),
+      });
+    } else if (type === 'forward') {
+      /**
+       * 合并转发（聊天记录）：气泡退化成透明外壳，卡片自己负责圆角/描边/点击，
+       * 否则会多出一圈气泡内边距（与红包卡片同一套做法，见 redpacket.css）。
+       */
+      bubble.classList.add('msg__bubble--forward');
+      bubble.append(renderForwardCard(message));
+    } else {
+      // 纯文本：只把 meta.mentions 里确实出现过的 `@昵称` 画成高亮片段
+      renderTextWithMentions(
+        bubble,
+        bodyOf(message),
+        message.meta?.mentions,
+        store.state.session?.user?.id ?? null,
+      );
+    }
+
+    // 记录本次渲染依据的 body，供 update() 判断是否需要重建
+    bubble.dataset.body = String(message.body ?? '');
+
+    /**
+     * 媒体的 caption：Bot 常把「一句话 + 一张图」合成一条消息，
+     * 服务端会把它变成媒体信封 + meta.caption（否则接收端只看到 `[图片]` 占位符）。
+     * 放在媒体内容之后、可换行显示。
+     */
+    const caption = message.meta && typeof message.meta.caption === 'string' ? message.meta.caption.trim() : '';
+    if (caption && (type === 'image' || type === 'file' || type === 'audio')) {
+      bubble.append(
+        el(
+          'p',
+          { class: 'msg__caption' },
+          ...(() => {
+            const holder = document.createDocumentFragment();
+            renderTextWithMentions(holder, caption, message.meta?.mentions, store.state.session?.user?.id ?? null);
+            return holder.childNodes;
+          })(),
+        ),
+      );
+    }
+  }
+
+  function createBubble(message) {
+    const bubble = el('div', { class: 'msg__bubble' });
+    fillBubble(bubble, message);
+    if (message.status === 'uploading') bubble.append(progressNode(message));
+    return bubble;
+  }
+
+  /**
+   * 自己消息的状态行：只保留 sending / uploading / failed（v75）。
+   *
+   * sent / delivered 不再显示「已送达」，群消息的「N 人已收到 / N 人离线暂存」
+   * 扇出统计也已移除。返回 null 表示当前没有需要展示的状态。
+   */
+  function statusNode(message) {
+    const status = message.status ?? 'received';
+    if (status !== 'failed' && status !== 'uploading' && status !== 'sending') return null;
+
+    const wrap = el('span', { class: 'msg__status', dataset: { status } });
+
+    if (status === 'failed') {
+      wrap.append(icon('triangle-alert', { size: 11 }));
+      wrap.append(
+        el('button', {
+          type: 'button',
+          class: 'msg__retry',
+          text: '重试',
+          title: message.failReason || '重新发送',
+          onClick: (event) => {
+            event.preventDefault();
+            options.onRetry?.(message.clientMsgId);
+          },
+        }),
+      );
+    } else if (status === 'uploading') {
+      const ratio = Math.max(0, Math.min(1, Number(message.progress) || 0));
+      const percent = Math.round(ratio * 100);
+      /**
+       * 100% 但还没拿到 media id：文件字节已传完，服务端还在哈希、去重、登记或转码。
+       * 这不是聊天消息的 WebSocket 发送阶段，状态文案需与下面真正的「发送中」区分。
+       */
+      wrap.append(
+        icon('loader-circle', { size: 11, className: 'spin' }),
+        el('span', { text: percent >= 100 ? '服务器处理中' : `上传中 ${percent}%` }),
+      );
+    } else {
+      wrap.append(icon('clock', { size: 11 }), el('span', { text: '发送中' }));
+    }
+    return wrap;
+  }
+
+  /**
+   * 气泡下方的状态行（v75）：只留自己的 sending/uploading/failed。
+   *
+   * 时间戳已改成消息流里的居中时间气泡；复制/撤回移入右键菜单，不再常驻气泡下方。
+   * 没有需要展示的状态时返回 null，避免留下一条空的 meta 把行距撑开。
+   */
+  function metaNode(message) {
+    if (message.direction !== 'out') return null;
+    const status = statusNode(message);
+    if (!status) return null;
+    return el('div', { class: 'msg__meta msg__meta--active' }, status);
+  }
+
+  function senderNameOf(message) {
+    if (message.senderCard) return message.senderCard;
+    if (message.senderName) return message.senderName;
+    if (message.fromKind === 'bot') return 'Bot';
+    if (message.fromKind === 'system') return '系统';
+    return '成员';
+  }
+
+  /**
+   * 按 UID 取「本群当前展示名」：@ 面板、头像 @、引用自动 @ 必须同一口径。
+   * 消息上的 senderCard / from_name 是**发送那一刻**的快照，成员改名后不新鲜；
+   * peer.members 是刚拉下来的成员表，优先用它。
+   */
+  function groupMemberNameOf(id) {
+    const members = peer?.kind === 'group' ? peer.members : null;
+    if (!Array.isArray(members)) return '';
+    const member = members.find((item) => String(item?.user_id ?? '') === String(id));
+    return memberDisplayNameOf(member);
+  }
+
+  /** 引用块里显示的名字：自己发的写「我」，群聊写群名片，私聊写会话名 */
+  function displayNameOf(message) {
+    if (message.direction === 'out') return store.state.session?.user?.username ?? '我';
+    if (isGroup()) return senderNameOf(message);
+    return peer?.name || '对方';
+  }
+
+  /**
+   * 引用群消息时「该 @ 谁」。
+   *
+   * 私聊不 @；引用自己发的消息也不 @（在群里 @ 自己只会让所有人多看一眼）。
+   * id 必须是平台数字 id，否则写了也进不了 mentions（见 actions.normalizeMentions）。
+   * 展示名取本群当前展示名（群名片优先），取不到才退回消息快照。
+   */
+  function mentionCandidateOf(message) {
+    if (!isGroup() || message.direction === 'out') return null;
+    const id = String(message.from ?? '');
+    // 平台 Bot（官方客服 10000）与人类同形，统一走 5–20 位十进制
+    if (!/^\d{5,20}$/.test(id)) return null;
+    const name = groupMemberNameOf(id) || senderNameOf(message);
+    if (!name) return null;
+    return { id, name, kind: message.fromKind === 'bot' ? 'bot' : 'user' };
+  }
+
+  /**
+   * 这条消息能不能被引用 —— 右键菜单与左滑共用这一个判断。
+   *
+   * 排除：系统提示、已撤回、没被服务端 ACK 的乐观消息（id 是 `local:xxx`，
+   * 对方拿这个 id 在自己本机永远找不到原消息），以及**正在播放**的语音条
+   * （左滑在语音条上更像「暂停/切歌」，实测会把手势和播放心智搞混）。
+   * 播放状态从 DOM 的 `.voice[data-state]` 读，是播放器的真实状态，不是猜的。
+   */
+  function quoteRequestOf(message, node) {
+    if (!message || message.type === 'system' || message.recalled) return null;
+    const id = String(message.id ?? '');
+    if (!id || id.startsWith('local:')) return null;
+    if (message.type === 'audio') {
+      const voice = node?.querySelector?.('.voice');
+      if (voice && voice.dataset.state === 'playing') return null;
+    }
+    const from = String(message.from ?? '');
+    if (!from) return null;
+    const reply = normalizeReplyTo({
+      id,
+      from,
+      from_name: displayNameOf(message),
+      preview: replyPreviewOf(message),
+      kind: replyKindOf(message),
+    });
+    if (!reply) return null;
+    return { reply, mention: mentionCandidateOf(message) };
+  }
+
+  /**
+   * 气泡上方的引用块：发送者名 + 一行摘要 + 类型图标。
+   * 点击回跳原消息（找不到就提示，不假装跳成功）。
+   *
+   * 被引用的原消息**已撤回**时优先说「原消息已撤回」：
+   * 引用摘要是在消息经过服务端那一刻记下来的，撤回之后继续展示那份预览
+   * 等于把用户已经收回去的话又贴了一遍（OneBot 入站带 `recalled`，本机按 id 也能查到）。
+   */
+  function replyBlock(message) {
+    const reply = normalizeReplyTo(message.meta?.reply_to);
+    if (!reply) return null;
+    const name = reply.from_name || '对方';
+    const local = lookupLocalMessage(reply.id);
+    const recalled = reply.recalled === true || local?.recalled === true;
+    const preview = recalled
+      ? '（原消息已撤回）'
+      : reply.preview || '（原消息内容不可用）';
+    return el(
+      'button',
+      {
+        type: 'button',
+        class: 'msg__quote',
+        title: `引用 ${name}：${preview}`,
+        'aria-label': `引用 ${name} 的消息，点击定位原文`,
+        dataset: { kind: reply.kind, quoteId: reply.id, ...(recalled ? { recalled: 'true' } : {}) },
+        onClick: (event) => {
+          event.preventDefault();
+          jumpToQuoted(reply.id);
+        },
+      },
+      el('span', { class: 'msg__quote-icon' }, icon(REPLY_ICON[reply.kind] ?? 'message-square', { size: 12 })),
+      el(
+        'span',
+        { class: 'msg__quote-text' },
+        el('span', { class: 'msg__quote-name', text: name }),
+        el('span', { class: 'msg__quote-preview', text: preview }),
+      ),
+    );
+  }
+
+  /** 在本地消息里按 id / clientMsgId 找被引用的那条（找不到返回 null，不猜） */
+  function lookupLocalMessage(id) {
+    const key = String(id ?? '');
+    if (!key) return null;
+    const list = store.state.messages.get(peer?.ck ?? peer?.id) ?? [];
+    if (key.startsWith('local:')) {
+      const clientId = key.slice('local:'.length);
+      return list.find((item) => item.clientMsgId === clientId) ?? null;
+    }
+    return list.find((item) => item.id === key) ?? null;
+  }
+
+  /**
+   * 滚到被引用的原消息并高亮一下。
+   * 乐观消息（`local:uuid`）在 ACK 后换了服务端 id，用 clientMsgId 再找一次。
+   */
+  function jumpToQuoted(quoteId) {
+    const key = String(quoteId ?? '');
+    if (!key) return;
+    const node = key.startsWith('local:')
+      ? stream.querySelector(`[data-client="${cssEscape(key.slice('local:'.length))}"]`)
+      : stream.querySelector(`[data-id="${cssEscape(key)}"]`);
+    if (!node) {
+      toast('原消息不在本机', { tone: 'info' });
+      return;
+    }
+    node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    node.classList.remove('msg--quote-flash');
+    // 强制回流，连续点同一条也能重播高亮
+    void node.offsetWidth;
+    node.classList.add('msg--quote-flash');
+    window.setTimeout(() => node.classList.remove('msg--quote-flash'), 1400);
+  }
+
+  /**
+   * 头像槽位的「@ / 戳一戳」分流（v28）。
+   *
+   * 需求（按设备区分，不是按屏幕宽度猜）：
+   *   - **桌面端群聊**：右键头像 → 弹出菜单（`poke.js` 的「戳一戳 / 复制 ID」），
+   *     菜单**顶部**多一条「@ 张三」，点它往输入框追加 `@张三 `；
+   *   - **桌面端私聊**：右键头像保持原来的戳一戳菜单，不加 @（私聊里 @ 没有协议语义）；
+   *   - **移动端**（触屏长按）：群聊直接追加 `@张三`，私聊追加 `@对方名`，
+   *     **都不弹菜单** —— 长按已经表达了「我要提他」，再让用户从菜单里再点一次是多余的。
+   *
+   * 为什么这么绕：头像右键菜单归 `poke.js` 管（它自己 `stopPropagation`），
+   * 而这个文件不该去复制一遍菜单逻辑。所以这里用**捕获阶段**监听：
+   *   - 触屏长按：捕获阶段 `stopPropagation`，poke 菜单根本不会弹出；
+   *   - 鼠标右键：等 poke 把 `.poke-menu` 挂进 #portal 之后（微任务）再插最前面一条。
+   */
+  function armAvatarSlot(slot) {
+    if (slot.dataset.avatarArmed === 'true') return;
+    slot.dataset.avatarArmed = 'true';
+    slot.addEventListener(
+      'contextmenu',
+      (event) => {
+        const message = findMessage(slot.closest('.msg'));
+        if (!message || message.direction === 'out') return;
+
+        /**
+         * 触屏长按触发的 contextmenu：不弹菜单。
+         * 判定用「最近一次 pointerdown 是不是触屏」，不用 UA ——
+         * 触屏笔记本插着鼠标时两条路都要能用，UA 判断会把它们混在一起。
+         */
+        if (isTouchLongPress()) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        // 桌面私聊：保持原来的戳一戳菜单（不加 @）
+        if (!isGroup()) return;
+
+        const id = String(message.from ?? '');
+        // 展示名用本群当前名字（群名片 > 昵称），与 @ 面板同一口径
+        const name = groupMemberNameOf(id) || senderNameOf(message);
+        if (!name || !id) return;
+        queueMicrotask(() => {
+          const menu =
+            document.querySelector('#portal .poke-menu') ?? document.querySelector('.poke-menu');
+          if (!menu || menu.dataset.mention === 'true') return;
+          menu.dataset.mention = 'true';
+          menu.prepend(
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'poke-menu__item',
+                role: 'menuitem',
+                onClick: () => {
+                  closePokeMenu();
+                  options.onMention?.({ id, name });
+                },
+              },
+              icon('user', { size: 13 }),
+              `@ ${name}`,
+            ),
+          );
+        });
+      },
+      true,
+    );
+  }
+
+  /**
+   * 每条消息自己的头像（v75）。
+   *
+   *   - 收到的消息：头像在气泡左侧，群聊 / 私聊都按发送者资料渲染；
+   *   - 自己发的消息：头像在气泡右侧，版本号取 session.user.avatar_updated_at，
+   *     没传过头像（或旧会话缺字段）时直接用渐变回退，不发 404 请求。
+   *
+   * `grouped` 只影响发送者名字与行距，**不再隐藏头像**。
+   */
+  /**
+   * 头像点击 → 独立用户主页（v75）。
+   *
+   * 单击延迟 260ms：头像双击是戳一戳（poke.js），第一下 click 不能把人直接带走；
+   * 双击发生时取消待执行的跳转。多选态下不跳（点击语义只有勾选）。
+   */
+  function wireAvatarNavigation(node, targetId, { groupId } = {}) {
+    let clickTimer = 0;
+    node.addEventListener('click', (event) => {
+      if (selectionMode || !targetId) return;
+      if (Date.now() < suppressClickUntil && suppressClickNode?.contains(node)) return;
+      event.preventDefault();
+      window.clearTimeout(clickTimer);
+      clickTimer = window.setTimeout(() => {
+        navigate(userPath(targetId, { from: groupId ? `group:${groupId}` : '' }));
+      }, 260);
+    });
+    node.addEventListener('dblclick', () => window.clearTimeout(clickTimer));
+  }
+
+  function avatarSlotOfMessage(message) {
+    const isOut = message.direction === 'out';
+    const slot = el('div', {
+      class: `msg__avatar-slot${isOut ? ' msg__avatar-slot--out' : ''}`,
+    });
+
+    if (isOut) {
+      const me = store.state.session?.user ?? {};
+      const version = Number(me.avatar_updated_at) || 0;
+      const ownAvatar = avatar({
+        name: me.username || '我',
+        seed: me.id || 'self',
+        kind: 'user',
+        size: 'sm',
+        ...(version > 0 && me.id ? { src: avatarUrl('user', me.id, version) } : {}),
+      });
+      if (me.id) wireAvatarNavigation(ownAvatar, me.id, { groupId: isGroup() ? peer?.id : '' });
+      slot.append(ownAvatar);
+      return slot;
+    }
+
+    const name = isGroup() ? senderNameOf(message) : peer?.name ?? '对方';
+    // 头像版本号：优先用消息自带的；缺失时（导入的历史 / 云端恢复）回退到会话或群成员资料，
+    // 否则恢复出来的历史会全部退化成「首字母」头像。
+    const senderAvatarVersion =
+      Number(message.senderAvatarAt) > 0
+        ? Number(message.senderAvatarAt)
+        : isGroup()
+          ? Number(peer?.members?.find((item) => item && item.user_id === message.from)?.avatar_updated_at) || 0
+          : Number(peer?.avatarUpdatedAt) || 0;
+    const avatarNode = avatar({
+      name,
+      seed: message.from,
+      kind: message.fromKind === 'bot' ? 'bot' : peer?.kind === 'group' ? 'user' : peer?.kind ?? 'user',
+      size: 'sm',
+      // Bot 主人可以关掉「BOT」小标（仍在协议层标记为 Bot）
+      ...(message.fromKind === 'bot' ? { showBadge: message.badgeHidden !== true } : {}),
+      ...(senderAvatarVersion > 0 && (message.fromKind === 'user' || message.fromKind === 'bot')
+        ? {
+            src: avatarUrl(
+              message.fromKind === 'bot' ? 'bot' : 'user',
+              message.from,
+              senderAvatarVersion,
+            ),
+          }
+        : {}),
+    });
+    avatarNode.dataset.pokeId = message.from;
+    attachPoke(avatarNode, {
+      targetId: message.from,
+      ...(isGroup() ? { groupId: peer.id } : {}),
+      name,
+      selfId: selfId(),
+      onPoke: sendPoke,
+    });
+    wireAvatarNavigation(avatarNode, message.from, { groupId: isGroup() ? peer?.id : '' });
+    slot.append(avatarNode);
+    // 头像上的「@ 提及 / 戳一戳」分流（群聊右键出菜单选 @，触屏长按直接追加 @）
+    armAvatarSlot(slot);
+    return slot;
+  }
+
+  function buildNode(message, grouped) {
+    if (message.type === 'system') {
+      return el('div', {
+        class: 'msg__system',
+        role: 'note',
+        dataset: { id: message.id },
+        text: String(message.body ?? ''),
+      });
+    }
+
+    const isOut = message.direction === 'out';
+    const node = el('div', {
+      class: [
+        'msg',
+        isOut ? 'msg--out' : 'msg--in',
+        grouped ? 'msg--grouped' : '',
+        isGroup() ? 'msg--group' : '',
+        message.status === 'sending' || message.status === 'uploading' ? 'msg--pending' : '',
+        message.type === 'markdown' ? 'msg--markdown' : '',
+        message.type === 'redpacket' ? 'msg--redpacket' : '',
+        message.type === 'forward' ? 'msg--forward' : '',
+        message.recalled ? 'msg--recalled' : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      dataset: {
+        id: message.id,
+        client: message.clientMsgId ?? '',
+      },
+    });
+
+    const avatarSlot = avatarSlotOfMessage(message);
+    if (!isOut && avatarSlot) node.append(avatarSlot);
+
+    if (message.recalled) {
+      node.append(
+        el('div', { class: 'msg__stack' }, el('div', { class: 'msg__recalled', text: recalledText(message, selfId()) })),
+      );
+      // 撤回占位也保留自己的头像（在右侧），否则整行会突然缩到中间
+      if (isOut && avatarSlot) node.append(avatarSlot);
+      return node;
+    }
+
+    const stack = el('div', { class: 'msg__stack' });
+    // 群聊的对方消息：气泡上方显示发送者（群主/管理员/头衔都有标记）
+    if (isGroup() && !isOut && !grouped) {
+      stack.append(
+        el(
+          'div',
+          { class: 'msg__sender' },
+          el('span', { class: 'msg__sender-name', text: senderNameOf(message) }),
+          message.senderRole === 'owner'
+            ? el('span', { class: 'badge badge--accent msg__sender-role' }, icon('crown', { size: 9 }), '群主')
+            : message.senderRole === 'admin'
+              ? el('span', { class: 'badge msg__sender-role' }, icon('shield', { size: 9 }), '管理员')
+              : null,
+          message.fromKind === 'bot' && message.badgeHidden !== true
+            ? el('span', { class: 'badge msg__sender-role' }, icon('bot', { size: 9 }), 'Bot')
+            : null,
+        ),
+      );
+    }
+    // 引用块在气泡上方：先画「引用的是谁、说了什么」，再看本条正文
+    const quote = replyBlock(message);
+    if (quote) stack.append(quote);
+    stack.append(createBubble(message));
+    const meta = metaNode(message);
+    if (meta) stack.append(meta);
+    // 自己的头像在气泡右侧；对方头像在左侧
+    if (isOut && avatarSlot) node.append(stack, avatarSlot);
+    else node.append(stack);
+
+    return node;
+  }
+
+  /**
+   * @deprecated v75 起时间戳改成居中时间气泡（`msg__time`），日分隔不再使用。
+   * 函数保留只为兼容旧回滚 / 旧脚本引用，请不要重新接进消息流。
+   */
+  function daySeparator(ts) {
+    return el('div', { class: 'chat__day', role: 'separator', text: fmtDayLabel(ts) });
+  }
+
+  /**
+   * 时间气泡的文案（v75）：
+   *   今天 / 昨天 → `今天 HH:mm` / `昨天 HH:mm`；
+   *   本周内 → `星期x HH:mm`；
+   *   本年内 → `M月D日 HH:mm`；
+   *   更早 → `YYYY年M月D日 HH:mm`。
+   */
+  function fmtTimeBubble(ts) {
+    const value = Number(ts);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    const that = new Date(value);
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const thatDayStart = new Date(that.getFullYear(), that.getMonth(), that.getDate()).getTime();
+    const diffDays = Math.round((todayStart - thatDayStart) / 86400000);
+    const clock = fmtClock(value);
+    if (diffDays === 0) return `今天 ${clock}`;
+    if (diffDays === 1) return `昨天 ${clock}`;
+    // 本周从周一开始算；周一~周日之外的老消息走日期文案
+    const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+    if (thatDayStart >= weekStart.getTime()) return `${WEEKDAYS[that.getDay()]} ${clock}`;
+    if (that.getFullYear() === now.getFullYear()) {
+      return `${that.getMonth() + 1}月${that.getDate()}日 ${clock}`;
+    }
+    return `${that.getFullYear()}年${that.getMonth() + 1}月${that.getDate()}日 ${clock}`;
+  }
+
+  /** 居中时间气泡：样式与系统提示同族（`.msg__system`），但更紧凑 */
+  function timeSeparator(ts) {
+    return el('div', {
+      class: 'msg__time',
+      role: 'separator',
+      text: fmtTimeBubble(ts),
+    });
+  }
+
+  function appendNode(message) {
+    const ts = tsOf(message);
+    const isSystem = message.type === 'system';
+    /**
+     * v87.6：戳一戳也是 `type:'system'`（服务端系统事件 / 本地兜底都是），
+     * 但它是时间线里的真实事件，必须和普通消息一样参与时间气泡计算 ——
+     * 否则「隔了很久才戳一下」会挂在上一条消息的时间戳下面，看起来像刚发生。
+     * 其它系统提示（入群/退群/撤回提示…）保持原行为：不画时间气泡。
+     */
+    const showTimeForMessage = !isSystem || message.meta?.kind === 'poke';
+    /**
+     * 时间气泡合并规则（v75）：
+     *   - 首条消息一定显示；
+     *   - 与上一条消息间隔 >3 分钟显示；
+     *   - 距上一次显示时间戳的跨度 >10 分钟必须重新显示（一个气泡最多覆盖连续 10 分钟）。
+     */
+    const showTime =
+      showTimeForMessage &&
+      (lastShownTs === 0 || ts - lastMessageTs > TIME_GAP_MS || ts - lastShownTs > TIME_SPAN_MS);
+    if (showTime) {
+      stream.append(timeSeparator(ts));
+      lastShownTs = ts;
+    }
+
+    const grouped =
+      !isSystem &&
+      lastFrom === message.from &&
+      lastDirection === message.direction &&
+      ts - lastTs < GROUP_WINDOW_MS;
+
+    const node = buildNode(message, grouped);
+    // 把排序键落在 DOM 上：ack 换 id、补收迟到时不用再回 store 里查一遍就能判断位置
+    node.dataset.orderAt = String(orderAtOf(message));
+    node.dataset.orderId = String(message.id ?? '');
+    stream.append(node);
+    lastRendered = message;
+    // 多选状态下新出现的消息（实时收到/迟到补收）也要立刻带上勾选框
+    if (selectionMode) paintSelectionNode(node, message);
+
+    if (lastNode && lastNode.classList) lastNode.classList.remove('msg--tail');
+    if (node.classList.contains('msg')) {
+      node.classList.add('msg--tail');
+      lastNode = node;
+    }
+
+    if (isSystem) {
+      // 系统提示本身就是分隔：后面那条消息重新开始分组，避免跨提示继续折叠
+      lastFrom = null;
+      lastDirection = null;
+      lastTs = 0;
+    } else {
+      lastFrom = message.from;
+      lastDirection = message.direction;
+      lastTs = ts;
+    }
+    lastMessageTs = ts;
+  }
+
+  function tsOf(message) {
+    return Number(message.createdAt) || Date.now();
+  }
+
+  function render(messages, { keepScroll = false } = {}) {
+    stopVoicePlayback();
+    closeMenu();
+    // 整列重建会把正在滑动的节点一起换掉：先清掉手势状态，别让它指向游离节点
+    endGesture();
+    stream.replaceChildren();
+    lastMessageTs = 0;
+    lastShownTs = 0;
+    lastFrom = null;
+    lastDirection = null;
+    lastTs = 0;
+    lastNode = null;
+    lastRendered = null;
+    /**
+     * 入参顺序不可信：store 里的数组由 actions.js 维护，ack 之前自己的消息还带着
+     * 客户端时间。这里统一按权威排序（服务端时间 + id tie-break）重放，
+     * 保证「刷新后重放」与「实时增量」看到的是同一个顺序。
+     */
+    for (const message of [...messages].sort(compareMessages)) appendNode(message);
+    if (selectionMode) {
+      /**
+       * 整列重建后把选中集合里已经不存在的消息摘掉：清空本地记录、补收后合并、
+       * 撤回占用位等情况都会让旧 id 消失，留着会让工具条显示「已选 3 条」却没有对应的勾。
+       */
+      const alive = new Set();
+      for (const message of messages) alive.add(String(message.id ?? ''));
+      let changed = false;
+      for (const id of [...selectedIds]) {
+        if (alive.has(id)) continue;
+        selectedIds.delete(id);
+        changed = true;
+      }
+      paintSelectionAll();
+      if (changed) options.onSelectionChange?.([...selectedIds]);
+    }
+    if (!keepScroll) toBottom(true);
+  }
+
+  function append(message) {
+    const stick = nearBottom();
+    /**
+     * 迟到消息：云端补收、较慢的 Bot 回复、或 ack 把客户端时间换成服务端时间之后，
+     * 新消息可能比已经渲染的最后一条更早。直接 append 会把它钉在末尾，
+     * 刷新后又按时间重排 —— 用户看到的就是「刷新后顺序变了」。
+     * 这时整列按权威顺序重放一次（保留滚动位置，只有原本就在底部才跟到底）。
+     */
+    if (lastRendered && compareMessages(message, lastRendered) < 0) {
+      const all = store.state.messages.get(peer?.ck ?? peer?.id);
+      if (Array.isArray(all) && all.length > 0) {
+        render(all, { keepScroll: true });
+        if (stick) toBottom(false);
+        return;
+      }
+    }
+    appendNode(message);
+    if (stick) toBottom(false);
+  }
+
+  /** 状态/服务端 id/上传进度/撤回变化后就地更新，不重建整列 */
+  function update(message) {
+    if (!message) return;
+
+    // 系统提示没有 clientMsgId，按服务端 id 定位
+    const selector = message.clientMsgId
+      ? `[data-client="${cssEscape(message.clientMsgId)}"]`
+      : `[data-id="${cssEscape(String(message.id))}"]`;
+    const node = stream.querySelector(selector);
+    if (!node) return;
+
+    // 撤回：整条消息原地换成占位文本，保留节点的顺序与时间位置
+    if (message.recalled) {
+      node.classList.add('msg--recalled');
+      node.classList.remove('msg--pending', 'msg--tail');
+      // 撤回后不再可转发：把勾选态一起摘掉，否则工具条上会出现一条永远发不出去的已选项
+      node.classList.remove('msg--selectable', 'msg--selected');
+      checkNodeOf(node)?.remove();
+      if (selectedIds.delete(String(message.id ?? ''))) {
+        options.onSelectionChange?.([...selectedIds]);
+      }
+      node.dataset.id = message.id;
+      // 撤回占位同样保留独立头像（对方在左、自己在右），与 buildNode 的口径一致
+      const recalledSlot = avatarSlotOfMessage(message);
+      const recalledStack = el(
+        'div',
+        { class: 'msg__stack' },
+        el('div', { class: 'msg__recalled', text: recalledText(message, selfId()) }),
+      );
+      node.replaceChildren();
+      if (message.direction === 'out') node.append(recalledStack);
+      else if (recalledSlot) node.append(recalledSlot);
+      if (message.direction === 'out') {
+        if (recalledSlot) node.append(recalledSlot);
+      } else {
+        node.append(recalledStack);
+      }
+      return;
+    }
+
+    node.dataset.id = message.id;
+    node.classList.toggle(
+      'msg--pending',
+      message.status === 'sending' || message.status === 'uploading',
+    );
+    // ack 会把 local:<clientMsgId> 换成服务端 id：选中集合里存的是旧 id，这里跟着换
+    if (selectionMode) {
+      const oldId = String(message.clientMsgId ? `local:${message.clientMsgId}` : '');
+      const newId = String(message.id ?? '');
+      const migrated = oldId && newId && oldId !== newId && selectedIds.delete(oldId);
+      if (migrated) selectedIds.add(newId);
+      paintSelectionNode(node, message);
+      if (migrated) options.onSelectionChange?.([...selectedIds]);
+    }
+
+    const oldMeta = node.querySelector('.msg__meta');
+    const nextStatus = statusNode(message);
+    if (nextStatus) {
+      const oldStatus = oldMeta?.querySelector('.msg__status');
+      if (oldStatus) oldStatus.replaceWith(nextStatus);
+      else if (oldMeta) oldMeta.append(nextStatus);
+      else {
+        node
+          .querySelector('.msg__stack')
+          ?.append(el('div', { class: 'msg__meta msg__meta--active' }, nextStatus));
+      }
+    } else if (oldMeta) {
+      // sent / delivered 不再显示文案：状态行整块移除，不留空白
+      oldMeta.remove();
+    }
+
+    // ack 可能把「客户端时间 + local:xxx」换成「服务端时间 + 服务端 id」：
+    // 排序键变了就要确认它还在正确位置。若因此重放整列，旧节点已游离，直接结束。
+    if (syncOrder(node, message)) return;
+
+    // 上传进度条 / 附件 id 变化：就地更新，不重建整条消息
+    const bubble = node.querySelector('.msg__bubble');
+    if (!bubble) return;
+
+    // 附件消息：上传完成后 body 从空变成 media id，必须重建气泡内容，
+    // 否则文件卡片拿不到引用（会一直说「没有有效的引用」）、语音也播不了
+    if (bubble.dataset.body !== String(message.body ?? '')) {
+      fillBubble(bubble, message);
+      if (message.status === 'uploading') bubble.append(progressNode(message));
+    }
+
+    const bar = bubble.querySelector('.msg__progress');
+    if (message.status === 'uploading') {
+      const ratio = Math.max(0, Math.min(1, Number(message.progress) || 0));
+      if (bar) {
+        const inner = bar.firstElementChild;
+        if (inner) inner.style.width = `${Math.round(ratio * 100)}%`;
+      } else {
+        bubble.append(progressNode(message));
+      }
+    } else if (bar) {
+      bar.remove();
+    }
+  }
+
+  /**
+   * 排序键变化后检查节点是否还排在正确位置；不合法就按权威顺序重放整列。
+   *
+   * 典型场景：乐观消息（客户端时间 + `local:<uuid>`）收到 `message.sent` 后换成
+   * 服务端时间 + 服务端 id。若只更新 dataset 不重排，屏幕上留在旧位置、刷新后
+   * 却按新键排到别处 —— 正是「刷新后顺序不一样」的另一条路径。
+   */
+  function syncOrder(node, message) {
+    const at = orderAtOf(message);
+    const id = String(message.id ?? '');
+    if (Number(node.dataset.orderAt) === at && (node.dataset.orderId ?? '') === id) return false;
+    node.dataset.orderAt = String(at);
+    node.dataset.orderId = id;
+    if (!misplaced(node, at, id)) return false;
+    const all = store.state.messages.get(peer?.ck ?? peer?.id);
+    if (!Array.isArray(all) || all.length === 0) return false;
+    render(all, { keepScroll: true });
+    return true;
+  }
+
+  /** 这条消息相对左右邻居是否越界（比较口径与 compareMessages 完全一致） */
+  function misplaced(node, at, id) {
+    const prev = neighborWithOrder(node, 'previousElementSibling');
+    const next = neighborWithOrder(node, 'nextElementSibling');
+    if (prev) {
+      const prevAt = Number(prev.dataset.orderAt);
+      const prevId = prev.dataset.orderId ?? '';
+      if (at < prevAt || (at === prevAt && id < prevId)) return true;
+    }
+    if (next) {
+      const nextAt = Number(next.dataset.orderAt);
+      const nextId = next.dataset.orderId ?? '';
+      if (at > nextAt || (at === nextAt && id > nextId)) return true;
+    }
+    return false;
+  }
+
+  /** 跳过时间气泡等没有排序键的节点，找到相邻的那条消息 */
+  function neighborWithOrder(node, direction) {
+    let cursor = node[direction];
+    while (cursor && cursor.dataset.orderId === undefined) cursor = cursor[direction];
+    return cursor;
+  }
+
+  function cssEscape(value) {
+    if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(value);
+    return String(value).replace(/["\\]/g, '\\$&');
+  }
+
+  function scrollToBottom(instant = false) {
+    toBottom(instant);
+  }
+
+  /* ------------------------------ 多选（转发） ------------------------------ */
+
+  /**
+   * 能不能被选中：与「能不能合并转发」是同一个判断。
+   *
+   * 多选的唯一用途就是合并转发，所以 系统提示 / 已撤回 / 未 ACK 的本地消息
+   * 不应该出现勾选框 —— 让用户做一次永远会失败的选择是纯粹的浪费。
+   */
+  function canSelect(message) {
+    return forwardabilityOf(message).merge;
+  }
+
+  /** 勾选框：用 button 而不是 span，键盘用户也能操作（Tab 到它 + 空格） */
+  function selectionCheckNode(message) {
+    return el(
+      'button',
+      {
+        type: 'button',
+        class: 'msg__check',
+        title: '选择这条消息',
+        'aria-label': '选择这条消息',
+        'aria-pressed': 'false',
+        onClick: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleSelection(message, event.currentTarget.closest('.msg'));
+        },
+      },
+      icon('check', { size: 12 }),
+    );
+  }
+
+  function checkNodeOf(node) {
+    const first = node?.firstElementChild;
+    return first && first.classList && first.classList.contains('msg__check') ? first : null;
+  }
+
+  /**
+   * 把选中态同步到一条消息的 DOM 上（进入/退出多选、勾选、整列重建都走它）。
+   * 不重建节点：媒体/语音正在播放时重建会让播放状态丢失。
+   */
+  function paintSelectionNode(node, message) {
+    if (!node) return;
+    const id = String(message?.id ?? '');
+    const selectable = selectionMode && canSelect(message);
+    const picked = selectable && selectedIds.has(id);
+    node.classList.toggle('msg--selectable', selectable);
+    node.classList.toggle('msg--selected', picked);
+    let check = checkNodeOf(node);
+    if (selectable && !check) {
+      node.prepend(selectionCheckNode(message));
+      check = checkNodeOf(node);
+    }
+    if (!selectable && check) check.remove();
+    if (check) check.setAttribute('aria-pressed', picked ? 'true' : 'false');
+  }
+
+  function paintSelectionAll() {
+    for (const node of stream.querySelectorAll('.msg')) {
+      const message = findMessage(node);
+      if (message) paintSelectionNode(node, message);
+      else node.classList.remove('msg--selectable', 'msg--selected');
+    }
+  }
+
+  function nodeOfMessage(message) {
+    const selectors = [];
+    if (message?.clientMsgId) selectors.push(`[data-client="${cssEscape(message.clientMsgId)}"]`);
+    if (message?.id) selectors.push(`[data-id="${cssEscape(String(message.id))}"]`);
+    for (const selector of selectors) {
+      const node = stream.querySelector(selector);
+      if (node) return node;
+    }
+    return null;
+  }
+
+  function toggleSelection(message, node) {
+    const id = String(message?.id ?? '');
+    if (!selectionMode || !id || !canSelect(message)) return;
+    if (selectedIds.has(id)) selectedIds.delete(id);
+    else selectedIds.add(id);
+    paintSelectionNode(node ?? nodeOfMessage(message), message);
+    options.onSelectionChange?.([...selectedIds]);
+  }
+
+  /**
+   * 进入 / 退出多选模式。
+   *
+   * 优先级高于左滑引用与右键菜单：多选时点击消息只切换选中，
+   * 不会顺手弹出菜单、也不会把图片放大（见 onPointerDown / onContextMenu / onStreamSelectClick）。
+   *
+   * @param {boolean} on
+   */
+  function setSelectionMode(on) {
+    const next = Boolean(on);
+    if (next === selectionMode) {
+      if (next) paintSelectionAll();
+      return;
+    }
+    selectionMode = next;
+    stream.dataset.selecting = next ? 'true' : 'false';
+    // 进/退多选都要收掉进行中的手势与菜单：否则左滑留下的 --swipe-x 会和勾选态叠在一起
+    closeMenu();
+    endGesture();
+    if (!next) selectedIds.clear();
+    paintSelectionAll();
+    options.onSelectionChange?.([...selectedIds]);
+  }
+
+  /** 用一组 id 重置选中态（「多选」入口可以顺手把刚才那条选中） */
+  function setSelected(ids) {
+    selectedIds.clear();
+    for (const raw of Array.isArray(ids) ? ids : []) {
+      const id = String(raw ?? '');
+      if (id) selectedIds.add(id);
+    }
+    if (selectionMode) paintSelectionAll();
+    options.onSelectionChange?.([...selectedIds]);
+  }
+
+  function clearSelection() {
+    setSelected([]);
+  }
+
+  /** 多选模式下的点击：整行切换选中（捕获阶段，先于图片放大/红包领取/语音播放） */
+  function onStreamSelectClick(event) {
+    if (!selectionMode) return;
+    if (!(event.target instanceof Element)) return;
+    // 左滑刚结束时浏览器补发的 click 已经由 onStreamClick 吃掉，这里不重复处理
+    if (Date.now() < suppressClickUntil && suppressClickNode?.contains(event.target)) return;
+    // 勾选框自己在 onClick 里处理（它也是 button，避免一次点击切换两次）
+    if (event.target.closest('.msg__check')) return;
+    const node = event.target.closest('.msg');
+    if (!node) return;
+    const message = findMessage(node);
+    if (!message || !canSelect(message)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggleSelection(message, node);
+  }
+
+  /* ------------------------------ 右键菜单 ------------------------------- */
+
+  /**
+   * 右键 / 长按消息出的小菜单：引用、转发、合并转发、多选、撤回、复制文字、删除（本地）。
+   * 只渲染「当前确实可用」的动作，避免出现点了没用的按钮。
+   *
+   * v75：气泡下方不再常驻复制/撤回按钮，这里就是它们的唯一入口；
+   * 「合并转发」先进多选并勾中当前条，再由多选工具条的「执行操作」处理。
+   */
+  function openMenu(event, message) {
+    closeMenu();
+    if (message.type === 'system' || message.recalled) return;
+
+    const node = event.target instanceof Node ? event.target.closest?.('.msg') : null;
+    if (!node) return;
+
+    const copyable = message.type === 'text' || message.type === 'markdown' || !message.type;
+    const recallable = canRecall(message, peer, selfId());
+    const quote = quoteRequestOf(message, node);
+    /**
+     * 转发能力由 forward.js 统一判定（系统/撤回/未 ACK/空正文/上传中的附件都会被排除）。
+     * 「转发」在红包上不可用，但仍要显示成禁用项并写明原因 —— 直接隐藏会让用户
+     * 以为这个客户端不支持转发，而不是「这张卡片不能单独转」。
+     */
+    const forwardable = forwardabilityOf(message);
+    const deleteId = String(message.id ?? '');
+    const deletable = Boolean(deleteId) && !deleteId.startsWith('local:') && Boolean(options.onDeleteLocal);
+    if (!copyable && !recallable && !quote && !forwardable.merge && !deletable) return;
+
+    const panel = el('div', { class: 'msg-menu', role: 'menu', 'aria-label': '消息操作' });
+    if (quote) {
+      panel.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'msg-menu__item',
+            role: 'menuitem',
+            onClick: () => {
+              closeMenu();
+              options.onQuote?.(quote);
+            },
+          },
+          icon('message-square', { size: 13 }),
+          '引用',
+        ),
+      );
+    }
+    if (forwardable.single || forwardable.merge) {
+      panel.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: `msg-menu__item${forwardable.single ? '' : ' msg-menu__item--disabled'}`,
+            role: 'menuitem',
+            disabled: !forwardable.single,
+            title: forwardable.single ? '转发这条消息' : forwardable.reason,
+            onClick: () => {
+              if (!forwardable.single) return;
+              closeMenu();
+              options.onForward?.(message, 'single');
+            },
+          },
+          icon('send', { size: 13 }),
+          '转发',
+        ),
+      );
+      panel.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'msg-menu__item',
+            role: 'menuitem',
+            title: '先进入多选并选中这条，再合在一起转发',
+            onClick: () => {
+              closeMenu();
+              options.onEnterSelect?.(message, { mergeOnly: true });
+            },
+          },
+          icon('message-square', { size: 13 }),
+          '合并转发',
+        ),
+      );
+      panel.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'msg-menu__item',
+            role: 'menuitem',
+            title: '勾选多条消息，合在一起转发',
+            onClick: () => {
+              closeMenu();
+              options.onEnterSelect?.(message);
+            },
+          },
+          icon('check', { size: 13 }),
+          '多选',
+        ),
+      );
+    }
+    if (recallable) {
+      panel.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'msg-menu__item',
+            role: 'menuitem',
+            title: recallHint(peer),
+            onClick: () => {
+              closeMenu();
+              options.onRecall?.(message);
+            },
+          },
+          icon('rotate-ccw', { size: 13 }),
+          '撤回这条消息',
+        ),
+      );
+    }
+    if (copyable) {
+      panel.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'msg-menu__item',
+            role: 'menuitem',
+            onClick: async () => {
+              closeMenu();
+              const ok = await copyText(String(message.body ?? ''));
+              toast(ok ? '已复制' : '复制失败，请手动选择', { tone: ok ? 'ok' : 'danger' });
+            },
+          },
+          icon('copy', { size: 13 }),
+          '复制文字',
+        ),
+      );
+    }
+
+    if (deletable) {
+      panel.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'msg-menu__item msg-menu__item--danger',
+            role: 'menuitem',
+            title: '只删除这台设备上的记录，不影响对方',
+            onClick: () => {
+              closeMenu();
+              options.onDeleteLocal?.(message);
+            },
+          },
+          icon('trash-2', { size: 13 }),
+          '删除（本地）',
+        ),
+      );
+    }
+
+    const rect = node.getBoundingClientRect();
+    const x = Number.isFinite(event.clientX) && event.clientX > 0 ? event.clientX : rect.left + 24;
+    const y = Number.isFinite(event.clientY) && event.clientY > 0 ? event.clientY : rect.top + 12;
+    // 夹到视口内：长按/右键点的如果是被滚到可视区外的旧消息，
+    // rect.top 可能是负数，直接套用会把整个菜单弹到屏幕上方（点不到）。
+    panel.style.left = `${Math.max(8, Math.min(x, window.innerWidth - 196))}px`;
+    panel.style.top = `${Math.max(8, Math.min(y, window.innerHeight - 120))}px`;
+
+    document.getElementById('portal')?.append(panel);
+    menu = panel;
+    /**
+     * 菜单条目最多到 7 条（引用/转发/合并转发/多选/撤回/复制/删除），用实测高度再夹一次：
+     * 固定按 120px 估会把贴近底部的菜单挤出视口，最后两项点不到。
+     */
+    const menuHeight = panel.offsetHeight || 120;
+    panel.style.top = `${Math.max(8, Math.min(y, window.innerHeight - menuHeight - 8))}px`;
+
+    window.setTimeout(() => {
+      document.addEventListener('pointerdown', onDocPointerDown, true);
+      document.addEventListener('keydown', onDocKeydown, true);
+    }, 0);
+  }
+
+  function closeMenu() {
+    if (!menu) return;
+    menu.remove();
+    menu = null;
+    document.removeEventListener('pointerdown', onDocPointerDown, true);
+    document.removeEventListener('keydown', onDocKeydown, true);
+  }
+
+  function onDocPointerDown(event) {
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (menu?.contains(target)) return;
+    closeMenu();
+  }
+
+  function onDocKeydown(event) {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      closeMenu();
+    }
+  }
+
+  let pressTimer = 0;
+  /**
+   * 最近一次**非鼠标** pointerdown 的时间戳。
+   *
+   * 用来区分「这次 contextmenu 是触屏长按触发的」还是「鼠标右键」：
+   * 触屏长按只追加 @（不弹菜单），鼠标右键才出菜单。
+   * 用 UA / `matchMedia('(pointer: coarse)')` 都不行 —— 触屏笔记本插着鼠标时两条路都得能用。
+   */
+  let lastTouchAt = 0;
+  /** 长按判定窗口：系统长按 500~600ms，contextmenu 紧随其后，给足 1.5 秒 */
+  const TOUCH_MENU_WINDOW_MS = 1500;
+  /**
+   * 当前这一次触摸的手势状态；null = 没有在跟踪。
+   *
+   * mode 的三种取值：
+   *   - pending：按下了，但还没判定这次是「左滑引用」还是「纵向滚动 / 长按」；
+   *   - swipe：已锁定左滑，气泡跟手、纵向滚动被拦截；
+   *   - aborted：这次触摸不再参与引用（多指、向右滑、纵向为主、长按菜单已弹出…）。
+   *
+   * @type {null | { x: number, y: number, node: Element, bubble: Element | null,
+   *                 avatar: Element | null, fired: boolean,
+   *                 mode: 'pending' | 'swipe' | 'aborted', width: number, raw: number }}
+   */
+  let gesture = null;
+  /** 每个节点的回弹计时器（同一行可能连续滑两次，不能互相踩掉） */
+  const settleTimers = new WeakMap();
+  /** 左滑松手后的一小段时间内吃掉 click：免得顺带点开图片 / 播放语音 */
+  let suppressClickUntil = 0;
+  /** @type {Element | null} */
+  let suppressClickNode = null;
+
+  function isTouchLongPress() {
+    return lastTouchAt > 0 && Date.now() - lastTouchAt < TOUCH_MENU_WINDOW_MS;
+  }
+
+  function clearPressTimer() {
+    if (pressTimer) {
+      window.clearTimeout(pressTimer);
+      pressTimer = 0;
+    }
+  }
+
+  /** 触摸点是不是落在「有头像的槽位」里（分组消息的空槽位不算） */
+  function avatarSlotOf(target) {
+    if (!(target instanceof Element)) return null;
+    const slot = target.closest('.msg__avatar-slot');
+    if (!slot) return null;
+    return slot.querySelector('[data-poke-id]') ? slot : null;
+  }
+
+  /** 去掉跟手/回弹的所有痕迹（切会话、整列重建时用，不需要过渡） */
+  function resetSwipeNode(node) {
+    if (!node) return;
+    const timer = settleTimers.get(node);
+    if (timer) {
+      window.clearTimeout(timer);
+      settleTimers.delete(node);
+    }
+    node.classList.remove('msg--swiping', 'msg--swipe-armed', 'msg--swipe-settle');
+    node.style.removeProperty('--swipe-x');
+  }
+
+  /** 这一行要开始新的滑动了：先收掉上一次还没跑完的回弹 */
+  function clearSwipeSettle(node) {
+    const timer = settleTimers.get(node);
+    if (timer) {
+      window.clearTimeout(timer);
+      settleTimers.delete(node);
+    }
+    node.classList.remove('msg--swipe-settle');
+    node.style.removeProperty('--swipe-x');
+  }
+  /**
+   * 松手回弹：位移平滑归零。
+   *
+   * 关键在「同一帧内」把 .msg--swiping 换成 .msg--swipe-settle：
+   * 浏览器按切换前的 computed transform 作为起点、按切换后的 transition 过渡到 0，
+   * 所以既不会闪回原位，也不需要 JS 逐帧插值。
+   */
+  function settleSwipe(node) {
+    if (!node) return;
+    node.classList.remove('msg--swiping', 'msg--swipe-armed');
+    node.classList.add('msg--swipe-settle');
+    const timer = window.setTimeout(() => {
+      settleTimers.delete(node);
+      node.classList.remove('msg--swipe-settle');
+      node.style.removeProperty('--swipe-x');
+    }, SWIPE_SETTLE_MS + 60);
+    settleTimers.set(node, timer);
+  }
+
+  function endGesture() {
+    clearPressTimer();
+    const current = gesture;
+    gesture = null;
+    resetSwipeNode(current?.node);
+  }
+
+  /** 放弃这一次手势：已经进入左滑的走回弹，其余直接复位 */
+  function cancelGesture() {
+    clearPressTimer();
+    const current = gesture;
+    gesture = null;
+    if (!current?.node) return;
+    if (current.mode === 'swipe') settleSwipe(current.node);
+    else resetSwipeNode(current.node);
+  }
+
+  function swipeViewportWidth() {
+    const width = Number(window.innerWidth);
+    return Number.isFinite(width) && width > 0 ? width : 360;
+  }
+
+  function onContextMenu(event) {
+    // 多选模式下右键/长按不出菜单：此时点击的唯一语义是「勾选/取消勾选」，
+    // 弹菜单会让用户以为刚才那一下点错了（而且菜单会盖住想勾的下一行）。
+    if (selectionMode) {
+      event.preventDefault();
+      return;
+    }
+    const node = event.target instanceof Element ? event.target.closest('.msg') : null;
+    if (!node) return;
+    const message = findMessage(node);
+    if (!message) return;
+    // 没有可执行动作时不起菜单（浏览器原生右键菜单已由 main.js 全局禁用）
+    const copyable = message.type === 'text' || message.type === 'markdown' || !message.type;
+    const deleteId = String(message.id ?? '');
+    const deletable =
+      Boolean(deleteId) && !deleteId.startsWith('local:') && Boolean(options.onDeleteLocal);
+    if (
+      !copyable &&
+      !canRecall(message, peer, selfId()) &&
+      !quoteRequestOf(message, node) &&
+      !forwardabilityOf(message).merge &&
+      !deletable
+    ) {
+      return;
+    }
+    event.preventDefault();
+    openMenu(event, message);
+  }
+
+  function onPointerDown(event) {
+    if (event.pointerType === 'mouse') return;
+    // 多选模式下不跟踪任何手势：没有左滑引用、没有长按菜单、也没有头像长按 @
+    if (selectionMode) return;
+    // 已经有一根手指在跟踪：多指时以第一根为准，第二根不重置手势
+    if (gesture) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const node = target?.closest('.msg');
+    if (!node || !target) return;
+    clearPressTimer();
+    lastTouchAt = Date.now();
+
+    const slot = avatarSlotOf(target);
+    // 左滑只认气泡本身：在发送者名/时间戳/空白处横滑不该触发（那里更像在看内容）
+    const bubble = slot ? null : target.closest('.msg__bubble');
+    gesture = {
+      x: event.clientX,
+      y: event.clientY,
+      node,
+      bubble,
+      avatar: slot,
+      fired: false,
+      mode: 'pending',
+      width: swipeViewportWidth(),
+      raw: 0,
+    };
+
+    if (slot) {
+      // 头像长按 = 追加 @（群聊写 mentions，私聊只写文本）；到点后**不再**弹消息菜单
+      pressTimer = window.setTimeout(() => {
+        pressTimer = 0;
+        if (!gesture || gesture.fired) return;
+        gesture.fired = true;
+        gesture.mode = 'aborted';
+        mentionFromAvatar(slot, node);
+      }, AVATAR_HOLD_MS);
+      return;
+    }
+
+    pressTimer = window.setTimeout(() => {
+      pressTimer = 0;
+      if (!gesture || gesture.fired) return;
+      gesture.fired = true;
+      gesture.mode = 'aborted';
+      const message = findMessage(node);
+      if (message) openMenu(event, message);
+    }, LONG_PRESS_MS);
+  }
+
+  /**
+   * 判定这次触摸要不要进入「左滑引用」。
+   *
+   * 判定刻意放宽：
+   *   - 向左位移到 8px 就开始跟手（原来要 64px，手指还没滑到就被当成点击了）；
+   *   - 上下偏移 ≤ 18px 直接放行；超过时只要求水平位移达到纵向的 0.75 倍。
+   * 一旦锁定就进入 swipe，之后纵向滚动由 touchmove 的 preventDefault 拦掉。
+   */
+  function maybeStartSwipe(dx, dy) {
+    const current = gesture;
+    if (!current || current.mode !== 'pending' || current.fired || !current.bubble) return;
+    const raw = -dx; // 向左为正
+    if (raw <= 0) {
+      // 向右滑不是引用手势；先右后左也不再算，交给浏览器
+      if (dx > SWIPE_START_PX) current.mode = 'aborted';
+      return;
+    }
+    if (raw < SWIPE_START_PX) return;
+    const verticalOk =
+      Math.abs(dy) <= SWIPE_VERTICAL_SLOP_PX || raw >= Math.abs(dy) * SWIPE_AXIS_RATIO;
+    if (!verticalOk) {
+      // 纵向位移明显更大：这是在滚动页面，绝不抢手势
+      current.mode = 'aborted';
+      return;
+    }
+    current.mode = 'swipe';
+    current.width = swipeViewportWidth();
+    clearSwipeSettle(current.node);
+    current.node.classList.add('msg--swiping');
+  }
+
+  /** 按手指位置刷新气泡偏移（只在 swipe 模式下生效） */
+  function applySwipeMove(clientX) {
+    const current = gesture;
+    if (!current || current.mode !== 'swipe') return;
+    current.raw = Math.max(0, current.x - clientX);
+    const offset = swipeOffsetFor(current.raw, current.width);
+    current.node.style.setProperty('--swipe-x', `${-offset}px`);
+    current.node.classList.toggle(
+      'msg--swipe-armed',
+      current.raw >= current.width * SWIPE_RELEASE_RATIO,
+    );
+  }
+
+  function onPointerMove(event) {
+    if (!gesture || event.pointerType === 'mouse') return;
+    const dx = event.clientX - gesture.x;
+    const dy = event.clientY - gesture.y;
+
+    // 手指一动就不是长按了（纵向滚动、横向滑动都算）；头像长按同理
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) clearPressTimer();
+    if (gesture.mode === 'pending') maybeStartSwipe(dx, dy);
+    applySwipeMove(event.clientX);
+  }
+
+  function onPointerUp(event) {
+    if (event.pointerType === 'mouse') return;
+    const current = gesture;
+    gesture = null;
+    clearPressTimer();
+    if (!current?.node) return;
+    if (current.mode !== 'swipe') {
+      resetSwipeNode(current.node);
+      return;
+    }
+
+    // 以松手点为准：滑出去又拖回来再松手，按最终位置决定「引不引用」
+    const finalRaw = Number.isFinite(event.clientX) ? current.x - event.clientX : current.raw;
+    const raw = Math.max(0, finalRaw);
+    const shouldQuote = raw >= current.width * SWIPE_RELEASE_RATIO;
+    settleSwipe(current.node);
+
+    // 滑动结束时浏览器可能补一个 click：吃掉它，免得顺手点开图片 / 播放语音
+    suppressClickUntil = Date.now() + 400;
+    suppressClickNode = current.node;
+    if (!shouldQuote) return;
+
+    const message = findMessage(current.node);
+    const request = message ? quoteRequestOf(message, current.node) : null;
+    if (request) options.onQuote?.(request);
+  }
+
+  function onPointerCancel() {
+    cancelGesture();
+  }
+
+  function onTouchStart(event) {
+    // 多指（双指缩放等）不是引用手势：立刻放弃，别把缩放拦掉
+    if (event.touches && event.touches.length > 1) cancelGesture();
+  }
+
+  /**
+   * 左滑锁定后必须拦掉 touchmove 的默认行为，否则浏览器会同时纵向滚动 ——
+   * pointer 事件拦不住滚动，只有非被动的 touchmove + preventDefault 可以。
+   *
+   * 这里也顺带做一次判定：部分内核先派发 touch 再派发 pointer，
+   * 在 touchmove 里锁定就能保证「判定成功的这一帧」已经把滚动拦住。
+   */
+  function onTouchMove(event) {
+    if (!gesture) return;
+    const touches = event.touches;
+    if (!touches || touches.length === 0) return;
+    if (touches.length > 1) {
+      cancelGesture();
+      return;
+    }
+    const touch = touches[0];
+    const dx = touch.clientX - gesture.x;
+    const dy = touch.clientY - gesture.y;
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) clearPressTimer();
+    if (gesture.mode === 'pending') maybeStartSwipe(dx, dy);
+    applySwipeMove(touch.clientX);
+    if (gesture?.mode === 'swipe' && event.cancelable) event.preventDefault();
+  }
+
+  /** 左滑刚结束时浏览器补的 click 一律吃掉（只吃手势所在的那一行） */
+  function onStreamClick(event) {
+    if (Date.now() >= suppressClickUntil) return;
+    if (!suppressClickNode || !(event.target instanceof Node)) return;
+    if (!suppressClickNode.contains(event.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  /**
+   * 头像长按：群聊按 UID 记 mentions（展示名用本群当前展示名），
+   * 私聊只是 `@用户名 ` 纯文本。
+   */
+  function mentionFromAvatar(slot, node) {
+    const message = findMessage(node);
+    const pokeNode = slot.querySelector('[data-poke-id]');
+    const id = String(message?.from ?? pokeNode?.dataset.pokeId ?? '');
+    const name = isGroup()
+      ? groupMemberNameOf(id) || (message ? senderNameOf(message) : '')
+      : peer?.name ?? '';
+    if (!name) return;
+    options.onMention?.({ id, name });
+  }
+
+  function findMessage(node) {
+    const id = node?.dataset.id;
+    if (!id) return null;
+    const list = store.state.messages.get(peer?.ck ?? peer?.id);
+    if (!list) return null;
+    for (const item of list) {
+      if (item.id === id) return item;
+    }
+    return null;
+  }
+
+  stream.addEventListener('contextmenu', onContextMenu);
+  stream.addEventListener('pointerdown', onPointerDown);
+  stream.addEventListener('pointermove', onPointerMove);
+  stream.addEventListener('pointerup', onPointerUp);
+  stream.addEventListener('pointercancel', onPointerCancel);
+  // touchmove 必须是非被动监听：锁定左滑后要靠 preventDefault 拦掉纵向滚动
+  stream.addEventListener('touchstart', onTouchStart, { passive: true });
+  stream.addEventListener('touchmove', onTouchMove, { passive: false });
+  // 捕获阶段吃掉滑动结束后的补发 click，避免误触图片/语音
+  stream.addEventListener('click', onStreamClick, true);
+  // 多选模式下的整行点击：必须在捕获阶段，才能抢在图片放大 / 语音播放 / 红包领取之前
+  stream.addEventListener('click', onStreamSelectClick, true);
+
+  return {
+    element: scroller,
+    setPeer,
+    render,
+    append,
+    update,
+    scrollToBottom,
+    nearBottom,
+    /** 进入 / 退出多选模式（进入时会把可选消息标出来） */
+    setSelectionMode,
+    /** 用一组消息 id 重置选中态 */
+    setSelected,
+    /** 清空选中（不退出多选模式；chat 视图的「取消」会再调 setSelectionMode(false)） */
+    clearSelection,
+    isSelectionMode() {
+      return selectionMode;
+    },
+    destroy() {
+      resizeObserver?.disconnect();
+      scroller.removeEventListener('wheel', onUserWheel);
+      scroller.removeEventListener('scroll', onUserScroll);
+      scroller.removeEventListener('touchstart', onUserTouchStart);
+      scroller.removeEventListener('touchmove', onUserTouchMove);
+      scroller.removeEventListener('keydown', onUserKeydown);
+      scroller.removeEventListener('pointerdown', onUserPointerDown);
+      stream.removeEventListener('load', onMediaLoad, true);
+      closeMenu();
+      stopVoicePlayback();
+      endGesture();
+      // 销毁不再回调 onSelectionChange：视图已经拆了，通知只会让 chat 去改一个游离的 DOM
+      selectionMode = false;
+      selectedIds.clear();
+    },
+  };
+}

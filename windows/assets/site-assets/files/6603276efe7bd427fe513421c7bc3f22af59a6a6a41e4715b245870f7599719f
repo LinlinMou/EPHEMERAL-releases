@@ -1,0 +1,110 @@
+export function initClientUpdates(host = window) {
+  const nativeUpdate = typeof host.qiniaoHost?.clientUpdate === 'function'
+    ? (payload) => host.qiniaoHost.clientUpdate(payload)
+    : typeof host.QiNiaoNative?.clientUpdate === 'function'
+      ? (payload) => host.QiNiaoNative.clientUpdate(JSON.stringify(payload))
+      : null;
+  if (!nativeUpdate || host.__qiniaoClientUpdateManaged) return () => {};
+
+  host.__qiniaoClientUpdateManaged = true;
+  const seen = new Set();
+  let stream = null;
+  let pollTimer = null;
+  let startupTimer = null;
+  let request = null;
+  let requestTimer = null;
+  let active = false;
+  let generation = 0;
+  let lastReceivedAt = 0;
+
+  function deliver(payload, eventId = '') {
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.links)) return;
+    const revision = eventId || (typeof payload.revision === 'string' ? payload.revision : '');
+    const key = revision || JSON.stringify(payload);
+    lastReceivedAt = Date.now();
+    if (seen.has(key)) return;
+    try {
+      nativeUpdate(payload);
+      seen.add(key);
+      if (seen.size > 64) seen.delete(seen.values().next().value);
+    } catch {}
+  }
+
+  async function poll() {
+    if (!active || request || typeof host.fetch !== 'function') return;
+    const startedAt = generation;
+    const controller = new host.AbortController();
+    request = controller;
+    requestTimer = host.setTimeout(() => controller.abort(), 8_000);
+    try {
+      const response = await host.fetch('/api/site/download', {
+        cache: 'no-store',
+        credentials: 'omit',
+        signal: controller.signal,
+      });
+      if (!response.ok) return;
+      const text = await response.text();
+      if (text.length > 65_536 || !active || startedAt !== generation) return;
+      deliver(JSON.parse(text));
+    } catch {} finally {
+      if (request === controller) {
+        host.clearTimeout(requestTimer);
+        requestTimer = null;
+        request = null;
+      }
+    }
+  }
+
+  function start() {
+    if (active) return;
+    active = true;
+    if (typeof host.EventSource === 'function') {
+      try {
+        stream = new host.EventSource('/api/site/download/stream');
+        stream.addEventListener('client-update', (event) => {
+          if (!active || typeof event.data !== 'string' || event.data.length > 65_536) return;
+          try {
+            const payload = JSON.parse(event.data);
+            if (!payload || !Array.isArray(payload.links)) return;
+            generation += 1;
+            deliver(payload, event.lastEventId);
+          } catch {}
+        });
+        stream.onerror = () => {
+          if (!lastReceivedAt || Date.now() - lastReceivedAt > 60_000) void poll();
+        };
+      } catch {
+        stream = null;
+      }
+    }
+    startupTimer = host.setTimeout(() => {
+      if (!lastReceivedAt) void poll();
+    }, 4_000);
+    pollTimer = host.setInterval(() => {
+      if (!stream || stream.readyState !== 1 || Date.now() - lastReceivedAt > 90_000) void poll();
+    }, 60_000);
+  }
+
+  function suspend() {
+    active = false;
+    generation += 1;
+    stream?.close();
+    stream = null;
+    host.clearTimeout(startupTimer);
+    host.clearInterval(pollTimer);
+    host.clearTimeout(requestTimer);
+    request?.abort();
+    request = null;
+    lastReceivedAt = 0;
+  }
+
+  host.addEventListener('pagehide', suspend);
+  host.addEventListener('pageshow', start);
+  start();
+  return () => {
+    suspend();
+    host.removeEventListener('pagehide', suspend);
+    host.removeEventListener('pageshow', start);
+    delete host.__qiniaoClientUpdateManaged;
+  };
+}

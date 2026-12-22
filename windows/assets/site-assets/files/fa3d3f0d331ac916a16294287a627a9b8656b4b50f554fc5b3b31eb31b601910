@@ -1,0 +1,99 @@
+/**
+ * MIDI 合成的「线程外」入口：能在 worker 里做就在 worker 里做，做不了就回主线程。
+ *
+ * 为什么单独一个文件：调用方（actions.js）只关心「给我一段 WAV」，
+ * 不应该同时知道 worker 协议、降级规则、进度去抖这些细节。
+ *
+ * 三条硬约束：
+ *   1. 返回值必须与 midi.js 的 `synthesizeMidiToWav` **完全同形**
+ *      （{ blob, durationMs, sampleRate, noteCount }）—— 调用方按同一份代码继续压 Opus；
+ *   2. 失败要静默降级（日志走 console.debug），但**用户主动取消**必须原样抛出，
+ *      否则取消掉的合成会被主线程重跑一遍；
+ *   3. 进度对外单调不减：worker 跑到一半失败、退回主线程会从 5% 重新开始，
+ *      直接透传的话进度条会「倒着走」，看起来像卡死。
+ */
+
+import { synthesizeMidiToWav } from './midi.js';
+import { isWorkerSupported, runWorker } from './runtime.js';
+
+/** worker 模块地址（相对本文件解析） */
+const MIDI_WORKER_URL = new URL('./workers/midi-worker.js', import.meta.url).href;
+/** 与 midi.js 内部的 MAX_MIDI_BYTES 一致：超限的文件不往 worker 里搬，直接让原函数报同样的错 */
+const MAX_MIDI_BYTES = 8 * 1024 * 1024;
+
+function abortError() {
+  const error = new Error('已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isAbort(error, signal) {
+  return signal?.aborted === true || error?.name === 'AbortError' || /已取消/.test(String(error?.message ?? ''));
+}
+
+/**
+ * 把 MIDI 合成成 WAV：优先 worker，不支持或失败时回退到主线程实现。
+ *
+ * @param {File|Blob} file
+ * @param {{ onProgress?: (ratio: number) => void, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ blob: Blob, durationMs: number, sampleRate: number, noteCount: number }>}
+ */
+export async function synthesizeMidiToWavOffThread(file, options = {}) {
+  const { onProgress, signal } = options;
+
+  // 进度对外只增不减
+  let reported = -1;
+  const report = (ratio) => {
+    const value = Number(ratio);
+    if (!Number.isFinite(value)) return;
+    const next = Math.min(1, Math.max(0, value));
+    if (next <= reported) return;
+    reported = next;
+    try {
+      onProgress?.(next);
+    } catch {
+      /* 回调出错不影响合成 */
+    }
+  };
+
+  // 输入本身不合法（不是 Blob、超过 8 MB）：交给原函数抛它原本的错误文案，
+  // 免得「换了条路」之后错误信息变样
+  if (!file || typeof file.arrayBuffer !== 'function' || Number(file.size) > MAX_MIDI_BYTES) {
+    return synthesizeMidiToWav(file, { onProgress: report, signal });
+  }
+  if (!isWorkerSupported()) {
+    return synthesizeMidiToWav(file, { onProgress: report, signal });
+  }
+
+  try {
+    const bytes = await file.arrayBuffer();
+    if (signal?.aborted) throw abortError();
+
+    const result = await runWorker(
+      MIDI_WORKER_URL,
+      { bytes },
+      {
+        transfer: [bytes],
+        signal,
+        // worker 的进度是节流过的；这里再统一走 report，两条路的进度口径一致
+        onMessage: (data) => report(data?.ratio),
+      },
+    );
+
+    if (!result || !(result.wav instanceof ArrayBuffer) || result.wav.byteLength === 0) {
+      throw new Error('MIDI worker 没有返回音频数据');
+    }
+
+    return {
+      blob: new Blob([result.wav], { type: 'audio/wav' }),
+      durationMs: Number(result.durationMs) || 0,
+      sampleRate: Number(result.sampleRate) || 0,
+      noteCount: Number(result.noteCount) || 0,
+    };
+  } catch (error) {
+    // 取消是用户意图，不能降级重跑
+    if (isAbort(error, signal)) throw abortError();
+    console.debug('[midi] worker 合成失败，回退主线程：', error?.message ?? error);
+    return synthesizeMidiToWav(file, { onProgress: report, signal });
+  }
+}

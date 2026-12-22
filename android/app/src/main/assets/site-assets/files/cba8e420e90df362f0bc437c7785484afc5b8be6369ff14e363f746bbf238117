@@ -1,0 +1,308 @@
+/**
+ * 浏览器运行时能力探测 + 模块 Worker 的调用封装（零依赖、零构建）。
+ *
+ * 为什么需要这一层：
+ *   - 这个项目里最重的三件事（人机验证的 SHA-256 暴力搜索、上传前的图片重编码、
+ *     MIDI → WAV 合成）全都跑在浏览器里，而且以前都跑在**主线程**上 ——
+ *     手机上求解一次人机验证能明显看到输入框掉帧、按钮点不动；
+ *     而多核机器其实一直是闲着的（navigator.hardwareConcurrency 早就报了 8 个核，只是从来没人用）。
+ *   - 可是「能不能开 worker、能不能用 OffscreenCanvas / WebCodecs」在不同浏览器和部署形态下差别很大：
+ *     内网 http://IP:port 不是安全上下文（没有 crypto.subtle、没有 WebCodecs），
+ *     部分 Safari 版本没有 OffscreenCanvas 编码，老内核根本没有 Worker。
+ *     所以策略统一是「先探测，探测不到就当不支持」，让调用方安静地退回原来的主线程实现。
+ *
+ * 探测结果只算一次并缓存：这些值在一次页面生命周期里不会变，
+ * 而反复创建 WebGL 上下文反而会撞浏览器配额（通常只有 8~16 个）。
+ */
+
+/* ------------------------------- 能力探测 -------------------------------- */
+
+/** 探测失败要当「不支持」，不能把异常抛给调用方（页面初始化路径上不允许因此中断） */
+function safe(fn, fallback) {
+  try {
+    const value = fn();
+    return value === undefined ? fallback : value;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * 核心数：`navigator.hardwareConcurrency` 在隐私模式下可能撒谎或缺失。
+ * 缺失/非法时按 4 核估（比按 1 核好：至少能开一两个 worker，又不会把小机器压死）；
+ * 上限 64 是为了防御「虚拟化环境报几百个核」—— 真按那个数开 worker 只会互相抢 CPU。
+ */
+function readCores() {
+  const raw = Number(globalThis.navigator?.hardwareConcurrency);
+  if (!Number.isFinite(raw) || raw <= 0) return 4;
+  return Math.min(64, Math.max(1, Math.floor(raw)));
+}
+
+/** 设备内存（GB）：只有 Chromium 系提供，缺失就是 0（调用方自己按「不知道」处理） */
+function readDeviceMemory() {
+  const raw = Number(globalThis.navigator?.deviceMemory);
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+/**
+ * 轻量 WebGL 探测：只取 vendor/renderer 做「有没有硬件加速」的判断。
+ *
+ * 和 device.js 的 readWebgl 不同，这里不需要 limits / extensions（那些要额外一打 getParameter），
+ * 而且**读完立刻 loseContext**：探测留下的上下文会挤占浏览器配额，真正要画图的地方就创建不出来了。
+ */
+function readWebglInfo() {
+  const fallback = { vendor: '', renderer: '' };
+  if (typeof document === 'undefined') return fallback;
+
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+    if (!gl) return fallback;
+
+    const debug = safe(() => gl.getExtension('WEBGL_debug_renderer_info'), null);
+    const vendor = String(
+      safe(() => gl.getParameter(debug ? debug.UNMASKED_VENDOR_WEBGL : gl.VENDOR), '') ?? '',
+    ).slice(0, 96);
+    const renderer = String(
+      safe(() => gl.getParameter(debug ? debug.UNMASKED_RENDERER_WEBGL : gl.RENDERER), '') ?? '',
+    ).slice(0, 128);
+
+    safe(() => gl.getExtension('WEBGL_lose_context')?.loseContext());
+    return { vendor, renderer };
+  } catch {
+    return fallback;
+  }
+}
+
+let cachedHardware = null;
+
+/**
+ * 检测并缓存本机能力。
+ *
+ * @returns {{
+ *   cores: number,
+ *   deviceMemoryGB: number,
+ *   secureContext: boolean,
+ *   workers: boolean,
+ *   offscreenCanvas: boolean,
+ *   webCodecs: { audioEncoder: boolean, videoEncoder: boolean },
+ *   webgl: { vendor: string, renderer: string },
+ *   webgpu: boolean,
+ * }}
+ */
+export function detectHardware() {
+  if (cachedHardware) return cachedHardware;
+
+  cachedHardware = {
+    cores: readCores(),
+    deviceMemoryGB: readDeviceMemory(),
+    // 安全上下文决定 WebCrypto / WebCodecs / 部分媒体能力是否存在（内网 http://IP 不是）
+    secureContext: globalThis.isSecureContext === true,
+    // 有 Worker 构造函数就够了：真正能不能跑 module worker 由 runWorker 的 error 事件暴露
+    workers: typeof globalThis.Worker === 'function',
+    offscreenCanvas: typeof globalThis.OffscreenCanvas === 'function',
+    webCodecs: {
+      audioEncoder: typeof globalThis.AudioEncoder === 'function',
+      videoEncoder: typeof globalThis.VideoEncoder === 'function',
+    },
+    webgl: safe(readWebglInfo, { vendor: '', renderer: '' }),
+    webgpu: safe(() => globalThis.navigator?.gpu != null, false),
+  };
+
+  return cachedHardware;
+}
+
+/**
+ * 建议的 worker 池大小：留一个核给主线程（渲染 + 输入），否则进度条自己都卡。
+ * 上限默认 8：再多也不会让单轮求解更快，只会增加消息与调度开销。
+ */
+export function recommendedPoolSize(max = 8) {
+  const limit = Number.isFinite(max) && max >= 1 ? Math.floor(max) : 8;
+  const cores = detectHardware().cores || 4;
+  return Math.min(limit, Math.max(1, cores - 1));
+}
+
+/** 当前浏览器能不能开 worker（探测定过就永远是同一个答案） */
+export function isWorkerSupported() {
+  return detectHardware().workers === true;
+}
+
+/* ------------------------------- Worker 调用 ------------------------------- */
+
+/** 取消语义跟项目其它地方保持一致（actions.js 用 /已取消/ 判断「用户主动取消」） */
+function abortError() {
+  const error = new Error('已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+/**
+ * 起一个 module worker，发一条消息，等一条结果；**无论如何最后都 terminate**。
+ *
+ * 协议（三个 worker 共用，尽量简单到不用文档）：
+ *   - 主线程 → worker：一条业务消息（具体字段由各 worker 自己定义）；
+ *   - worker → 主线程：{ type: 'progress', ... } 若干条 → 交给 onMessage；
+ *                     { type: 'done', result } → resolve(result)；
+ *                     { type: 'error', message } → reject。
+ *
+ * 异常一律 reject 暴露给调用方，由调用方决定是否降级（这里绝不吞掉错误，
+ * 否则「worker 加载 404 / CSP 拒绝 / 编码不支持」会表现为「进度条永远停在 0%」）。
+ *
+ * @param {string|URL} scriptUrl worker 模块地址（用 new URL('./workers/x.js', import.meta.url) 得到）
+ * @param {any} message 要发给 worker 的消息
+ * @param {{
+ *   transfer?: Transferable[],
+ *   onMessage?: (data: any) => void,
+ *   signal?: AbortSignal,
+ *   timeoutMs?: number,
+ * }} [options]
+ * @returns {Promise<any>} worker 的 `result`
+ */
+export function runWorker(scriptUrl, message, options = {}) {
+  const { transfer = [], onMessage, signal, timeoutMs = 0 } = options;
+
+  return new Promise((resolve, reject) => {
+    if (!isWorkerSupported()) {
+      reject(new Error('当前浏览器不支持 Web Worker'));
+      return;
+    }
+
+    let worker;
+    try {
+      // type: 'module' 才能直接 import 项目里的 ES module（零构建的前提）
+      worker = new Worker(scriptUrl, { type: 'module' });
+    } catch (error) {
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      // 成功、失败、取消、超时都走这里：worker 是纯计算，没有理由留着占一个核
+      try {
+        worker.terminate();
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const succeed = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+
+    function onAbort() {
+      fail(abortError());
+    }
+
+    worker.addEventListener('message', (event) => {
+      const data = event?.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'progress') {
+        // 进度回调出错不能影响求解：调用方只是画进度条
+        try {
+          onMessage?.(data);
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      if (data.type === 'done') {
+        succeed(data.result);
+        return;
+      }
+      if (data.type === 'error') {
+        fail(new Error(String(data.message || 'worker 执行失败')));
+      }
+    });
+
+    // 模块加载失败（404 / CSP / 语法错误）只会走 error 事件，不会走 message
+    worker.addEventListener('error', (event) => {
+      fail(new Error(String(event?.message || 'worker 加载失败（可能是浏览器不支持 module worker）')));
+    });
+    worker.addEventListener('messageerror', () => {
+      fail(new Error('worker 消息无法反序列化'));
+    });
+
+    if (signal) {
+      if (signal.aborted) {
+        fail(abortError());
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (Number(timeoutMs) > 0) {
+      timer = setTimeout(() => {
+        fail(new Error(`worker 超过 ${Math.round(Number(timeoutMs))}ms 没有返回`));
+      }, Number(timeoutMs));
+    }
+
+    try {
+      worker.postMessage(message, transfer);
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+
+/* --------------------------------- 日志 ---------------------------------- */
+
+let logged = false;
+
+/**
+ * 打印一次能力摘要（调试/排查用）。
+ *
+ * 只打一次：这个模块被 pow / 图片 / MIDI 三条链路共用，每次都打会在控制台刷三条重复信息。
+ */
+export function logRuntimeOnce() {
+  if (logged) return;
+  logged = true;
+
+  const hardware = detectHardware();
+  const pool = recommendedPoolSize();
+  const codecs = [
+    hardware.webCodecs.audioEncoder ? '音频' : '',
+    hardware.webCodecs.videoEncoder ? '视频' : '',
+  ]
+    .filter(Boolean)
+    .join('/');
+  const parts = [
+    `核心 ${hardware.cores}`,
+    `内存 ${hardware.deviceMemoryGB > 0 ? `${hardware.deviceMemoryGB} GB` : '未知'}`,
+    `安全上下文 ${hardware.secureContext ? '是' : '否'}`,
+    `Worker ${hardware.workers ? `可（建议池 ${pool}）` : '不可'}`,
+    `OffscreenCanvas ${hardware.offscreenCanvas ? '可' : '不可'}`,
+    `WebCodecs ${codecs || '不可'}`,
+    `WebGL ${hardware.webgl.renderer || '不可'}`,
+    `WebGPU ${hardware.webgpu ? '可' : '不可'}`,
+  ];
+
+  try {
+    console.info(`[runtime] ${parts.join(' · ')}`);
+  } catch {
+    /* 控制台不可用（极少数内嵌浏览器）时静默忽略 */
+  }
+}

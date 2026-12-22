@@ -1,0 +1,140 @@
+/**
+ * 图片压缩 worker（module worker，零构建）。
+ *
+ * 为什么要有它：上传前压缩是纯 CPU 活 —— 一张手机直出的 6000×4000 照片要「解码 → 逐档缩小 →
+ * 逐档重编码」，在主线程上跑就是几百毫秒到几秒的白屏（上传头像时整个聊天界面都不响应）。
+ * 搬到 worker 后，主线程只负责「把字节递过去、收结果」。
+ *
+ * 逻辑必须与 components/image-compress.js 的主线程版本**逐字一致**：
+ * 同样的 DIM_STEPS / QUALITY_STEPS、同样的「已达标就立刻返回」、同样的「压不动的就原样返回」，
+ * 这样「有没有 worker」不会改变最终产物的画质与大小（只在速度与流畅度上有区别）。
+ *
+ * 协议（与 runtime.js 的 runWorker 对应）：
+ *   收：{ bytes: ArrayBuffer, name: string, type: string, maxBytes: number, maxDim: number, mime: string }
+ *   发：{ type: 'done', result: { bytes, mime, name } | null }   null = 压不掉（调用方用原文件）
+ *       { type: 'error', message: string }
+ *
+ * 注意：worker 里没有 document，只能用 OffscreenCanvas + createImageBitmap；
+ * 缺任何一个都必须抛错（让主线程回退），不能自己造一个「压缩成功」的假结果。
+ */
+
+const DIM_STEPS = [1, 0.85, 0.72, 0.6, 0.5, 0.42];
+const QUALITY_STEPS = [0.92, 0.85, 0.78, 0.7, 0.62, 0.54, 0.46];
+/** 长边缩到这个像素数以下还没压进上限，就没必要继续缩小了（与主线程版本一致） */
+const MIN_DIMENSION = 32;
+
+/** 保持和主线程版本一致的命名规则：扩展名跟着**实际**编码格式走 */
+function renameTo(name, mime) {
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp';
+  const base = String(name || 'image').replace(/\.[^.]+$/, '') || 'image';
+  return `${base}.${ext}`;
+}
+
+function validate(data) {
+  if (!data || typeof data !== 'object') return 'worker 收到非法消息（不是对象）';
+  if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength === 0) {
+    return 'worker 收到的图片字节无效';
+  }
+  if (typeof data.type !== 'string' || !data.type.startsWith('image/')) {
+    return 'worker 收到的图片类型无效';
+  }
+  if (!(Number(data.maxBytes) > 0) || !(Number(data.maxDim) > 0)) {
+    return 'worker 收到的压缩参数无效';
+  }
+  if (typeof data.mime !== 'string' || !data.mime.startsWith('image/')) {
+    return 'worker 收到的目标格式无效';
+  }
+  return null;
+}
+
+/**
+ * 解码 → 逐档缩放 → 逐档调质量。
+ * 返回压缩后的字节与真实 MIME；压不进上限且不比原文件小就返回 null（调用方用原文件）。
+ */
+async function compress(data) {
+  const { bytes, name, type } = data;
+  const maxBytes = Number(data.maxBytes);
+  const maxDim = Number(data.maxDim);
+  const mime = data.mime;
+
+  const bitmap = await createImageBitmap(new Blob([bytes], { type }));
+  try {
+    const canvas = new OffscreenCanvas(1, 1);
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('worker 里拿不到 2D 绘制上下文');
+
+    let best = null;
+    for (const dimScale of DIM_STEPS) {
+      const longest = Math.max(bitmap.width, bitmap.height);
+      const ratio = Math.min(1, (maxDim * dimScale) / longest);
+      const width = Math.max(1, Math.round(bitmap.width * ratio));
+      const height = Math.max(1, Math.round(bitmap.height * ratio));
+      canvas.width = width;
+      canvas.height = height;
+      context.clearRect(0, 0, width, height);
+      context.drawImage(bitmap, 0, 0, width, height);
+
+      for (const quality of QUALITY_STEPS) {
+        let blob;
+        try {
+          blob = await canvas.convertToBlob({ type: mime, quality });
+        } catch {
+          // 这个格式在 worker 里编不出来（Safari 的 OffscreenCanvas 只认少数几种）：
+          // 整条 worker 路线放弃，由主线程用 canvas.toBlob 兜底
+          throw new Error(`worker 无法把图片编码成 ${mime}`);
+        }
+        if (!blob) break;
+        if (!best || blob.size < best.size) best = blob;
+        if (blob.size <= maxBytes) {
+          return {
+            bytes: await blob.arrayBuffer(),
+            mime: blob.type || mime,
+            name: renameTo(name, blob.type || mime),
+          };
+        }
+      }
+      // 缩到 1px 还不行就没必要继续了
+      if (width <= MIN_DIMENSION || height <= MIN_DIMENSION) break;
+    }
+
+    // 没压进上限：只有当结果确实比原文件小才值得替换（避免「压完更大」）
+    if (best && best.size < bytes.byteLength) {
+      return {
+        bytes: await best.arrayBuffer(),
+        mime: best.type || mime,
+        name: renameTo(name, best.type || mime),
+      };
+    }
+    return null;
+  } finally {
+    try {
+      bitmap.close?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+self.addEventListener('message', async (event) => {
+  const data = event?.data;
+  const problem = validate(data);
+  if (problem) {
+    self.postMessage({ type: 'error', message: problem });
+    return;
+  }
+
+  try {
+    const result = await compress(data);
+    if (!result) {
+      self.postMessage({ type: 'done', result: null });
+      return;
+    }
+    // 字节用 Transferable 交回主线程：一张图几百 KB~几 MB，结构化克隆会白复制一遍
+    self.postMessage({ type: 'done', result }, [result.bytes]);
+  } catch (error) {
+    self.postMessage({
+      type: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+});

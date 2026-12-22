@@ -1,0 +1,116 @@
+/**
+ * 人机验证（PoW）进度组件。
+ *
+ * 只显示一根「总进度」条：跨全部轮次累计计算，状态文字里附带「已完成几次」。
+ * 登录、注册、发验证码、换绑邮箱共用同一个组件，行为完全一致。
+ *
+ * 两条硬约束（都是真机上踩出来的）：
+ *   1) **不能显示 `event.round`**。v49 起多轮是并行求解的，事件流里的「第几轮」会在
+ *      1/2/3/4 之间乱跳，直接打到界面上就是每秒几十次的「抖动」。要做题进度只能用
+ *      `event.done`（已完成轮数，单调不减）。
+ *   2) 进度条 / 百分比**只增不减**。求解器已经把 total 做成单调的，这里再兜一层：
+ *      归一化 + 取 max，任何上游异常都不会让进度条倒着走。同时只在文案真的变了才写 DOM，
+ *      避免 60ms 一次的无意义重排。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { progressText } from '../pow.js';
+
+export function createPowProgress({ onEvent } = {}) {
+  const status = el('span', { class: 'pow__status', text: '' });
+  const fill = el('span', { class: 'pow__fill' });
+  const percent = el('span', { class: 'pow__percent', text: '0%' });
+  const track = el(
+    'div',
+    {
+      class: 'pow__track',
+      role: 'progressbar',
+      'aria-label': '人机验证总进度',
+      'aria-valuemin': '0',
+      'aria-valuemax': '100',
+      'aria-valuenow': '0',
+    },
+    fill,
+  );
+
+  const element = el(
+    'div',
+    { class: 'pow', hidden: true, 'aria-live': 'polite' },
+    el(
+      'div',
+      { class: 'pow__head' },
+      el('span', { class: 'pow__title' }, icon('gauge', { size: 14 }), el('span', { text: '人机验证' })),
+      status,
+    ),
+    el('div', { class: 'pow__bar' }, track, percent),
+  );
+
+  /** 最近一次渲染出去的总进度（0–1），用于「只增不减」兜底 */
+  let shownTotal = 0;
+
+  function setStatus(text) {
+    if (status.textContent !== text) status.textContent = text;
+  }
+
+  function setTotal(value) {
+    const next = Math.max(shownTotal, Math.max(0, Math.min(1, Number(value) || 0)));
+    shownTotal = next;
+    const rounded = Math.round(next * 100);
+    const width = `${rounded}%`;
+    if (fill.style.width !== width) fill.style.width = width;
+    const text = progressText(next);
+    if (percent.textContent !== text) percent.textContent = text;
+    if (track.getAttribute('aria-valuenow') !== String(rounded)) {
+      track.setAttribute('aria-valuenow', String(rounded));
+    }
+  }
+
+  /** solvePow 的进度回调 */
+  function handle(event) {
+    try {
+      onEvent?.(event);
+    } catch {
+      /* ignore */
+    }
+
+    if (event.phase === 'challenge') {
+      element.hidden = false;
+      element.classList.remove('is-done');
+      if (event.rounds) {
+        shownTotal = 0;
+        setTotal(0);
+        setStatus(`共 ${event.rounds} 次计算 · 每次难度 ${event.bits} 位`);
+      } else {
+        setStatus('正在领取挑战…');
+      }
+      return;
+    }
+    if (event.phase === 'round' || event.phase === 'round-done') {
+      // 只用 done（已完成轮数）：并行时 event.round 是乱序的，不能当「第几次」显示
+      setTotal(event.total);
+      setStatus(`已完成 ${event.done ?? 0} / ${event.rounds} 次`);
+      return;
+    }
+    if (event.phase === 'verify') {
+      setTotal(0.99);
+      setStatus('正在校验计算结果…');
+      return;
+    }
+    if (event.phase === 'done') {
+      setTotal(1);
+      setStatus('人机验证已通过');
+      element.classList.add('is-done');
+    }
+  }
+
+  function reset({ keepVisible = false } = {}) {
+    shownTotal = 0;
+    setTotal(0);
+    setStatus('');
+    element.classList.remove('is-done');
+    if (!keepVisible) element.hidden = true;
+  }
+
+  return { element, reset, handle };
+}

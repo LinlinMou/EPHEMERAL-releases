@@ -1,0 +1,1475 @@
+/**
+ * 官方 Bot 的「记忆」面板（v24）。
+ *
+ * 长期记忆 = 服务端在每轮对话后提炼的要点（LivingMemory 格式），回答前按语义检索若干条
+ * 随上下文一起交给模型。它**不是聊天记录**：原文仍然不落服务端，这里能看到/编辑的
+ * 只有被提炼出来的短句。
+ *
+ * 交互分四个分区：
+ *   概览    —— 启停、容量统计（条数 / 字节 / 向量化条数）、清空
+ *   列表    —— 检索、分页、手工新增与逐条编辑/删除
+ *   配置    —— 触发轮次、召回条数、相似度阈值、embedding / rerank 端点与 Key、连通性测试
+ *   导入导出 —— 导出 JSON 文件、导入 LivingMemory JSON
+ *
+ * 几个刻意的选择：
+ *   1) **不嵌套 openDialog**：dialog.js 同一时间只允许一个对话框（打开新的会关掉旧的），
+ *      所以删除/清空的二次确认是「按钮变成『确认删除』」的两步式，而不是弹确认框。
+ *   2) 记忆正文一律用 textContent / 文本节点渲染：内容来自服务端提炼，仍属于用户输入，
+ *      绝不会有 innerHTML 的机会。
+ *   3) 所有失败都退化成**就地提示**（分区内的红字 + toast），不炸掉整个面板：
+ *      后端可能还没实现 / 没开这个功能，界面要能说明「为什么看不到数据」。
+ */
+
+import { humanError } from '../api.js';
+import { el, fmtFull, truncate } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+import { openDialog } from './dialog.js';
+import {
+  clearMemories,
+  createMemory,
+  deleteMemory,
+  exportMemories,
+  getMemoryOverview,
+  importMemories,
+  listMemories,
+  testMemoryEmbedding,
+  testMemoryRerank,
+  updateMemory,
+  updateMemoryConfig,
+} from '../memory-api.js';
+
+/** 列表页大小：与服务端默认 20 对齐 */
+const PAGE_SIZE = 20;
+/** 单条记忆正文的展示上限（完整内容仍在 title 里） */
+const CONTENT_PREVIEW_CHARS = 320;
+/** 导入文件的大小上限：与服务端一致（64MB；10000 条 × 4KB 正文 + 元数据） */
+const IMPORT_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * 数值边界：与 `src/memory/config.ts` 的常量一一对应（服务端会严格校验整数范围）。
+ * 记忆的「条数上限 / 空间上限」是平台护栏，**不可配置**，只在视图的 limits 里只读展示。
+ */
+const TRIGGER_ROUNDS_MIN = 5;
+const TRIGGER_ROUNDS_MAX = 100;
+const TOP_K_MIN = 1;
+const TOP_K_MAX = 20;
+const CANDIDATE_MULTIPLIER_MIN = 1;
+const CANDIDATE_MULTIPLIER_MAX = 10;
+const RERANK_CANDIDATES_MIN = 1;
+const RERANK_CANDIDATES_MAX = 100;
+const DIMENSION_MAX = 8192;
+
+/**
+ * 协议：记忆的 embedding / rerank 端点只实现 OpenAI 兼容协议（见 config.ts 的
+ * `protocol: 'openai'`）。这里不给 Anthropic 选项，免得选了一个必然 400 的值。
+ */
+const PROTOCOLS = [{ value: 'openai', label: 'OpenAI 兼容（/embeddings 或 /rerank）' }];
+
+/** 1280 -> "1.3 KB"：面板里不需要精确到字节，但要一眼看出量级 */
+function fmtBytes(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let size = num;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size >= 10 || index === 0 ? Math.round(size) : size.toFixed(1)} ${units[index]}`;
+}
+
+function fmtNum(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  return Math.trunc(num).toLocaleString('en-US');
+}
+
+/** 时间可能是毫秒数，也可能是 ISO 串（导出/导入过的数据） */
+function fmtTimeMaybe(value) {
+  if (value === null || value === undefined || value === '') return '';
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? fmtFull(parsed) : value;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  return fmtFull(num);
+}
+
+/** 逗号 / 分号 / 换行分隔的列表 → 数组（去空、去重、限长） */
+function splitList(raw, max = 50) {
+  return [
+    ...new Set(
+      String(raw ?? '')
+        .split(/[,，;；\n]/)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, max);
+}
+
+/**
+ * 记忆接口的错误文案。
+ * 404 在这里几乎总是「后端没挂这个路由 / Bot 不是 official」，而不是条目不存在 —
+ * 读列表/读概览时要把这个区别说清楚，用户才知道不是自己配错了。
+ */
+function memoryErrorMessage(err) {
+  if (err && typeof err === 'object') {
+    if (err.status === 404) return '记忆服务暂不可用（后端可能还没启用这个接口）';
+    if (err.status === 403) return '没有权限访问这个 Bot 的记忆';
+  }
+  return humanError(err);
+}
+
+function joinList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string').join(', ') : '';
+}
+
+/** 阻止单行输入框里的回车触发对话框表单提交（那会把整个面板关掉） */
+function blockEnter(event) {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+function protocolSelect(value) {
+  const current = typeof value === 'string' ? value.trim() : '';
+  const select = el(
+    'select',
+    { class: 'input' },
+    ...PROTOCOLS.map((item) => el('option', { value: item.value, text: item.label })),
+  );
+  // 服务端认识、但这里没有的协议（例如某些 rerank 网关）不能被悄悄改成 openai
+  if (current && !PROTOCOLS.some((item) => item.value === current)) {
+    select.append(el('option', { value: current, text: `${current}（当前配置）` }));
+  }
+  select.value = current || PROTOCOLS[0].value;
+  return select;
+}
+
+function numberInput(value, { min, max, step = '1', placeholder = '', ariaLabel = '' } = {}) {
+  const input = el('input', {
+    type: 'number',
+    class: 'input admin__number',
+    step,
+    placeholder,
+    onKeydown: blockEnter,
+    ...(ariaLabel ? { 'aria-label': ariaLabel } : {}),
+    ...(min === undefined ? {} : { min: String(min) }),
+    ...(max === undefined ? {} : { max: String(max) }),
+  });
+  input.value = value === null || value === undefined ? '' : String(value);
+  return input;
+}
+
+function fieldRow(label, control, hint) {
+  return el(
+    'label',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: label }),
+    control,
+    hint ? el('span', { class: 'settings__row-desc', text: hint }) : null,
+  );
+}
+
+function checkboxRow(label, input) {
+  return el('label', { class: 'rule-form__enabled' }, input, el('span', { text: label }));
+}
+
+/**
+ * 两步式确认：第一次点击把按钮文案换成「确认xxx」，4 秒内再点一次才执行。
+ * 不弹 openConfirmDialog 的原因见文件头注释（会把记忆面板关掉）。
+ */
+function armConfirm(button, label, action, { confirmLabel = '', timeout = 4000 } = {}) {
+  let armed = false;
+  let timer = 0;
+  const disarm = () => {
+    if (!armed) return;
+    armed = false;
+    window.clearTimeout(timer);
+    button.textContent = label;
+    button.classList.remove('is-armed');
+  };
+  button.textContent = label;
+  button.addEventListener('click', () => {
+    if (!armed) {
+      armed = true;
+      button.textContent = confirmLabel || `确认${label}`;
+      button.classList.add('is-armed');
+      timer = window.setTimeout(disarm, timeout);
+      return;
+    }
+    disarm();
+    void action();
+  });
+  return { disarm };
+}
+
+/**
+ * 打开「记忆」面板。
+ *
+ * @param {{ bot: any, onChanged?: () => void }} params
+ *   bot: `GET /api/bots` 里的一条（只接受官方 Bot，且不是平台客服 Bot）
+ *   onChanged: 任何成功的写操作之后调用（Bot 列表可以据此刷新徽标/摘要）
+ * @returns {{ close: () => void, panel: HTMLElement } | null}
+ */
+export function openMemoryPanel({ bot, onChanged } = {}) {
+  // 只有主人自己的官方 Bot 有这套配置；平台客服 Bot 不开放（它跟着站点配置走）
+  if (!bot || bot.kind !== 'official' || bot.is_support_bot === true) return null;
+  const botId = String(bot.id ?? '');
+  if (!botId) return null;
+
+  const notifyChanged = () => {
+    try {
+      onChanged?.();
+    } catch {
+      /* 调用方自己的异常不该把面板带崩 */
+    }
+  };
+
+  /* -------------------------------- 状态 -------------------------------- */
+
+  let overview = null; // { config, stats }
+  let overviewLoading = true;
+  let overviewError = '';
+  let activeTab = 'overview';
+
+  const list = {
+    items: [],
+    total: 0,
+    offset: 0,
+    query: '',
+    loading: false,
+    error: '',
+    loaded: false,
+  };
+  let editingId = null;
+  let configFilled = false;
+  let configDirty = false;
+  let importBusy = false;
+  let importFile = { name: '', text: '' };
+
+  /* ------------------------------- 公共节点 ------------------------------- */
+
+  const tabBar = el('div', { class: 'memp-tabs', role: 'tablist', 'aria-label': '记忆面板分区' });
+  /** tab id -> { button, panel } */
+  const tabs = new Map();
+  const panels = new Map();
+
+  function addTab(id, label, panel) {
+    const button = el('button', {
+      type: 'button',
+      class: 'memp-tab',
+      role: 'tab',
+      'aria-selected': id === activeTab ? 'true' : 'false',
+      'aria-controls': `memp-panel-${id}`,
+      onClick: () => selectTab(id),
+    });
+    button.textContent = label;
+    panel.id = `memp-panel-${id}`;
+    panel.setAttribute('role', 'tabpanel');
+    panel.dataset.tab = id;
+    panel.hidden = id !== activeTab;
+    tabBar.append(button);
+    tabs.set(id, button);
+    panels.set(id, panel);
+  }
+
+  function selectTab(id) {
+    if (!tabs.has(id)) return;
+    activeTab = id;
+    for (const [key, button] of tabs) {
+      button.setAttribute('aria-selected', key === id ? 'true' : 'false');
+      panels.get(key).hidden = key !== id;
+    }
+    if (id === 'list' && !list.loaded && !list.loading) void loadList();
+    if (id === 'overview' && !overview && !overviewLoading) void loadOverview();
+    if (id === 'config') renderConfig();
+  }
+
+  /* -------------------------------- 概览 -------------------------------- */
+
+  const overviewEnabledInput = el('input', {
+    type: 'checkbox',
+    onChange: () => void toggleEnabled(),
+  });
+  const overviewStatsGrid = el('div', { class: 'memp-stats' });
+  const overviewErrorBox = el('p', { class: 'memp-error', hidden: true, role: 'alert' });
+  const overviewHint = el('p', {
+    class: 'dialog__hint',
+    text:
+      '启用后，Bot 会在每轮对话后把值得记住的要点写进长期记忆；回答前按语义检索最相关的几条' +
+      '（条数与阈值在「配置」里调）。记忆不包含原始聊天记录。',
+  });
+  const overviewRefreshBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void loadOverview() },
+    icon('refresh-cw', { size: 13 }),
+    '刷新',
+  );
+  const overviewClearBtn = el('button', { type: 'button', class: 'btn btn--danger btn--sm' });
+  armConfirm(overviewClearBtn, '清空全部记忆', () => clearAllMemories(), {
+    confirmLabel: '确认清空全部？',
+  });
+
+  const overviewPanel = el(
+    'div',
+    { class: 'memp-tab-panel' },
+    checkboxRow('启用长期记忆', overviewEnabledInput),
+    overviewHint,
+    overviewStatsGrid,
+    el('div', { class: 'memp-actions' }, overviewRefreshBtn, overviewClearBtn),
+    overviewErrorBox,
+  );
+
+  function statCard(title, value, sub) {
+    return el(
+      'div',
+      { class: 'memp-stat' },
+      el('div', { class: 'memp-stat__title', text: title }),
+      el('div', { class: 'memp-stat__value', text: value }),
+      el('div', { class: 'memp-stat__sub', text: sub }),
+    );
+  }
+
+  function renderOverview() {
+    const stats = overview?.stats ?? null;
+    const config = overview?.config ?? null;
+
+    overviewEnabledInput.disabled = overviewLoading || !config;
+    if (config) overviewEnabledInput.checked = config.enabled === true;
+
+    overviewErrorBox.hidden = !overviewError;
+    if (overviewError) overviewErrorBox.textContent = overviewError;
+
+    overviewClearBtn.disabled = overviewLoading || !stats || Number(stats.count) <= 0;
+    overviewRefreshBtn.disabled = overviewLoading;
+    overviewRefreshBtn.classList.toggle('is-busy', overviewLoading);
+
+    if (overviewLoading && !overview) {
+      overviewStatsGrid.replaceChildren(el('p', { class: 'memp-empty', text: '正在读取记忆统计…' }));
+      return;
+    }
+    if (!overview) {
+      overviewStatsGrid.replaceChildren(
+        el('p', {
+          class: 'memp-empty',
+          text: overviewError ? '记忆服务暂时不可用（见上方提示）。' : '还没有读取到记忆数据。',
+        }),
+      );
+      return;
+    }
+
+    const count = Number(stats?.count ?? 0);
+    const maxEntries = Number(stats?.max_entries ?? 0);
+    // 服务端目前回 total_bytes / embedded_count；旧契约里叫 bytes / embedding_count，两种都认
+    const bytes = Number(stats?.bytes ?? stats?.total_bytes ?? 0);
+    const maxBytes = Number(stats?.max_bytes ?? 0);
+    const embeddingCount = Number(stats?.embedding_count ?? stats?.embedded_count ?? 0);
+    const activeCount = Number(stats?.active_count);
+    const archivedCount = Number(stats?.archived_count);
+    const updated = fmtTimeMaybe(stats?.last_updated_at);
+    const entriesRatio = Number.isFinite(Number(stats?.entries_ratio))
+      ? Number(stats.entries_ratio)
+      : maxEntries > 0
+        ? count / maxEntries
+        : Number.NaN;
+    const bytesRatio = Number.isFinite(Number(stats?.bytes_ratio))
+      ? Number(stats.bytes_ratio)
+      : maxBytes > 0
+        ? bytes / maxBytes
+        : Number.NaN;
+    const percent = (value) =>
+      Number.isFinite(value) ? `${Math.round(Math.min(1, Math.max(0, value)) * 100)}%` : '—';
+    const statusSub =
+      Number.isFinite(activeCount) && Number.isFinite(archivedCount)
+        ? `生效 ${fmtNum(activeCount)} · 归档 ${fmtNum(archivedCount)}`
+        : '含全部状态的条目';
+
+    overviewStatsGrid.replaceChildren(
+      statCard(
+        '记忆条数',
+        maxEntries > 0 ? `${fmtNum(count)} / ${fmtNum(maxEntries)}` : fmtNum(count),
+        statusSub,
+      ),
+      statCard(
+        '占用空间',
+        maxBytes > 0 ? `${fmtBytes(bytes)} / ${fmtBytes(maxBytes)}` : fmtBytes(bytes),
+        `正文 ${fmtBytes(stats?.content_bytes)} · 向量 ${fmtBytes(stats?.embedding_bytes)}`,
+      ),
+      statCard(
+        '已向量化',
+        `${fmtNum(embeddingCount)}${count > 0 ? ` / ${fmtNum(count)}` : ''}`,
+        embeddingCount < count ? '其余条目只能靠关键词检索' : '全部条目都已向量化',
+      ),
+      statCard(
+        '容量占比',
+        percent(bytesRatio),
+        `条数 ${percent(entriesRatio)}${updated ? ` · 最近写入 ${updated}` : ''}`,
+      ),
+    );
+  }
+
+  async function loadOverview() {
+    overviewLoading = true;
+    overviewError = '';
+    renderOverview();
+    try {
+      const data = await getMemoryOverview(botId);
+      overview = {
+        config: data?.config && typeof data.config === 'object' ? data.config : {},
+        stats: data?.stats && typeof data.stats === 'object' ? data.stats : {},
+      };
+    } catch (err) {
+      overview = null;
+      overviewError = memoryErrorMessage(err);
+    } finally {
+      overviewLoading = false;
+      renderOverview();
+      renderConfig();
+    }
+  }
+
+  async function toggleEnabled() {
+    const next = overviewEnabledInput.checked;
+    if (!overview) {
+      overviewEnabledInput.checked = false;
+      return;
+    }
+    overviewEnabledInput.disabled = true;
+    try {
+      await updateMemoryConfig(botId, { enabled: next });
+      overview = { ...overview, config: { ...overview.config, enabled: next } };
+      toast(next ? '长期记忆已启用' : '长期记忆已停用', { tone: 'ok' });
+      notifyChanged();
+    } catch (err) {
+      overviewEnabledInput.checked = !next;
+      toast(humanError(err), { tone: 'danger', title: '保存失败' });
+    } finally {
+      overviewEnabledInput.disabled = false;
+    }
+  }
+
+  async function clearAllMemories() {
+    if (!overview) return;
+    overviewClearBtn.disabled = true;
+    try {
+      await clearMemories(botId);
+      toast('记忆已清空（配置与 Key 保留）', { tone: 'info' });
+      const hadList = list.loaded;
+      list.offset = 0;
+      list.items = [];
+      list.total = 0;
+      list.loaded = false;
+      await loadOverview();
+      // 用户已经在「列表」里看过数据：清空后立刻重读，别留一屏已经不存在的条目
+      if (hadList) await loadList();
+      notifyChanged();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '清空失败' });
+    } finally {
+      overviewClearBtn.disabled = overviewLoading || !overview;
+    }
+  }
+
+  /* -------------------------------- 列表 -------------------------------- */
+
+  const listSearchInput = el('input', {
+    class: 'input',
+    type: 'search',
+    placeholder: '按内容搜索记忆…',
+    autocomplete: 'off',
+    'aria-label': '搜索记忆',
+    onKeydown: (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      event.stopPropagation();
+      void searchList();
+    },
+  });
+  const listSearchBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => void searchList() },
+    icon('search', { size: 13 }),
+    '搜索',
+  );
+  const listRefreshBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void loadList() },
+    icon('refresh-cw', { size: 13 }),
+    '刷新',
+  );
+  const listNewBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => showItemForm() },
+    icon('plus', { size: 13 }),
+    '新增记忆',
+  );
+
+  const listBox = el('div', { class: 'memp-list' });
+  const listMeta = el('span', { class: 'memp-meta' });
+  const listPrevBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void goPage(-1) },
+    icon('chevron-right', { size: 13, className: 'memp-flip' }),
+    '上一页',
+  );
+  const listNextBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void goPage(1) },
+    '下一页',
+    icon('chevron-right', { size: 13 }),
+  );
+  const listPageText = el('span', { class: 'memp-meta' });
+
+  const itemContentInput = el('textarea', {
+    class: 'input textarea',
+    rows: 3,
+    maxlength: 4000,
+    spellcheck: false,
+    placeholder: '要记住的一句话，例如：主人喜欢先给结论、再给理由',
+  });
+  const itemImportanceInput = numberInput('', {
+    min: 0,
+    max: 1,
+    step: '0.1',
+    placeholder: '0.5',
+    ariaLabel: '重要度',
+  });
+  const itemTypeInput = el('input', {
+    class: 'input',
+    type: 'text',
+    maxlength: 32,
+    autocomplete: 'off',
+    placeholder: '类型（可留空，如 fact / preference）',
+    onKeydown: blockEnter,
+  });
+  const itemTopicsInput = el('input', {
+    class: 'input',
+    type: 'text',
+    autocomplete: 'off',
+    placeholder: '主题（逗号分隔，可留空）',
+    onKeydown: blockEnter,
+  });
+  const itemFactsInput = el('input', {
+    class: 'input',
+    type: 'text',
+    autocomplete: 'off',
+    placeholder: '关键事实（逗号分隔，可留空）',
+    onKeydown: blockEnter,
+  });
+  const itemFormTitle = el('span', { class: 'field__label', text: '新增记忆' });
+  const itemFormError = el('p', { class: 'memp-error', hidden: true, role: 'alert' });
+  const itemSubmitBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => void submitItem() },
+    '添加',
+  );
+  const itemCancelBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', hidden: true, onClick: () => resetItemForm() },
+    '取消编辑',
+  );
+  const itemForm = el(
+    'div',
+    { class: 'memp-form', hidden: true },
+    el('div', { class: 'memp-form__head' }, itemFormTitle, itemCancelBtn),
+    fieldRow('内容', itemContentInput, '只保存提炼后的短句；原始聊天记录不会上传。'),
+    el(
+      'div',
+      { class: 'memp-grid' },
+      fieldRow('重要度', itemImportanceInput, '0–1 之间的小数，越大越容易被优先召回。'),
+      fieldRow('类型', itemTypeInput, '可留空，由服务端决定默认类型。'),
+      fieldRow('主题', itemTopicsInput),
+      fieldRow('关键事实', itemFactsInput),
+    ),
+    itemFormError,
+    el('div', { class: 'memp-form__actions' }, itemSubmitBtn),
+  );
+
+  const listPanel = el(
+    'div',
+    { class: 'memp-tab-panel' },
+    el('div', { class: 'memp-toolbar' }, listSearchInput, listSearchBtn, listNewBtn, listRefreshBtn),
+    itemForm,
+    listBox,
+    el('div', { class: 'memp-pager' }, listMeta, listPageText, listPrevBtn, listNextBtn),
+  );
+
+  function setItemFormError(message) {
+    itemFormError.hidden = !message;
+    if (message) itemFormError.textContent = message;
+  }
+
+  function showItemForm(item = null) {
+    itemForm.hidden = false;
+    setItemFormError('');
+    if (item) {
+      editingId = String(item.id ?? '');
+      itemFormTitle.textContent = '编辑记忆';
+      itemSubmitBtn.textContent = '保存修改';
+      itemCancelBtn.hidden = false;
+      itemContentInput.value = typeof item.content === 'string' ? item.content : '';
+      itemImportanceInput.value =
+        Number.isFinite(Number(item.importance)) && item.importance !== null ? String(item.importance) : '';
+      itemTypeInput.value = typeof item.memory_type === 'string' ? item.memory_type : '';
+      itemTopicsInput.value = joinList(item.topics);
+      itemFactsInput.value = joinList(item.key_facts);
+    } else {
+      editingId = null;
+      itemFormTitle.textContent = '新增记忆';
+      itemSubmitBtn.textContent = '添加';
+      itemCancelBtn.hidden = true;
+      itemContentInput.value = '';
+      itemImportanceInput.value = '';
+      itemTypeInput.value = '';
+      itemTopicsInput.value = '';
+      itemFactsInput.value = '';
+    }
+    itemContentInput.focus();
+  }
+
+  function resetItemForm() {
+    editingId = null;
+    setItemFormError('');
+    itemForm.hidden = true;
+    itemSubmitBtn.disabled = false;
+    itemContentInput.value = '';
+    itemImportanceInput.value = '';
+    itemTypeInput.value = '';
+    itemTopicsInput.value = '';
+    itemFactsInput.value = '';
+    itemCancelBtn.hidden = true;
+    itemFormTitle.textContent = '新增记忆';
+    itemSubmitBtn.textContent = '添加';
+  }
+
+  function readItemForm() {
+    const content = itemContentInput.value.trim();
+    if (!content) throw new Error('记忆内容不能为空');
+    const payload = { content, topics: splitList(itemTopicsInput.value), key_facts: splitList(itemFactsInput.value) };
+    const type = itemTypeInput.value.trim();
+    if (type) payload.memory_type = type;
+    const importanceRaw = itemImportanceInput.value.trim();
+    if (importanceRaw) {
+      const importance = Number(importanceRaw);
+      // 服务端 normalizeImportance：必须是 0–1 之间的数字
+      if (!Number.isFinite(importance) || importance < 0 || importance > 1) {
+        throw new Error('重要度必须是 0–1 之间的数字');
+      }
+      payload.importance = importance;
+    }
+    return payload;
+  }
+
+  async function submitItem() {
+    let payload;
+    try {
+      payload = readItemForm();
+    } catch (err) {
+      setItemFormError(err instanceof Error ? err.message : '表单填写有误');
+      return;
+    }
+    itemSubmitBtn.disabled = true;
+    try {
+      if (editingId) {
+        await updateMemory(botId, editingId, payload);
+        toast('记忆已更新', { tone: 'ok' });
+      } else {
+        await createMemory(botId, payload);
+        toast('记忆已添加', { tone: 'ok' });
+        list.offset = 0;
+      }
+      resetItemForm();
+      await Promise.all([loadList(), loadOverview()]);
+      notifyChanged();
+    } catch (err) {
+      setItemFormError(humanError(err));
+    } finally {
+      itemSubmitBtn.disabled = false;
+    }
+  }
+
+  async function removeItem(item) {
+    const id = String(item?.id ?? '');
+    if (!id) return;
+    try {
+      await deleteMemory(botId, id);
+      toast('记忆已删除', { tone: 'info' });
+      // 删掉的是本页最后一条：回到上一页，别让用户停在一个空页上
+      if (list.items.length === 1 && list.offset > 0) {
+        list.offset = Math.max(0, list.offset - PAGE_SIZE);
+      }
+      await Promise.all([loadList(), loadOverview()]);
+      notifyChanged();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '删除失败' });
+    }
+  }
+
+  function memoryRow(item) {
+    const id = String(item?.id ?? '');
+    const content = typeof item?.content === 'string' ? item.content : '';
+    const badges = [];
+    if (item?.importance !== null && item?.importance !== undefined && Number.isFinite(Number(item.importance))) {
+      badges.push(el('span', { class: 'badge', text: `重要度 ${Number(item.importance)}` }));
+    }
+    if (typeof item?.memory_type === 'string' && item.memory_type) {
+      badges.push(el('span', { class: 'badge', text: item.memory_type }));
+    }
+    if (typeof item?.status === 'string' && item.status) {
+      badges.push(el('span', { class: 'badge', text: item.status }));
+    }
+    badges.push(
+      el('span', {
+        class: `badge ${item?.has_embedding ? 'badge--accent' : ''}`.trim(),
+        text: item?.has_embedding ? '已向量化' : '未向量化',
+      }),
+    );
+
+    const times = [];
+    const created = fmtTimeMaybe(item?.created_at);
+    const accessed = fmtTimeMaybe(item?.last_accessed_at);
+    if (created) times.push(`创建 ${created}`);
+    if (accessed) times.push(`最近命中 ${accessed}`);
+    if (Number(item?.access_count) > 0) times.push(`命中 ${fmtNum(item.access_count)} 次`);
+
+    const chips = el('div', { class: 'memp-item__chips' });
+    if (Array.isArray(item?.topics)) {
+      for (const topic of item.topics) {
+        if (typeof topic !== 'string' || !topic) continue;
+        chips.append(el('span', { class: 'memp-chip', text: topic }));
+      }
+    }
+    if (Array.isArray(item?.key_facts)) {
+      for (const fact of item.key_facts) {
+        if (typeof fact !== 'string' || !fact) continue;
+        chips.append(el('span', { class: 'memp-chip', text: truncate(fact, 24) }));
+      }
+    }
+
+    const deleteBtn = el('button', { type: 'button', class: 'btn btn--danger btn--ghost btn--sm' });
+    armConfirm(deleteBtn, '删除', () => removeItem(item), { confirmLabel: '确认删除' });
+
+    return el(
+      'div',
+      { class: 'memp-item' },
+      el('p', {
+        class: 'memp-item__content',
+        text: truncate(content, CONTENT_PREVIEW_CHARS),
+        title: content,
+      }),
+      el('div', { class: 'memp-item__meta' }, ...badges, ...(times.length ? [el('span', { text: times.join(' · ') })] : [])),
+      chips.childElementCount > 0 ? chips : null,
+      el(
+        'div',
+        { class: 'memp-item__actions' },
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => showItemForm(item) },
+          icon('pencil', { size: 13 }),
+          '编辑',
+        ),
+        deleteBtn,
+      ),
+    );
+  }
+
+  function renderList() {
+    listSearchInput.disabled = list.loading;
+    listSearchBtn.disabled = list.loading;
+    listRefreshBtn.disabled = list.loading;
+    listNewBtn.disabled = list.loading;
+
+    if (list.loading && list.items.length === 0) {
+      listBox.replaceChildren(el('p', { class: 'memp-empty', text: '正在读取记忆…' }));
+    } else if (list.error) {
+      listBox.replaceChildren(
+        el('p', { class: 'memp-empty', text: `读取失败：${list.error}` }),
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void loadList() },
+          '重试',
+        ),
+      );
+    } else if (list.items.length === 0) {
+      listBox.replaceChildren(
+        el('p', {
+          class: 'memp-empty',
+          text: list.query
+            ? `没有匹配「${list.query}」的记忆。`
+            : '还没有记忆。可以点「新增记忆」手工写一条，或在聊天里让 Bot 自己积累。',
+        }),
+      );
+    } else {
+      listBox.replaceChildren(...list.items.map(memoryRow));
+    }
+
+    const total = Number(list.total) || 0;
+    const from = total === 0 || list.items.length === 0 ? 0 : list.offset + 1;
+    const to = list.items.length === 0 ? 0 : list.offset + list.items.length;
+    listMeta.textContent = total > 0 ? `显示 ${from}–${to} 条 · 共 ${fmtNum(total)} 条` : '';
+    const page = Math.floor(list.offset / PAGE_SIZE) + 1;
+    const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    listPageText.textContent = total > 0 ? `第 ${page} / ${pages} 页` : '';
+    listPrevBtn.disabled = list.loading || list.offset <= 0;
+    listNextBtn.disabled = list.loading || list.offset + list.items.length >= total;
+  }
+
+  async function loadList() {
+    if (list.loading) return;
+    list.loading = true;
+    list.error = '';
+    renderList();
+    try {
+      const data = await listMemories(botId, {
+        query: list.query,
+        limit: PAGE_SIZE,
+        offset: list.offset,
+      });
+      list.items = Array.isArray(data?.items) ? data.items : [];
+      const total = Number(data?.total);
+      list.total = Number.isFinite(total) ? total : list.items.length;
+      list.loaded = true;
+    } catch (err) {
+      list.items = [];
+      list.total = 0;
+      list.error = memoryErrorMessage(err);
+    } finally {
+      list.loading = false;
+      renderList();
+    }
+  }
+
+  async function searchList() {
+    if (list.loading) return;
+    list.query = listSearchInput.value.trim();
+    list.offset = 0;
+    await loadList();
+  }
+
+  async function goPage(delta) {
+    if (list.loading) return;
+    const next = list.offset + delta * PAGE_SIZE;
+    if (next < 0) return;
+    list.offset = next;
+    await loadList();
+  }
+
+  /* -------------------------------- 配置 -------------------------------- */
+
+  // 注意：「启用长期记忆」只在「概览」里有一个开关（即时保存），配置区不再放第二个开关，
+  // 免得两处开关不同步、保存配置时把用户刚在概览里改的值覆盖回去。
+  const cfgTriggerRounds = numberInput('', {
+    min: TRIGGER_ROUNDS_MIN,
+    max: TRIGGER_ROUNDS_MAX,
+    ariaLabel: '触发轮次',
+  });
+  const cfgTopK = numberInput('', { min: TOP_K_MIN, max: TOP_K_MAX, ariaLabel: '召回条数' });
+  const cfgCandidateMultiplier = numberInput('', {
+    min: CANDIDATE_MULTIPLIER_MIN,
+    max: CANDIDATE_MULTIPLIER_MAX,
+    ariaLabel: '候选倍数',
+  });
+  const cfgMinSimilarity = numberInput('', { min: 0, max: 1, step: '0.01', ariaLabel: '最低相似度' });
+  const cfgLimitsHint = el('p', { class: 'dialog__hint', text: '' });
+
+  const embEnabledInput = el('input', { type: 'checkbox' });
+  const embBaseUrlInput = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: 'https://api.example.com/v1（OpenAI 兼容）',
+    onKeydown: blockEnter,
+  });
+  const embProtocolInput = protocolSelect('');
+  const embModelInput = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '例如 text-embedding-3-small',
+    onKeydown: blockEnter,
+  });
+  const embDimensionInput = numberInput('', { min: 0, max: DIMENSION_MAX, ariaLabel: '向量维度' });
+  const embKeyInput = el('input', {
+    class: 'input input--mono',
+    type: 'password',
+    autocomplete: 'new-password',
+    spellcheck: false,
+    placeholder: 'sk-…（只写不回显）',
+    onKeydown: blockEnter,
+  });
+  const embClearKeyInput = el('input', { type: 'checkbox' });
+  const embKeyState = el('span', { class: 'settings__row-desc', text: '' });
+
+  const rerankEnabledInput = el('input', { type: 'checkbox' });
+  const rerankBaseUrlInput = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: 'https://api.example.com/v1（重排服务）',
+    onKeydown: blockEnter,
+  });
+  const rerankProtocolInput = protocolSelect('');
+  const rerankModelInput = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '例如 bge-reranker-v2-m3',
+    onKeydown: blockEnter,
+  });
+  const rerankCandidatesInput = numberInput('', {
+    min: RERANK_CANDIDATES_MIN,
+    max: RERANK_CANDIDATES_MAX,
+    ariaLabel: '重排候选数',
+  });
+  const rerankKeyInput = el('input', {
+    class: 'input input--mono',
+    type: 'password',
+    autocomplete: 'new-password',
+    spellcheck: false,
+    placeholder: 'sk-…（只写不回显）',
+    onKeydown: blockEnter,
+  });
+  const rerankClearKeyInput = el('input', { type: 'checkbox' });
+  const rerankKeyState = el('span', { class: 'settings__row-desc', text: '' });
+
+  const configErrorBox = el('p', { class: 'memp-error', hidden: true, role: 'alert' });
+  const configNotice = el('p', { class: 'dialog__hint', text: '' });
+  const configSaveBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => void saveConfig() },
+    icon('check', { size: 13 }),
+    '保存配置',
+  );
+  const testEmbeddingBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void testEmbedding() },
+    icon('sparkles', { size: 13 }),
+    '测试 Embedding',
+  );
+  const testRerankBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void testRerank() },
+    icon('sparkles', { size: 13 }),
+    '测试 Rerank',
+  );
+
+  const configPanel = el(
+    'div',
+    { class: 'memp-tab-panel' },
+    el(
+      'div',
+      { class: 'memp-grid' },
+      fieldRow('触发轮次', cfgTriggerRounds, '每 N 轮对话触发一次提炼（5–100）。'),
+      fieldRow('召回条数（top_k）', cfgTopK),
+      fieldRow('候选倍数', cfgCandidateMultiplier, '召回时先取 top_k × 倍数，再重排/截断（整数倍）。'),
+      fieldRow('最低相似度', cfgMinSimilarity, '0–1；低于这个分数的记忆不参与召回。'),
+    ),
+    cfgLimitsHint,
+    el('div', { class: 'memp-sep' }),
+    checkboxRow('启用向量检索（embedding）', embEnabledInput),
+    el(
+      'div',
+      { class: 'memp-grid' },
+      el(
+        'label',
+        { class: 'field' },
+        el('span', { class: 'field__label', text: 'Embedding Base URL' }),
+        embBaseUrlInput,
+      ),
+      fieldRow('协议', embProtocolInput),
+      fieldRow('模型', embModelInput),
+      fieldRow('向量维度', embDimensionInput, '0 = 由模型自动探测。'),
+      el(
+        'label',
+        { class: 'field memp-wide' },
+        el('span', { class: 'field__label', text: 'Embedding API Key' }),
+        embKeyInput,
+        el(
+          'label',
+          { class: 'history-option' },
+          el('span', { class: 'checkbox' }, embClearKeyInput),
+          el('span', { text: '清除已保存的 Key' }),
+        ),
+        embKeyState,
+      ),
+    ),
+    el('div', { class: 'memp-sep' }),
+    checkboxRow('启用重排（rerank）', rerankEnabledInput),
+    el(
+      'div',
+      { class: 'memp-grid' },
+      el(
+        'label',
+        { class: 'field' },
+        el('span', { class: 'field__label', text: 'Rerank Base URL' }),
+        rerankBaseUrlInput,
+      ),
+      fieldRow('协议', rerankProtocolInput),
+      fieldRow('模型', rerankModelInput),
+      fieldRow('候选数', rerankCandidatesInput),
+      el(
+        'label',
+        { class: 'field memp-wide' },
+        el('span', { class: 'field__label', text: 'Rerank API Key' }),
+        rerankKeyInput,
+        el(
+          'label',
+          { class: 'history-option' },
+          el('span', { class: 'checkbox' }, rerankClearKeyInput),
+          el('span', { text: '清除已保存的 Key' }),
+        ),
+        rerankKeyState,
+      ),
+    ),
+    configNotice,
+    configErrorBox,
+    el('div', { class: 'memp-actions' }, configSaveBtn, testEmbeddingBtn, testRerankBtn),
+  );
+
+  // 用户改过配置后，别被一次背景刷新冲掉（例如清空记忆后重读概览）
+  configPanel.addEventListener('input', () => {
+    configDirty = true;
+  });
+  configPanel.addEventListener('change', () => {
+    configDirty = true;
+  });
+
+  function setConfigError(message) {
+    configErrorBox.hidden = !message;
+    if (message) configErrorBox.textContent = message;
+  }
+
+  function fillConfig() {
+    const config = overview?.config ?? null;
+    const ready = Boolean(config) && (!configFilled || !configDirty);
+    configSaveBtn.disabled = !config || overviewLoading;
+    testEmbeddingBtn.disabled = !config;
+    testRerankBtn.disabled = !config;
+    configNotice.textContent = config
+      ? '测试按钮使用「已保存」的配置：改完端点 / Key 先点「保存配置」，再点测试。'
+      : overviewLoading
+        ? '正在读取配置…'
+        : '还没有读到配置（记忆服务可能未启用或后端尚未实现）。';
+    if (!ready) return;
+
+    const embedding = config.embedding && typeof config.embedding === 'object' ? config.embedding : {};
+    const rerank = config.rerank && typeof config.rerank === 'object' ? config.rerank : {};
+    const limits = config.limits && typeof config.limits === 'object' ? config.limits : {};
+
+    cfgTriggerRounds.value = config.trigger_rounds === null || config.trigger_rounds === undefined ? '' : String(config.trigger_rounds);
+    cfgTopK.value = config.top_k === null || config.top_k === undefined ? '' : String(config.top_k);
+    cfgCandidateMultiplier.value =
+      config.candidate_multiplier === null || config.candidate_multiplier === undefined
+        ? ''
+        : String(config.candidate_multiplier);
+    cfgMinSimilarity.value =
+      config.min_similarity === null || config.min_similarity === undefined ? '' : String(config.min_similarity);
+
+    // 平台护栏只读展示（条数 / 空间 / 单条正文上限），不是可配置项
+    const maxEntries = Number(limits.max_entries);
+    const maxBytes = Number(limits.max_bytes);
+    const contentMaxChars = Number(limits.content_max_chars);
+    cfgLimitsHint.textContent =
+      `平台上限（不可修改）：全部记忆 ${Number.isFinite(maxEntries) ? fmtNum(maxEntries) : '—'} 条 / ` +
+      `${Number.isFinite(maxBytes) ? fmtBytes(maxBytes) : '—'}；` +
+      `单条正文最多 ${Number.isFinite(contentMaxChars) ? fmtNum(contentMaxChars) : '—'} 字。`;
+
+    embEnabledInput.checked = embedding.enabled === true;
+    embBaseUrlInput.value = embedding.base_url ?? '';
+    embProtocolInput.value = embedding.protocol || PROTOCOLS[0].value;
+    embModelInput.value = embedding.model ?? '';
+    embDimensionInput.value =
+      embedding.dimension === null || embedding.dimension === undefined ? '' : String(embedding.dimension);
+    embKeyInput.value = '';
+    embClearKeyInput.checked = false;
+    embKeyState.textContent = embedding.has_api_key
+      ? `Key 已配置 ${embedding.api_key_hint ?? ''}（明文不会回显；留空表示保持不变）`
+      : '还没有配置 Key';
+    embKeyInput.placeholder = embedding.has_api_key
+      ? `已保存 ${embedding.api_key_hint ?? ''}；留空表示不修改`
+      : 'sk-…（只写不回显，保存后只显示末四位）';
+
+    rerankEnabledInput.checked = rerank.enabled === true;
+    rerankBaseUrlInput.value = rerank.base_url ?? '';
+    rerankProtocolInput.value = rerank.protocol || PROTOCOLS[0].value;
+    rerankModelInput.value = rerank.model ?? '';
+    rerankCandidatesInput.value =
+      rerank.candidates === null || rerank.candidates === undefined ? '' : String(rerank.candidates);
+    rerankKeyInput.value = '';
+    rerankClearKeyInput.checked = false;
+    rerankKeyState.textContent = rerank.has_api_key
+      ? `Key 已配置 ${rerank.api_key_hint ?? ''}（明文不会回显；留空表示保持不变）`
+      : '还没有配置 Key';
+    rerankKeyInput.placeholder = rerank.has_api_key
+      ? `已保存 ${rerank.api_key_hint ?? ''}；留空表示不修改`
+      : 'sk-…（只写不回显，保存后只显示末四位）';
+
+    configFilled = true;
+    configDirty = false;
+  }
+
+  function renderConfig() {
+    setConfigError('');
+    fillConfig();
+  }
+
+  /** 读一个整数字段；空串 = 让服务端用默认值（不放进 patch） */
+  function readIntField(input, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+    const raw = input.value.trim();
+    if (!raw) return undefined;
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < min || num > max) {
+      throw new Error(`${label}必须是 ${min}–${max} 之间的整数`);
+    }
+    return num;
+  }
+
+  function readNumberField(input, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+    const raw = input.value.trim();
+    if (!raw) return undefined;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < min || num > max) {
+      throw new Error(`${label}必须是 ${min}–${max} 之间的数字`);
+    }
+    return num;
+  }
+
+  function buildConfigPatch() {
+    const patch = {
+      embedding: {
+        enabled: embEnabledInput.checked,
+        base_url: embBaseUrlInput.value.trim(),
+        protocol: embProtocolInput.value || PROTOCOLS[0].value,
+        model: embModelInput.value.trim(),
+      },
+      rerank: {
+        enabled: rerankEnabledInput.checked,
+        base_url: rerankBaseUrlInput.value.trim(),
+        protocol: rerankProtocolInput.value || PROTOCOLS[0].value,
+        model: rerankModelInput.value.trim(),
+      },
+    };
+
+    const triggerRounds = readIntField(cfgTriggerRounds, '触发轮次', {
+      min: TRIGGER_ROUNDS_MIN,
+      max: TRIGGER_ROUNDS_MAX,
+    });
+    if (triggerRounds !== undefined) patch.trigger_rounds = triggerRounds;
+    const topK = readIntField(cfgTopK, '召回条数', { min: TOP_K_MIN, max: TOP_K_MAX });
+    if (topK !== undefined) patch.top_k = topK;
+    // 候选倍数是**整数倍**（config.ts 的 readIntStrict），不能传小数
+    const multiplier = readIntField(cfgCandidateMultiplier, '候选倍数', {
+      min: CANDIDATE_MULTIPLIER_MIN,
+      max: CANDIDATE_MULTIPLIER_MAX,
+    });
+    if (multiplier !== undefined) patch.candidate_multiplier = multiplier;
+    const similarity = readNumberField(cfgMinSimilarity, '最低相似度', { min: 0, max: 1 });
+    if (similarity !== undefined) patch.min_similarity = similarity;
+    const dimension = readIntField(embDimensionInput, '向量维度', { min: 0, max: DIMENSION_MAX });
+    if (dimension !== undefined) patch.embedding.dimension = dimension;
+    const candidates = readIntField(rerankCandidatesInput, '候选数', {
+      min: RERANK_CANDIDATES_MIN,
+      max: RERANK_CANDIDATES_MAX,
+    });
+    if (candidates !== undefined) patch.rerank.candidates = candidates;
+
+    // Key：填了 = 新值；勾了「清除」= null；都没动 = 不出现（保持原 Key）
+    const embKey = embKeyInput.value.trim();
+    if (embKey) patch.embedding.api_key = embKey;
+    else if (embClearKeyInput.checked) patch.embedding.api_key = null;
+    const rerankKey = rerankKeyInput.value.trim();
+    if (rerankKey) patch.rerank.api_key = rerankKey;
+    else if (rerankClearKeyInput.checked) patch.rerank.api_key = null;
+
+    return patch;
+  }
+
+  async function saveConfig() {
+    if (!overview) return;
+    let patch;
+    try {
+      patch = buildConfigPatch();
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : '配置填写有误');
+      toast(err instanceof Error ? err.message : '配置填写有误', { tone: 'warn', title: '还差一点' });
+      return;
+    }
+    configSaveBtn.disabled = true;
+    configSaveBtn.classList.add('is-busy');
+    setConfigError('');
+    try {
+      await updateMemoryConfig(botId, patch);
+      toast('记忆配置已保存', { tone: 'ok', title: '已保存' });
+      configDirty = false;
+      await loadOverview();
+      notifyChanged();
+    } catch (err) {
+      setConfigError(memoryErrorMessage(err));
+      toast(humanError(err), { tone: 'danger', title: '保存失败' });
+    } finally {
+      configSaveBtn.disabled = false;
+      configSaveBtn.classList.remove('is-busy');
+    }
+  }
+
+  function testResultText(data) {
+    const parts = [];
+    const failed = Boolean(data && typeof data === 'object' && data.ok === false);
+    parts.push(failed ? '服务端返回不通过' : '连接正常');
+    if (data?.model) parts.push(`模型 ${data.model}`);
+    const latency = Number(data?.latency_ms);
+    if (Number.isFinite(latency)) parts.push(`耗时 ${Math.round(latency)} ms`);
+    if (data?.dimension !== undefined) parts.push(`维度 ${data.dimension}`);
+    if (failed && typeof data?.error === 'string' && data.error) parts.push(data.error.slice(0, 160));
+    return parts.join(' · ');
+  }
+
+  async function runTest(kind) {
+    const button = kind === 'embedding' ? testEmbeddingBtn : testRerankBtn;
+    const label = kind === 'embedding' ? 'Embedding' : 'Rerank';
+    button.disabled = true;
+    button.classList.add('is-busy');
+    try {
+      const data = kind === 'embedding' ? await testMemoryEmbedding(botId) : await testMemoryRerank(botId);
+      toast(testResultText(data), {
+        tone: data && data.ok === false ? 'warn' : 'ok',
+        title: `${label} 测试`,
+      });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: `${label} 测试失败` });
+    } finally {
+      button.disabled = false;
+      button.classList.remove('is-busy');
+    }
+  }
+
+  function testEmbedding() {
+    return runTest('embedding');
+  }
+
+  function testRerank() {
+    return runTest('rerank');
+  }
+
+  /* ------------------------------ 导入 / 导出 ------------------------------ */
+
+  const exportBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => void doExport() },
+    icon('download', { size: 13 }),
+    '导出 JSON',
+  );
+  const importFileInput = el('input', {
+    type: 'file',
+    accept: 'application/json,.json,text/plain',
+    hidden: true,
+    onChange: () => void readImportFile(),
+  });
+  const pickImportBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => importFileInput.click() },
+    icon('upload', { size: 13 }),
+    '选择文件',
+  );
+  const importFileName = el('span', { class: 'memp-meta', text: '还没有选择文件' });
+  const importBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => void doImport() },
+    icon('cloud-upload', { size: 13 }),
+    '导入',
+  );
+  importBtn.disabled = true;
+  const importResultBox = el('div', { class: 'memp-import-result' });
+  const ioErrorBox = el('p', { class: 'memp-error', hidden: true, role: 'alert' });
+
+  const ioPanel = el(
+    'div',
+    { class: 'memp-tab-panel' },
+    el(
+      'div',
+      { class: 'memp-section' },
+      el('span', { class: 'field__label', text: '导出' }),
+      el('p', {
+        class: 'dialog__hint',
+        text: '导出的是 LivingMemory 格式的 JSON（只含记忆条目，不含配置与端点 Key）；下载到本机，不经过第三方。',
+      }),
+      el('div', { class: 'memp-actions' }, exportBtn),
+    ),
+    el('div', { class: 'memp-sep' }),
+    el(
+      'div',
+      { class: 'memp-section' },
+      el('span', { class: 'field__label', text: '导入' }),
+      el('p', {
+        class: 'dialog__hint',
+        text: '选择一份之前导出的 JSON。导入会「追加」到现有记忆（同内容会被跳过），不会覆盖已有条目。',
+      }),
+      el('div', { class: 'memp-actions' }, pickImportBtn, importFileName, importFileInput, importBtn),
+      ioErrorBox,
+      importResultBox,
+    ),
+  );
+
+  function setIoError(message) {
+    ioErrorBox.hidden = !message;
+    if (message) ioErrorBox.textContent = message;
+  }
+
+  /** 下载纯文本（Blob + <a download>；不需要任何后端或 CDN） */
+  function downloadText(text, filename) {
+    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = el('a', { href: url, download: filename, style: { display: 'none' } });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  function exportFilename() {
+    const now = new Date();
+    const pad = (value) => String(value).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    return `memory-${botId}-${stamp}.json`;
+  }
+
+  async function doExport() {
+    exportBtn.disabled = true;
+    exportBtn.classList.add('is-busy');
+    setIoError('');
+    try {
+      const text = await exportMemories(botId);
+      if (!text || !text.trim()) throw new Error('服务端返回了空文件');
+      downloadText(text, exportFilename());
+      toast('记忆已导出', { tone: 'ok' });
+    } catch (err) {
+      setIoError(memoryErrorMessage(err));
+      toast(humanError(err), { tone: 'danger', title: '导出失败' });
+    } finally {
+      exportBtn.disabled = false;
+      exportBtn.classList.remove('is-busy');
+    }
+  }
+
+  async function readImportFile() {
+    const file = importFileInput.files?.[0];
+    importFileInput.value = '';
+    if (!file) return;
+    setIoError('');
+    importResultBox.replaceChildren();
+    if (file.size > IMPORT_MAX_BYTES) {
+      importFile = { name: '', text: '' };
+      importFileName.textContent = '还没有选择文件';
+      importBtn.disabled = true;
+      setIoError(`文件太大（${fmtBytes(file.size)}），上限 ${fmtBytes(IMPORT_MAX_BYTES)}`);
+      return;
+    }
+    try {
+      const text = await file.text();
+      importFile = { name: file.name || 'memory.json', text };
+      importFileName.textContent = `${importFile.name} · ${fmtBytes(file.size)}`;
+      importBtn.disabled = false;
+    } catch {
+      importFile = { name: '', text: '' };
+      importFileName.textContent = '还没有选择文件';
+      importBtn.disabled = true;
+      setIoError('读取文件失败，请重试');
+    }
+  }
+
+  function renderImportResult(result) {
+    const imported = Number(result?.imported ?? 0);
+    const skipped = Number(result?.skipped ?? 0);
+    const errors = Array.isArray(result?.errors) ? result.errors : [];
+    const children = [
+      el('p', {
+        class: 'dialog__hint',
+        text: `导入完成：新增 ${fmtNum(imported)} 条，跳过 ${fmtNum(skipped)} 条${
+          errors.length > 0 ? `，失败 ${fmtNum(errors.length)} 条` : ''
+        }`,
+      }),
+    ];
+    if (errors.length > 0) {
+      const listEl = el('ul', { class: 'memp-errors' });
+      for (const item of errors.slice(0, 20)) {
+        const index = Number(item?.index);
+        const where = Number.isFinite(index) ? `第 ${index + 1} 条：` : '';
+        const message = typeof item?.error === 'string' ? item.error : '未知错误';
+        listEl.append(el('li', { text: `${where}${message}` }));
+      }
+      children.push(listEl);
+      if (errors.length > 20) {
+        children.push(el('p', { class: 'memp-meta', text: `只显示前 20 条错误（共 ${fmtNum(errors.length)} 条）。` }));
+      }
+    }
+    importResultBox.replaceChildren(...children);
+  }
+
+  async function doImport() {
+    if (importBusy) return;
+    if (!importFile.text) {
+      setIoError('先选择一份 JSON 文件');
+      return;
+    }
+    importBusy = true;
+    importBtn.disabled = true;
+    importBtn.classList.add('is-busy');
+    setIoError('');
+    try {
+      const result = await importMemories(botId, importFile.text);
+      renderImportResult(result);
+      const imported = Number(result?.imported ?? 0);
+      toast(imported > 0 ? `已导入 ${fmtNum(imported)} 条记忆` : '文件里没有可导入的新记忆', {
+        tone: imported > 0 ? 'ok' : 'warn',
+      });
+      importFile = { name: '', text: '' };
+      importFileName.textContent = '还没有选择文件';
+      await Promise.all([loadList(), loadOverview()]);
+      notifyChanged();
+    } catch (err) {
+      setIoError(memoryErrorMessage(err));
+      toast(humanError(err), { tone: 'danger', title: '导入失败' });
+    } finally {
+      importBusy = false;
+      importBtn.disabled = !importFile.text;
+      importBtn.classList.remove('is-busy');
+    }
+  }
+
+  /* -------------------------------- 组装 -------------------------------- */
+
+  addTab('overview', '概览', overviewPanel);
+  addTab('list', '列表', listPanel);
+  addTab('config', '配置', configPanel);
+  addTab('io', '导入 / 导出', ioPanel);
+
+  const { panel, close } = openDialog({
+    title: `记忆 · ${bot.name}`,
+    desc:
+      '服务端只保存从对话里提炼出的要点（不保存原始聊天记录）。这里可以查看、增删这些要点，' +
+      '并配置检索方式与向量 / 重排服务。',
+    body: [tabBar, ...panels.values()],
+    cancelText: '关闭',
+    confirmText: '完成',
+    onSubmit: () => {
+      /* 「完成」只负责关闭面板；所有修改都由分区里的按钮即时保存 */
+    },
+  });
+  // 记忆面板比普通对话框宽（列表 + 两列表单）
+  panel.classList.add('memp-dialog');
+
+  renderOverview();
+  renderList();
+  renderConfig();
+  void loadOverview();
+
+  return { close, panel };
+}

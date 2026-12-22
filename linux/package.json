@@ -1,0 +1,80 @@
+{
+  "name": "qiniao-desktop",
+  "version": "1.0.9",
+  "private": true,
+  "description": "栖鸟（Ephemeral）Linux 桌面客户端",
+  "main": "src/main/index.js",
+  "author": "QiNiao",
+  "license": "UNLICENSED",
+  "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "smoke": "electron . --smoke-test",
+    "smoke:bridge": "electron . --test-bridge-window",
+    "predist:linux": "node ../../scripts/prepare-client-assets.mjs",
+    "dist:linux": "node scripts/build-linux.cjs"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.qiniao.ephemeral.desktop",
+    "productName": "栖鸟",
+    "copyright": "Copyright © 2026 QiNiao",
+    "asar": true,
+    "compression": "normal",
+    "npmRebuild": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!**/*.map",
+      "!test/**/*",
+      "!scripts/**/*",
+      "!README.md"
+    ],
+    "extraResources": [
+      {
+        "from": "assets",
+        "to": "assets",
+        "filter": [
+          "**/*",
+          "!cf-nodes-offline.txt"
+        ]
+      }
+    ],
+    "linux": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Network;Chat;InstantMessaging",
+      "synopsis": "栖鸟（Ephemeral）聊天客户端",
+      "icon": "assets/icon.png",
+      "executableName": "qiniao-bin",
+      "maintainer": "QiNiao <qiniao@local>",
+      "electronLanguages": [
+        "zh-CN",
+        "zh-TW",
+        "en-US"
+      ],
+      "desktop": {
+        "entry": {
+          "Name": "栖鸟",
+          "Comment": "栖鸟（Ephemeral）聊天客户端",
+          "Categories": "Network;Chat;InstantMessaging;",
+          "StartupWMClass": "qiniao",
+          "Terminal": "false"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,690 @@
+/**
+ * 应用外壳：左侧图标栏 + 会话列表栏。跨路由常驻，只在登录/退出时挂载与销毁。
+ * 主区域（main.main-view）由路由切换，保证切页时侧栏不闪、不丢滚动位置。
+ */
+
+import { debounce, el } from './dom.js';
+import { icon } from './icons.js';
+import { store, connectionLabel, peerList } from './store.js';
+import { createSessionList } from './components/session-list.js';
+import { openPresenceMenu } from './components/presence-menu.js';
+import { avatar } from './components/avatar.js';
+import { customStatusText, presenceBadge, presenceDot, stateLabel } from './presence.js';
+import { toggleTheme } from './theme.js';
+import { navigate } from './router.js';
+import { groupConvKey } from './conversation.js';
+import { openPeer, setPresence, setSearch, softRefresh, addPeer } from './actions.js';
+import { api, avatarUrl, getToken, humanError } from './api.js';
+import { toast } from './toast.js';
+import { openSearch, initSearch, closeSearch } from './components/search-overlay.js';
+import { initFriendPanel, openFriendManager, refreshFriendBadges, closeFriendManager } from './components/friend-panel.js';
+import { openSpace, closeSpace } from './components/space.js';
+
+/** 已载入外壳的浮层同步清理；主入口在退出/错误态调用，不产生新的模块请求。 */
+export function closeShellOverlays() {
+  closeFriendManager();
+  closeSpace();
+  closeSearch();
+}
+
+/**
+ * 聊天视图按需加载（v42）。
+ *
+ * 「新建会话 / 新建群」只出现在按钮和空态里，为此在首屏背着整个聊天视图
+ * （chat.js + 群面板 + 群对话框约 78 KB）不划算。这里只在真正点击时才 import，
+ * 模块 URL 服务端带版本，浏览器按 URL 缓存，第二次点不会重新下载。
+ */
+function withChatView(run) {
+  void import('./views/chat.js').then(run, (err) => {
+    console.error('[shell] chat view failed to load', err);
+    toast('界面加载失败，刷新一下页面再试', { tone: 'danger' });
+  });
+}
+
+export function mountShell(appEl) {
+  appEl.className = 'app';
+  appEl.hidden = false;
+  appEl.dataset.drawer = 'closed';
+  appEl.replaceChildren();
+
+  const unsubscribers = [];
+  const ownId = store.state.session?.user?.id ?? '';
+  const ownName = store.state.session?.user?.username ?? '我';
+
+  /* --------------------------------- 图标栏 -------------------------------- */
+
+  /**
+   * v78：栖鸟图标现在是**会话列表的入口**（而不是「回到当前会话」）。
+   *
+   * 手机端会话页会隐藏底部 dock（≤640 竖屏）或把图标栏收成只剩这一个栖鸟图标
+   * （横屏），所以它必须能把用户带回 /chat 的会话列表；否则「有进没退」。
+   * 桌面端 /chat 仍会自动打开最近一条会话（见 main.js），行为不受影响。
+   */
+  const brand = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__brand',
+      title: '栖鸟 · 会话列表',
+      'aria-label': '返回会话列表',
+      onClick: () => {
+        closeDrawer();
+        navigate('/chat');
+      },
+    },
+    icon('leaf', { size: 22 }),
+  );
+
+  const navChat = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn',
+      title: '会话',
+      'aria-label': '会话',
+      onClick: () => {
+        closeDrawer();
+        navigate('/chat');
+      },
+    },
+    icon('message-square', { size: 19 }),
+  );
+
+  const navSettings = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn',
+      title: '设置',
+      'aria-label': '设置',
+      onClick: () => {
+        closeDrawer();
+        navigate('/settings');
+      },
+    },
+    icon('settings', { size: 19 }),
+  );
+
+  const friendBadge = el('span', {
+    class: 'rail__badge',
+    hidden: true,
+    text: '0',
+    dataset: { friendBadge: '' },
+  });
+  const navFriends = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn',
+      title: '好友与申请',
+      'aria-label': '好友与申请',
+      dataset: { friendEntry: '' },
+      onClick: () => {
+        closeDrawer();
+        openFriendManager('friends');
+      },
+    },
+    icon('users', { size: 19 }),
+    friendBadge,
+  );
+
+  const navSpace = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn',
+      title: '动态',
+      'aria-label': '动态',
+      onClick: () => {
+        closeDrawer();
+        openSpace();
+      },
+    },
+    icon('sparkles', { size: 19 }),
+  );
+
+  const navSearch = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn',
+      title: '聚合搜索（Ctrl+K）',
+      'aria-label': '聚合搜索',
+      onClick: () => {
+        closeDrawer();
+        openSearch();
+      },
+    },
+    icon('search', { size: 19 }),
+  );
+
+  const navBots = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn',
+      title: 'Bot 管理',
+      'aria-label': 'Bot 管理',
+      onClick: () => {
+        closeDrawer();
+        navigate('/bots');
+      },
+    },
+    icon('bot', { size: 19 }),
+  );
+
+  /**
+   * 平台管理入口：只有管理员 / 根管理员可见。
+   * 普通用户即使手动访问 /admin，也会被服务端 403 拦住（前端只显示无权限提示）。
+   */
+  const role = store.state.session?.user?.role ?? 'user';
+  const canAdmin = role === 'admin' || role === 'root';
+  const navAdmin = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn rail__btn--admin',
+      title: role === 'root' ? '平台管理（根管理员）' : '平台管理（管理员）',
+      'aria-label': '平台管理',
+      // 手机端底栏放 7 个入口就会挤（360px 下每个不到 36px）：
+      // ≤430px 时这一格由 layout.css 收进「设置 → 平台管理」，桌面竖栏不受影响。
+      dataset: { adminEntry: '' },
+      onClick: () => {
+        closeDrawer();
+        navigate('/admin');
+      },
+    },
+    icon(role === 'root' ? 'crown' : 'shield', { size: 19 }),
+  );
+
+  const themeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'rail__btn',
+      'data-theme-toggle': '',
+      title: '切换深色 / 浅色',
+      'aria-label': '切换深色或浅色主题',
+      onClick: (event) => toggleTheme(event),
+    },
+    icon('moon', { size: 18 }),
+  );
+
+  const selfBtn = el('button', {
+    type: 'button',
+    class: 'rail__me',
+    'aria-haspopup': 'dialog',
+    'aria-expanded': 'false',
+    dataset: { selfAvatar: '' },
+    onClick: () => {
+      selfBtn.setAttribute('aria-expanded', 'true');
+      openPresenceMenu({
+        anchor: selfBtn,
+        name: ownName,
+        own: store.state.ownPresence,
+        onChange: (patch) => setPresence(patch),
+        onClose: () => selfBtn.setAttribute('aria-expanded', 'false'),
+      });
+    },
+  });
+
+  const rail = el(
+    'aside',
+    { class: 'rail', 'aria-label': '主导航' },
+    brand,
+    el('nav', { class: 'rail__nav' }, navChat, navFriends, navSpace, navSearch, navSettings, navBots, ...(canAdmin ? [navAdmin] : [])),
+    el('div', { class: 'rail__spacer' }),
+    el('div', { class: 'rail__bottom' }, themeBtn, selfBtn),
+  );
+
+  /**
+   * 左下角「我」的头像。
+   *
+   * v28 修复：这里以前只传 name/seed，**永远画渐变文字头像** —— 用户在设置页传了图，
+   * 会话列表、消息气泡、搜索、群成员都换成了图片，只有左下角还是那个字。
+   * 头像地址的唯一来源是 `api.avatarUrl(kind, id, version)`（与 settings.js /
+   * group-panel.js / chat.js 同一套）；版本号取 session.user.avatar_updated_at，
+   * 上传成功时 actions.js 会 emit('identity')，下面的订阅负责立刻重绘（不刷新页面）。
+   */
+  function renderSelf() {
+    const own = store.state.ownPresence;
+    const custom = customStatusText(own);
+    const user = store.state.session?.user ?? {};
+    const name = String(user.username ?? ownName ?? '我');
+    const id = String(user.id ?? ownId ?? '');
+    const version = user.avatar_updated_at;
+    selfBtn.replaceChildren(
+      avatar({
+        name,
+        seed: id || name,
+        size: 'self',
+        // 没有 avatar_updated_at = 这个账号没传过头像：不发请求，直接用渐变回退
+        ...(id && version ? { src: avatarUrl('user', id, version) } : {}),
+      }),
+      presenceBadge(own.state),
+    );
+    selfBtn.title = `${name} · ${stateLabel(own.state)}${custom ? ` · ${custom}` : ''}\n点击切换状态`;
+    selfBtn.setAttribute(
+      'aria-label',
+      `我的状态：${stateLabel(own.state)}。点击切换状态`,
+    );
+  }
+
+  function renderThemeIcon() {
+    const dark = document.documentElement.getAttribute('data-theme') !== 'light';
+    themeBtn.replaceChildren(icon(dark ? 'sun' : 'moon', { size: 18 }));
+    themeBtn.title = dark ? '切换到浅色' : '切换到深色';
+  }
+
+  /* -------------------------------- 会话列表 ------------------------------- */
+
+  const countBadge = el('span', { class: 'sidebar__count', text: '0' });
+
+  const newBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '添加好友',
+      'aria-label': '添加好友',
+      onClick: () => withChatView((view) => view.openNewPeer()),
+    },
+    icon('user-plus', { size: 17 }),
+  );
+
+  // 群聊入口与「添加好友」并列：会话列表/侧栏都能开，图标用 users 保持一致语义
+  const newGroupBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '新建群聊',
+      'aria-label': '新建群聊',
+      onClick: () => withChatView((view) => view.openNewGroup()),
+    },
+    icon('users', { size: 17 }),
+  );
+
+  const refreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '软刷新（重连 + 补拉，不重载页面）',
+      'aria-label': '软刷新',
+      onClick: () => softRefresh(),
+    },
+    icon('refresh-cw', { size: 16 }),
+  );
+
+  const searchInput = el('input', {
+    class: 'input',
+    type: 'search',
+    placeholder: '搜索会话或 ID',
+    'aria-label': '搜索会话',
+    autocomplete: 'off',
+    onInput: debounce((event) => setSearch(event.target.value), 110),
+    onKeydown: (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        openSearch(String(event.currentTarget.value ?? ''));
+      }
+    },
+  });
+
+  const sessions = createSessionList({
+    onOpen: (id) => {
+      closeDrawer();
+      openPeer(id);
+    },
+    // 空列表里的按钮走「添加好友」，不再允许用 ID 直接开会话
+    onNew: () => withChatView((view) => view.openNewPeer()),
+  });
+
+  const closeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon sidebar__close',
+      title: '关闭会话列表',
+      'aria-label': '关闭会话列表',
+      onClick: () => closeDrawer(),
+    },
+    icon('x', { size: 18 }),
+  );
+
+  const footDot = presenceDot('offline', { className: 'foot-dot' });
+  const footText = el('span', { class: 'sidebar__foot-text', text: '未连接' });
+
+  const sidebar = el(
+    'aside',
+    { class: 'sidebar', 'aria-label': '会话列表' },
+    el(
+      'div',
+      { class: 'sidebar__head' },
+      closeBtn,
+      el('div', { class: 'sidebar__title' }, '会话', countBadge),
+      el('div', { class: 'sidebar__actions' }, refreshBtn, newGroupBtn, newBtn),
+    ),
+    el(
+      'div',
+      { class: 'sidebar__search' },
+      el('div', { class: 'search' }, icon('search', { size: 15 }), searchInput),
+    ),
+    sessions.element,
+    el(
+      'div',
+      { class: 'sidebar__foot' },
+      footDot,
+      footText,
+      el('span', { class: 'sidebar__foot-hint', text: '本地保存' }),
+    ),
+  );
+
+  const main = el('main', { class: 'main-view', id: 'main-view' });
+
+  const scrim = el('div', {
+    class: 'scrim',
+    'aria-hidden': 'true',
+    onClick: () => closeDrawer(),
+  });
+
+  appEl.append(scrim, rail, sidebar, main);
+
+  /* --------------------------------- 状态同步 ------------------------------ */
+
+  function renderNav() {
+    const name = store.state.route?.name;
+    // 媒体缓存页（/settings/media-cache）是设置页的子页：高亮仍归「设置」
+    const inSettings = name === 'settings' || name === 'mediaCache';
+    navChat.classList.toggle('is-active', name === 'chat');
+    navSettings.classList.toggle('is-active', inSettings);
+    navBots.classList.toggle('is-active', name === 'bots');
+    if (canAdmin) navAdmin.classList.toggle('is-active', name === 'admin');
+    navChat.setAttribute('aria-current', name === 'chat' ? 'page' : 'false');
+    navSettings.setAttribute('aria-current', inSettings ? 'page' : 'false');
+    navBots.setAttribute('aria-current', name === 'bots' ? 'page' : 'false');
+    if (canAdmin) navAdmin.setAttribute('aria-current', name === 'admin' ? 'page' : 'false');
+  }
+
+  /**
+   * v78 / v80：手机端「会话列表页 ⇄ 会话页」两级导航的页面态。
+   *
+   * 为什么不把「列表 / 会话」只做在 chat.js 里：底部 dock、左侧图标栏、会话列表栏
+   * 都挂在 shell 上，要按页面态整块显示/隐藏（layout.css 的竖屏段），
+   * 用一个属性表达「现在是在会话里，还是在列表里」最不容易和视图状态打架。
+   *
+   * - /chat（没有 peer）：`list` —— 竖屏是整页会话列表；横屏是三栏里的列表栏；
+   * - /chat/<id>、/chat/group/<id>、公告会话：`conversation`；
+   * - 会话内能打开的页面（用户主页 /user/:id、会话设置 /chat/:id/settings）：`detail`，
+   *   手机竖屏也不显示底部那一排（用户反馈：这些页面是从会话里点进去的，底栏同样太挤）；
+   * - 其它路由（设置 / Bot / 动态…）没有这个属性，维持原来的「高亮 + 主区域」。
+   *
+   * v80：这些显隐只在竖屏生效；横屏 CSS 不隐藏任何侧边（见 layout.css v80 段）。
+   */
+  function renderChatPage() {
+    const route = store.state.route;
+    if (route?.name === 'chat') {
+      appEl.dataset.chatPage = route.params?.peerId ? 'conversation' : 'list';
+      return;
+    }
+    if (route?.name === 'chatSettings' || route?.name === 'user') {
+      appEl.dataset.chatPage = 'detail';
+      return;
+    }
+    appEl.removeAttribute('data-chat-page');
+  }
+
+  function renderFoot() {
+    const state = store.state.connection;
+    footDot.dataset.state = state === 'online' ? 'online' : 'offline';
+    footText.textContent =
+      state === 'online' ? connectionLabel(state) : connectionLabel(state);
+    footText.dataset.state = state;
+  }
+
+  function renderCount() {
+    countBadge.textContent = String(peerList().length);
+  }
+
+  renderSelf();
+  renderThemeIcon();
+  renderChatPage();
+  renderNav();
+  renderFoot();
+  renderCount();
+
+  unsubscribers.push(
+    store.subscribe((topic) => {
+      if (topic === 'ownPresence') renderSelf();
+      // 头像上传/移除（actions.js 的 uploadMyAvatar/removeMyAvatar 都会 emit）
+      if (topic === 'identity') renderSelf();
+      if (topic === 'theme') renderThemeIcon();
+      if (topic === 'peers' || topic === 'messages') renderCount();
+      if (topic === 'connection') renderFoot();
+      if (topic === 'route') {
+        renderChatPage();
+        renderNav();
+      }
+    }),
+  );
+
+  /* --------------------------------- 抽屉 --------------------------------- */
+
+  function openDrawer() {
+    appEl.dataset.drawer = 'open';
+    document.body.classList.add('drawer-open');
+    // 触屏设备上不要抢焦点：一拉抽屉就弹软键盘会把列表挤掉一半
+    if (window.matchMedia('(pointer: fine)').matches) {
+      searchInput.focus?.({ preventScroll: true });
+    }
+  }
+
+  function closeDrawer() {
+    appEl.dataset.drawer = 'closed';
+    document.body.classList.remove('drawer-open');
+  }
+
+  function onKeydown(event) {
+    // 聚合搜索：Ctrl/Cmd+K 或“/”（输入框里不触发）
+    const typing =
+      event.target instanceof Element &&
+      (event.target.closest('input, textarea, select, [contenteditable="true"]') !== null);
+    if (!typing && ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k')) {
+      event.preventDefault();
+      openSearch();
+      return;
+    }
+    if (!typing && event.key === '/' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      openSearch();
+      return;
+    }
+    if (event.key === 'Escape' && appEl.dataset.drawer === 'open') {
+      closeDrawer();
+    }
+  }
+  document.addEventListener('keydown', onKeydown);
+
+  /* -------------------------- 搜索 / 好友 / 动态接线 ------------------------- */
+
+  async function openUserResult(item) {
+    const token = getToken();
+    if (!token || !item?.id) return;
+    try {
+      const data = await api.userProfile(token, item.id);
+      const user = data?.user;
+      if (!user) return;
+
+      // 已经是好友：直接进会话（会话列表里也已经有它）
+      if (user.is_friend) {
+        await addPeer({
+          id: user.id,
+          name: user.name,
+          kind: user.kind === 'bot' ? 'bot' : 'user',
+          avatarUpdatedAt: Number(user.avatar_updated_at) || 0,
+          friend: true,
+        });
+        return;
+      }
+
+      // v13：不再允许「用 ID 直接开会话」——非好友一律走好友申请
+      if (user.kind === 'bot' && user.can_add_friend === false) {
+        toast('这个 Bot 不接受好友申请（主人已关闭）', { tone: 'warn', title: 'Bot' });
+        return;
+      }
+      const isBot = user.kind === 'bot';
+      const policy = user.friend_policy;
+      const ask = isBot
+        ? policy === 'auto'
+          ? `添加 Bot「${user.name}」？主人设置为自动通过，会立刻成为好友。`
+          : `向 Bot「${user.name}」的主人发送好友申请？批准后会话才会出现。`
+        : `向「${user.name}」发送好友申请？对方同意后会话才会出现。`;
+      if (!window.confirm(ask)) return;
+
+      const result = await api.sendFriendRequest(token, { userId: user.id });
+      if (result?.auto_accepted === true && result.friend?.id) {
+        await addPeer({
+          id: result.friend.id,
+          name: result.friend.name,
+          kind: result.friend.kind === 'bot' ? 'bot' : 'user',
+          avatarUpdatedAt: Number(result.friend.avatar_updated_at) || 0,
+          friend: true,
+        });
+        toast(`${user.name} 已添加`, { tone: 'ok', title: '好友' });
+      } else {
+        toast('好友申请已发送，等对方处理', { tone: 'ok', title: '好友' });
+      }
+      void refreshFriendBadges();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger' });
+    }
+  }
+
+  async function openGroupResult(item) {
+    const token = getToken();
+    if (!token || !item?.id) return;
+    try {
+      const data = await api.listGroups(token);
+      const mine = (data?.groups ?? []).find((group) => group.id === item.id);
+      if (mine) {
+        // 搜索结果里是服务端口径的群号；会话键要带 group: 前缀
+        openPeer(groupConvKey(item.id));
+        return;
+      }
+      const reason = window.prompt(
+        `申请加入「${item.name}」\n请填写申请理由（2–200 字）`,
+        '',
+      );
+      if (reason === null) return;
+      const trimmed = reason.trim();
+      if (trimmed.length < 2) {
+        toast('申请理由太短', { tone: 'warn' });
+        return;
+      }
+      const result = await api.requestJoinGroup(token, item.id, trimmed);
+      if (result?.joined) {
+        toast('已加入群聊', { tone: 'ok' });
+        await softRefresh();
+      } else {
+        toast('申请已提交，等待管理员审核', { tone: 'info' });
+      }
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger' });
+    }
+  }
+
+  initSearch({
+    onOpenUser: openUserResult,
+    onOpenGroup: openGroupResult,
+    onOpenMessage: (item) => {
+      if (item?.peerId) openPeer(item.peerId);
+    },
+  });
+  initFriendPanel({
+    onOpenPeer: (friend) => {
+      if (!friend?.id) return;
+      if (store.state.peers.has(friend.id)) {
+        openPeer(friend.id);
+        return;
+      }
+      void addPeer({
+        id: friend.id,
+        name: friend.name,
+        kind: friend.kind === 'bot' ? 'bot' : 'user',
+        avatarUpdatedAt: Number(friend.avatar_updated_at) || 0,
+        friend: true,
+      }).catch((err) => toast(humanError(err), { tone: 'danger' }));
+    },
+  });
+  void refreshFriendBadges();
+  const onFriendEvent = () => void refreshFriendBadges();
+  window.addEventListener('eim:friend-request', onFriendEvent);
+  window.addEventListener('eim:friend-updated', onFriendEvent);
+
+  /* ---------------------- 好友二维码链接（#add=<token>） --------------------- */
+
+  /**
+   * 扫码/点链接进来时地址栏会带 `#add=<token>`。
+   * 旧版本只认得「在好友面板里粘贴链接」，直接点链接进站是没反应的。
+   * 这里在挂载时与 hash 变化时各处理一次，处理完立刻把 hash 清掉（避免刷新重复申请）。
+   */
+  async function handleAddHash() {
+    const match = /^#add=(.+)$/.exec(window.location.hash || '');
+    if (!match?.[1]) return;
+    const qrToken = decodeURIComponent(match[1]).trim();
+    if (!qrToken) return;
+    history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+
+    const token = getToken();
+    if (!token) return;
+    try {
+      const result = await api.sendFriendRequest(token, {
+        qrToken,
+        message: '通过二维码添加',
+      });
+      if (result?.auto_accepted === true && result.friend?.id) {
+        await addPeer({
+          id: result.friend.id,
+          name: result.friend.name,
+          kind: result.friend.kind === 'bot' ? 'bot' : 'user',
+          avatarUpdatedAt: Number(result.friend.avatar_updated_at) || 0,
+          friend: true,
+        });
+        toast('已通过二维码成为好友', { tone: 'ok', title: '好友' });
+      } else {
+        toast('好友申请已发送（来自二维码），等对方处理', { tone: 'ok', title: '好友' });
+      }
+      void refreshFriendBadges();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '好友' });
+    }
+  }
+  const onHashChange = () => void handleAddHash();
+  window.addEventListener('hashchange', onHashChange);
+  void handleAddHash();
+
+  // 从窄屏转回桌面时自动收起抽屉，避免遮罩残留
+  const wideQuery = window.matchMedia('(min-width: 861px)');
+  const onWideChange = (event) => {
+    if (event.matches) closeDrawer();
+  };
+  wideQuery.addEventListener('change', onWideChange);
+
+  return {
+    main,
+    openDrawer,
+    closeDrawer,
+    destroy() {
+      document.removeEventListener('keydown', onKeydown);
+      window.removeEventListener('eim:friend-request', onFriendEvent);
+      window.removeEventListener('eim:friend-updated', onFriendEvent);
+      window.removeEventListener('hashchange', onHashChange);
+      wideQuery.removeEventListener('change', onWideChange);
+      for (const off of unsubscribers) off();
+      sessions.destroy();
+      document.body.classList.remove('drawer-open');
+      appEl.replaceChildren();
+    },
+  };
+}

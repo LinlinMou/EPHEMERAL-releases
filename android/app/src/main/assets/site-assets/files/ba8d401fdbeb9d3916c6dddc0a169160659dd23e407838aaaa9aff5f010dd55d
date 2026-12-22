@@ -1,0 +1,977 @@
+/**
+ * 管理面板「功能建议」分区（v56）。
+ *
+ * 分区契约（由 public/assets/js/views/admin.js 动态 import 后读取）：
+ *   export default { id, title, order, mount(container), unmount?() }
+ *
+ * 数据来源（src/suggestions/routes.ts）：
+ *   GET    /api/admin/suggestions?status=&vote=&q=&limit=&offset=
+ *          → { items, total, next_offset, config: { vote_target, vote_batch, vote_yes_pct } }
+ *   GET    /api/admin/suggestions/:id     全量 { report, status, vote, expires_at }（v68：report.attachments 带 url）
+ *   GET    /api/admin/suggestions/:id/attachments/:file  附件（JWT；图片内联、其余强制下载）
+ *   PATCH  /api/admin/suggestions/:id     { status: accepted|rejected, note? }（人工改判）
+ *   POST   /api/admin/suggestions/:id/vote 重新评审（入队 + 立刻 202，不同步等 LLM）
+ *   DELETE /api/admin/suggestions/:id     丢弃（二次确认，用户侧立刻 404）
+ *
+ * 实现约束（照 admin-bugs.js）：
+ *   1) **不写内联样式**：类名都在 admin.css 的 `.admin-sug*` 段；列表/卡片复用 admin__* 语言。
+ *   2) 「重新评审」必须按 202 + 轮询：LLM 可能要十几秒，同步等只会让管理员对着按钮转圈。
+ *   3) 详情里的每一票都要能看清「为什么 429 之后转串行」：显示 vote.mode 与 switched_at。
+ *   4) 分区切走（unmount）要停掉自动重读定时器、清空详情里的 DOM。
+ */
+
+import { ApiError, getToken, humanError } from '../api.js';
+import { openConfirmDialog, openDialog } from '../components/dialog.js';
+import { createPager, DEFAULT_PAGE_SIZE, pageCountOf } from '../components/pager.js';
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+
+const STATUS_TEXT = {
+  pending: '评估中',
+  accepted: '已收录',
+  rejected: '未收录',
+};
+
+const STATUS_TONE = {
+  pending: undefined,
+  accepted: 'ok',
+  rejected: 'danger',
+};
+
+const VOTE_TEXT = {
+  pending: '评审中',
+  accepted: '已收录',
+  rejected: '未收录',
+  failed: '评审失败',
+  unconfigured: '未配置模型',
+};
+
+/** 单票/整轮错误码的人话（与 service.ts 的 ERROR_LABELS 同一口径） */
+const ERROR_TEXT = {
+  rate_limited: '上游限流（429）',
+  timeout: '上游超时',
+  network: '网络不可达',
+  gateway: '上游网关错误',
+  upstream: '上游接口报错',
+  config: '站点 LLM 配置问题',
+  protocol: '上游返回非 JSON',
+  invalid_response: '模型输出格式不合规',
+  unknown: '未知错误',
+  all_votes_failed: '全部票失败',
+  llm_not_configured: '站点未配置模型',
+};
+
+function errorText(code) {
+  if (!code) return 'unknown';
+  return ERROR_TEXT[code] ?? String(code);
+}
+
+const FILTER_STATUS = [
+  ['', '全部状态'],
+  ['pending', '评估中'],
+  ['accepted', '已收录'],
+  ['rejected', '未收录'],
+];
+
+const FILTER_VOTE = [
+  ['', '全部评审状态'],
+  ['pending', '评审中'],
+  ['failed', '评审失败'],
+  ['unconfigured', '未配置 LLM'],
+];
+
+/* ------------------------------- 请求封装 ------------------------------- */
+
+/** 管理端请求：401/403 换成中文口径（照 admin-bugs.js） */
+async function adminRequest(path, { method = 'GET', body } = {}) {
+  const token = getToken();
+  if (!token) {
+    throw new ApiError({ status: 401, code: 'unauthorized', message: '登录已过期，请重新登录' });
+  }
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new ApiError({ code: 'network', message: '无法连接服务器，请检查网络或服务是否已启动' });
+  }
+
+  const data = await res.json().catch(() => null);
+  if (res.ok) return data;
+  if (res.status === 403) {
+    throw new ApiError({ status: 403, code: 'admin_required', message: '需要管理员权限' });
+  }
+  throw new ApiError({
+    status: res.status,
+    code: data?.error ?? `http_${res.status}`,
+    message: data?.message ?? `请求失败（${res.status}）`,
+    field: data?.details?.field ?? '',
+    details: data?.details ?? null,
+  });
+}
+
+/* --------------------------------- 工具 --------------------------------- */
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  const date = new Date(Number(ts));
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function fmtRemain(expiresAt) {
+  if (!expiresAt) return '';
+  const left = Number(expiresAt) - Date.now();
+  if (left <= 0) return '已到期';
+  const days = Math.floor(left / 86400000);
+  const hours = Math.floor((left % 86400000) / 3600000);
+  return days > 0 ? `还剩 ${days} 天 ${hours} 小时` : `还剩 ${hours} 小时`;
+}
+
+function shortId(id) {
+  return String(id ?? '').slice(0, 8);
+}
+
+/** 附件体积（v68）：与用户侧/管理端 Bug 反馈同一口径 */
+function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value <= 0) return '0 B';
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function tag(text, tone) {
+  return el('span', { class: 'admin__tag', ...(tone ? { dataset: { tone } } : {}), text });
+}
+
+/** 票数：失败时写明错误分类（管理员要一眼看出「不是没跑，是跑挂了」） */
+function voteText(vote) {
+  if (!vote) return '票数 —';
+  if (vote.state === 'failed') return `失败：${errorText(vote.error)}（${vote.error || 'unknown'}）`;
+  if (vote.state === 'unconfigured') return '未评审（站点未配置 LLM）';
+  if (vote.state === 'pending') return '评审中…';
+  return `票数 ${vote.yes}/${vote.total}`;
+}
+
+/* --------------------------------- 分区 --------------------------------- */
+
+const suggestionSection = {
+  id: 'suggestions',
+  title: '功能建议',
+  // order 55：紧跟在「Bug 反馈」（50）之后、客户端下载（60）之前 ——
+  // 两个都是「用户提交、模型判断」的队列，排一起管理员一眼能扫完（v56）
+  order: 55,
+
+  mount(container) {
+    /* ------------------------------ 模块状态 ------------------------------ */
+
+    let items = [];
+    let total = 0;
+    let page = 1;
+    let pageSize = DEFAULT_PAGE_SIZE;
+    let selectedId = null;
+    let loading = false;
+    /** 列表错误提示（注意别和模块级的 errorText(code) 错误分类翻译重名：会遮蔽它） */
+    let errorMessage = '';
+    let permissionDenied = false;
+    let disposed = false;
+    /** 列表 / 详情请求序号：连点筛选时旧响应不能覆盖新结果 */
+    let listSeq = 0;
+    let detailSeq = 0;
+    /** 列表里还有「评审中」时 3s 自动重读（最多 40 次） */
+    let pendingTimer = null;
+    let pendingRefreshes = 0;
+    const MAX_PENDING_REFRESH = 40;
+    /** 详情当前展示的评审状态：列表轮询发现变了就重画右侧 */
+    let detailVoteState = null;
+    let config = null;
+    /**
+     * 详情里的附件 blob URL（v68）：附件接口要 JWT，图片/下载链接都得先取 blob。
+     * 每次 renderDetail / closeDetail / unmount 统一释放，否则来回点几条会一直吃内存。
+     */
+    const objectUrls = [];
+    function releaseDetailBlobs() {
+      for (const url of objectUrls.splice(0)) URL.revokeObjectURL(url);
+    }
+
+    const filters = { q: '', status: '', vote: '' };
+
+    /* ------------------------------- 结构 ------------------------------- */
+
+    const searchInput = el('input', {
+      class: 'input',
+      type: 'search',
+      name: 'sug-search',
+      placeholder: '搜索标题 / 正文 / 提交人 / id',
+      autocomplete: 'off',
+      'aria-label': '搜索功能建议',
+    });
+
+    const statusSelect = el(
+      'select',
+      { class: 'input admin-sug__select', name: 'sug-status', 'aria-label': '按状态筛选' },
+      ...FILTER_STATUS.map(([value, label]) => el('option', { value, text: label })),
+    );
+
+    const voteSelect = el(
+      'select',
+      { class: 'input admin-sug__select', name: 'sug-vote', 'aria-label': '按评审状态筛选' },
+      ...FILTER_VOTE.map(([value, label]) => el('option', { value, text: label })),
+    );
+
+    const refreshBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--sm', onClick: () => void loadList() },
+      icon('refresh-cw', { size: 14 }),
+      '刷新',
+    );
+
+    const configHint = el('span', { class: 'admin__row-desc', dataset: { sugConfig: '1' }, text: '评审参数加载中…' });
+    const countHint = el('span', { class: 'admin__row-desc', text: '加载中…' });
+    const errorBox = el('div', { class: 'admin__error', hidden: true, role: 'alert' });
+    const listBox = el('div', { class: 'admin-sug__list', dataset: { sugList: '1' } });
+    const detailBox = el('div', { class: 'admin-sug__detail', hidden: true, dataset: { sugDetail: '1' } });
+
+    const pager = createPager({
+      page,
+      pageSize,
+      total,
+      onChange: ({ page: nextPage, pageSize: nextSize }) => {
+        page = nextPage;
+        pageSize = nextSize;
+        listBox.scrollIntoView({ block: 'start' });
+        void loadList();
+      },
+    });
+
+    const filterForm = el(
+      'form',
+      {
+        class: 'admin-sug__filters',
+        onSubmit: (event) => {
+          event.preventDefault();
+          filters.q = searchInput.value.trim();
+          page = 1;
+          void loadList();
+        },
+      },
+      el(
+        'div',
+        { class: 'admin__search' },
+        searchInput,
+        el('button', { type: 'submit', class: 'btn btn--sm' }, icon('search', { size: 14 }), '搜索'),
+      ),
+      el('div', { class: 'admin-sug__filter-row' }, statusSelect, voteSelect, refreshBtn),
+    );
+
+    for (const [select, key] of [
+      [statusSelect, 'status'],
+      [voteSelect, 'vote'],
+    ]) {
+      select.addEventListener('change', () => {
+        filters[key] = select.value;
+        // 筛选条件变了，页码必须回第 1 页：停在第 3 页很可能直接是空页
+        page = 1;
+        void loadList();
+      });
+    }
+
+    const root = el(
+      'section',
+      { class: 'admin__section', dataset: { sug: '1' } },
+      el(
+        'div',
+        { class: 'admin__row' },
+        el(
+          'div',
+          { class: 'admin__row-main' },
+          el('div', { class: 'admin__label', text: '功能建议' }),
+          el('span', {
+            class: 'admin__row-desc',
+            text: '用户提交的功能建议落在 data/suggestions/<id>/，由站点统一 LLM 独立评审多轮后自动给出「收录 / 不收录」；全部票失败或站点未配置模型时保留「评估中」，可在这里一键重新评审。\n\nv68 起用户可附截图 / 日志（最多 5 个、单个 5MB），附件在详情里直接预览或下载；附件只给人看，不参与自动评审。',
+          }),
+          configHint,
+        ),
+        el('div', { class: 'admin__controls' }, countHint),
+      ),
+      filterForm,
+      errorBox,
+      listBox,
+      pager.element,
+      detailBox,
+    );
+
+    container.append(root);
+
+    /* ------------------------------- 渲染 ------------------------------- */
+
+    function renderError() {
+      errorBox.hidden = !errorMessage;
+      if (!errorMessage) {
+        errorBox.replaceChildren();
+        return;
+      }
+      errorBox.replaceChildren(
+        icon(errorMessage === '需要管理员权限' ? 'shield' : 'triangle-alert', { size: 14 }),
+        el('span', { text: errorMessage }),
+      );
+    }
+
+    function renderConfig() {
+      if (!config) return;
+      const target = Number(config.vote_target);
+      const batch = Number(config.vote_batch);
+      const pct = Number(config.vote_yes_pct);
+      configHint.textContent =
+        `当前评审参数：每条建议独立评审 ${Number.isFinite(target) ? target : '?'} 次 · ` +
+        `每批并发 ${Number.isFinite(batch) ? batch : '?'} 个 · ` +
+        `收录阈值 ${Number.isFinite(pct) ? pct : '?'}%（成功票里 yes 占比严格大于才收录，失败票不计入分母）`;
+    }
+
+    function closeDetail() {
+      selectedId = null;
+      detailVoteState = null;
+      detailSeq += 1;
+      releaseDetailBlobs();
+      detailBox.hidden = true;
+      detailBox.replaceChildren();
+      delete detailBox.dataset.sugId;
+      for (const row of listBox.querySelectorAll('.admin-sug__row')) {
+        row.dataset.active = row.dataset.sugId === selectedId ? 'true' : 'false';
+      }
+    }
+
+    function renderList() {
+      listBox.replaceChildren();
+      if (permissionDenied) {
+        listBox.append(el('div', { class: 'admin__empty', text: '需要管理员权限' }));
+        countHint.textContent = '';
+        return;
+      }
+      if (loading && items.length === 0) {
+        listBox.append(el('div', { class: 'admin__empty', text: '正在加载建议…' }));
+        return;
+      }
+      if (items.length === 0) {
+        const hint = filters.q || filters.status || filters.vote
+          ? '没有符合筛选条件的建议'
+          : '还没有人提交功能建议（用户侧入口在 /suggestions）';
+        listBox.append(el('div', { class: 'admin__empty', text: hint }));
+        return;
+      }
+
+      for (const item of items) {
+        const vote = item.vote ?? null;
+        const showVoteTag = vote && vote.state !== item.status;
+        const row = el(
+          'div',
+          {
+            class: 'admin-sug__row',
+            dataset: { sugId: item.id, active: item.id === selectedId ? 'true' : 'false' },
+            tabIndex: 0,
+            role: 'button',
+            'aria-label': `查看建议：${item.title}`,
+            onClick: () => void openDetail(item.id),
+            onKeydown: (event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                void openDetail(item.id);
+              }
+            },
+          },
+          el(
+            'div',
+            { class: 'admin-sug__row-main' },
+            el(
+              'div',
+              { class: 'admin-sug__row-title' },
+              el('span', { class: 'admin-sug__title', text: item.title }),
+              tag(STATUS_TEXT[item.status] ?? item.status, STATUS_TONE[item.status]),
+              showVoteTag ? tag(VOTE_TEXT[vote.state] ?? vote.state, vote.state === 'failed' ? 'danger' : undefined) : null,
+            ),
+            el('div', {
+              class: 'admin-sug__meta',
+              text: [
+                fmtTime(item.created_at),
+                item.user_name ? `提交人 ${item.user_name}` : null,
+                voteText(vote),
+                `id ${shortId(item.id)}`,
+              ]
+                .filter(Boolean)
+                .join(' · '),
+            }),
+          ),
+          el(
+            'div',
+            { class: 'admin-sug__row-side' },
+            // 失败 / 未配置的条目必须能**一键**重评：不必先点开详情
+            vote && (vote.state === 'failed' || vote.state === 'unconfigured')
+              ? el(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn--sm admin-sug__quick-vote',
+                    title: '重新评审这条建议',
+                    onClick: (event) => {
+                      event.stopPropagation();
+                      void requeueVote(item.id);
+                    },
+                  },
+                  icon('sparkles', { size: 13 }),
+                  '重评',
+                )
+              : null,
+            el('span', {
+              class: 'admin-sug__ratio',
+              text: vote && vote.total > 0 ? `${vote.ratio}%` : '—',
+            }),
+          ),
+        );
+        listBox.append(row);
+      }
+      // 「正在加载」时先不排下一轮：loadList 的 finally 里还会 renderList 一次
+      if (!loading) schedulePendingRefresh();
+    }
+
+    function schedulePendingRefresh() {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      if (disposed) return;
+      const hasPending = items.some((item) => item.vote?.state === 'pending');
+      if (!hasPending) {
+        pendingRefreshes = 0;
+        return;
+      }
+      if (pendingRefreshes >= MAX_PENDING_REFRESH) return;
+      pendingRefreshes += 1;
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (!disposed) void loadList();
+      }, 3000);
+    }
+
+    async function loadList() {
+      if (disposed) return;
+      const seq = ++listSeq;
+      loading = true;
+      refreshBtn.disabled = true;
+      errorMessage = '';
+      renderError();
+      renderList();
+      countHint.textContent = '正在加载…';
+      try {
+        const params = new URLSearchParams();
+        if (filters.q) params.set('q', filters.q);
+        if (filters.status) params.set('status', filters.status);
+        if (filters.vote) params.set('vote', filters.vote);
+        params.set('limit', String(pageSize));
+        params.set('offset', String((page - 1) * pageSize));
+        const query = params.toString();
+        const data = await adminRequest(`/api/admin/suggestions?${query}`);
+        if (disposed || seq !== listSeq) return;
+        items = Array.isArray(data?.items) ? data.items : [];
+        total = Number(data?.total ?? items.length);
+        config = data?.config ?? config;
+        permissionDenied = false;
+        errorMessage = '';
+        // 数据被丢弃/过期后在末尾留下空页：夹回最后一页重读
+        if (items.length === 0 && total > 0 && page > 1) {
+          page = pageCountOf(total, pageSize);
+          loading = false;
+          refreshBtn.disabled = false;
+          if (!disposed) void loadList();
+          return;
+        }
+        page = Math.min(page, pageCountOf(total, pageSize));
+        const pendingCount = items.filter((item) => item.vote?.state === 'pending').length;
+        const pages = pageCountOf(total, pageSize);
+        countHint.textContent =
+          total === 0
+            ? '0 条'
+            : `${total} 条 · 第 ${page}/${pages} 页 · 按提交时间倒序${pendingCount > 0 ? ` · ${pendingCount} 条评审中，会自动刷新` : ''}`;
+        renderConfig();
+        pager.setState({ total, page, pageSize });
+        // 详情里那条可能已被丢弃/过期：关掉详情，别留一份过期内容
+        if (selectedId && !items.some((item) => item.id === selectedId)) {
+          closeDetail();
+        }
+      } catch (err) {
+        if (disposed || seq !== listSeq) return;
+        permissionDenied = err?.status === 403;
+        errorMessage = humanError(err);
+        items = [];
+        total = 0;
+        countHint.textContent = '';
+        pager.setState({ total: 0, page: 1, pageSize });
+      } finally {
+        if (seq === listSeq) {
+          loading = false;
+          refreshBtn.disabled = false;
+          if (!disposed) {
+            renderError();
+            renderList();
+            // 选中的详情如果评审状态变了（后台刚评完），右侧也要跟着换掉「评审中」
+            if (selectedId && detailVoteState !== null) {
+              const selected = items.find((item) => item.id === selectedId);
+              if (selected && selected.vote?.state !== detailVoteState) void openDetail(selectedId);
+            }
+          }
+        }
+      }
+    }
+
+    /* ------------------------------- 详情 ------------------------------- */
+
+    function infoRow(label, value, { mono = false } = {}) {
+      return el(
+        'div',
+        { class: 'admin-sug__info' },
+        el('span', { class: 'admin-sug__info-label', text: label }),
+        el('span', { class: `admin-sug__info-value${mono ? ' admin-sug__mono' : ''}`, text: value || '—' }),
+      );
+    }
+
+    function block(label, ...children) {
+      return el(
+        'div',
+        { class: 'admin-sug__block' },
+        el('div', { class: 'admin-sug__block-label', text: label }),
+        ...children,
+      );
+    }
+
+    /** 附件地址要带 JWT：先取 blob，再把同一个 blob URL 给 <img> 与 <a download>（v68） */
+    async function loadAttachmentBlob(url) {
+      const parsedUrl = new URL(String(url ?? ''), location.origin);
+      if (parsedUrl.origin !== location.origin || !parsedUrl.pathname.startsWith('/api/')) {
+        throw new Error('非法的附件地址');
+      }
+      const token = getToken();
+      if (!token) throw new Error('登录已过期');
+      const res = await fetch(parsedUrl.href, {
+        headers: { authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error('附件读取失败');
+      const blobUrl = URL.createObjectURL(await res.blob());
+      objectUrls.push(blobUrl);
+      return blobUrl;
+    }
+
+    /**
+     * 附件清单（v68）：图片给缩略图、其它给文件卡片，全部带「下载」。
+     * 与管理端「Bug 反馈」共用同一套卡片样式（admin.css 里 `.admin-bugs__*` 与 `.admin-sug__*` 同组）。
+     */
+    function renderAttachments(report) {
+      const list = Array.isArray(report.attachments) ? report.attachments : [];
+      if (list.length === 0) return el('div', { class: 'admin__row-desc', text: '用户没有上传附件。' });
+
+      const wrap = el('div', { class: 'admin-sug__attachments' });
+      for (const item of list) {
+        const name = String(item.name || item.file || '附件');
+        const isImage = String(item.mime ?? '').startsWith('image/');
+        const preview = isImage
+          ? el('img', { class: 'admin-sug__thumb-img', alt: name })
+          : el(
+              'div',
+              { class: 'admin-sug__file-chip' },
+              icon('file-text', { size: 26 }),
+              el('span', { text: name, title: name }),
+            );
+        const downloadLink = el('a', {
+          class: 'admin-sug__thumb-download',
+          text: '下载',
+          href: '#',
+          download: name,
+        });
+        const card = el(
+          'div',
+          { class: 'admin-sug__thumb' },
+          preview,
+          el(
+            'div',
+            { class: 'admin-sug__thumb-meta' },
+            el('span', { class: 'admin-sug__mono', text: name }),
+            el('span', { text: ` · ${formatBytes(item.size)} · ` }),
+            downloadLink,
+          ),
+        );
+        wrap.append(card);
+        void loadAttachmentBlob(item.url)
+          .then((blobUrl) => {
+            if (isImage) preview.src = blobUrl;
+            downloadLink.href = blobUrl;
+          })
+          .catch(() => {
+            card.replaceChildren(el('div', { class: 'admin__row-desc', text: `${name}（读取失败）` }));
+          });
+      }
+      return wrap;
+    }
+
+    function renderTimeline(history) {
+      const events = Array.isArray(history) ? history : [];
+      if (events.length === 0) return el('div', { class: 'admin__row-desc', text: '暂无状态记录。' });
+      return el(
+        'ol',
+        { class: 'admin-sug__timeline' },
+        ...events.map((event) =>
+          el(
+            'li',
+            { class: 'admin-sug__timeline-item', dataset: { status: event.status } },
+            el('span', { class: 'admin-sug__timeline-time', text: fmtTime(event.at) }),
+            el(
+              'div',
+              { class: 'admin-sug__timeline-main' },
+              el('span', {
+                class: 'admin-sug__timeline-status',
+                text: `${STATUS_TEXT[event.status] ?? event.status} · ${event.by || '未知'}`,
+              }),
+              event.note ? el('span', { class: 'admin-sug__timeline-note', text: event.note }) : null,
+            ),
+          ),
+        ),
+      );
+    }
+
+    /**
+     * 评审汇总：结论数字 + **mode / switched_at**。
+     *
+     * switched_at 的意义：并发阶段一旦有票撞 429，服务端会从那一票开始改串行逐票重试
+     * （否则继续并发只会一直 429）。管理员看到「串行（第 N 票起）」就知道这条建议的
+     * 评审被限流拖慢了，而不是模型不干活。
+     */
+    function renderVoteSummary(vote) {
+      const wrap = el('div', { class: 'admin-sug__vote-summary' });
+      wrap.append(
+        el(
+          'div',
+          { class: 'admin-sug__vote-summary-head' },
+          tag(VOTE_TEXT[vote.state] ?? vote.state, vote.state === 'accepted' ? 'ok' : vote.state === 'failed' ? 'danger' : undefined),
+          el('span', { class: 'admin-sug__mono', text: `第 ${vote.attempts ?? 1} 轮评审` }),
+          el('span', { class: 'admin-sug__mono', text: `模式 ${vote.mode}` }),
+          vote.switched_at
+            ? el('span', {
+                class: 'admin-sug__warn-text',
+                text: `第 ${vote.switched_at} 票撞 429 后转串行（switched_at=${vote.switched_at}）`,
+              })
+            : null,
+        ),
+      );
+      if (vote.total > 0) {
+        wrap.append(
+          el('div', {
+            class: 'admin-sug__vote-line',
+            text: `计票：yes ${vote.yes} / no ${vote.no} / 成功票 ${vote.total} 张（错误票不计入分母）· yes 占比 ${vote.ratio}% · 阈值 ${vote.threshold}%`,
+          }),
+        );
+      }
+      if (vote.state === 'failed') {
+        wrap.append(
+          el('div', {
+            class: 'admin-sug__vote-line',
+            text: `失败：${errorText(vote.error)}（${vote.error || 'unknown'}）${vote.error_hint ? ` —— ${vote.error_hint}` : ''}`,
+          }),
+        );
+      }
+      if (vote.state === 'unconfigured') {
+        wrap.append(
+          el('div', {
+            class: 'admin-sug__vote-line',
+            text: '站点还没有配置统一 LLM，因此这条建议没有自动评审；配置好后点「重新评审」即可。',
+          }),
+        );
+      }
+      if (vote.state === 'pending') {
+        wrap.append(
+          el('div', {
+            class: 'admin-sug__vote-line',
+            text: '后台多轮评审进行中…（列表会自动刷新；点「重新评审」可以再排一次队列）',
+          }),
+        );
+      }
+      wrap.append(
+        el('div', {
+          class: 'admin__row-desc',
+          text: [
+            `模型 ${vote.model || '—'}`,
+            vote.started_at ? `开始 ${fmtTime(vote.started_at)}` : null,
+            vote.finished_at ? `结束 ${fmtTime(vote.finished_at)}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        }),
+      );
+      return wrap;
+    }
+
+    /** 每一票：第 n 票 / yes|no|错误分类 / 耗时 / 模型给的理由（管理端可见） */
+    function renderVotes(vote) {
+      const entries = Array.isArray(vote.votes) ? vote.votes : [];
+      if (entries.length === 0) {
+        return el('div', { class: 'admin__row-desc', text: '还没有任何投票记录。' });
+      }
+      const wrap = el('div', { class: 'admin-sug__votes' });
+      for (const entry of entries) {
+        const failed = entry.error !== null && entry.error !== undefined;
+        wrap.append(
+          el(
+            'div',
+            { class: 'admin-sug__vote-row', dataset: { failed: failed ? 'true' : 'false' } },
+            el('span', { class: 'admin-sug__vote-index', text: `第 ${Number(entry.i) + 1} 票` }),
+            el('span', {
+              class: 'admin-sug__vote-verdict',
+              text: failed ? `错误 · ${errorText(entry.error)}` : entry.yes ? 'yes' : 'no',
+            }),
+            el('span', { class: 'admin-sug__vote-ms', text: `${Number(entry.ms) || 0} ms` }),
+            el('span', {
+              class: 'admin-sug__vote-reason',
+              text: failed ? '（错误票不进分母）' : entry.reason || '（未给出理由）',
+            }),
+          ),
+        );
+      }
+      return wrap;
+    }
+
+    /** 重新评审：POST 立刻 202 → 列表 3s 自动重读，结论自己出现 */
+    async function requeueVote(id, button) {
+      const btn = button ?? null;
+      if (btn) {
+        btn.disabled = true;
+        btn.classList.add('is-busy');
+      }
+      try {
+        const data = await adminRequest(`/api/admin/suggestions/${encodeURIComponent(id)}/vote`, {
+          method: 'POST',
+        });
+        const state = data?.vote_state ?? data?.state;
+        toast(
+          state === 'pending'
+            ? '已加入评审队列：结论出来会自己刷新（不用守在这里等）'
+            : '已提交重新评审',
+          { tone: 'ok', title: '评审中' },
+        );
+        // 手动重跑 = 新的等待，把自动刷新预算重新给满
+        pendingRefreshes = 0;
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          pendingTimer = null;
+        }
+        await loadList();
+        await openDetail(id);
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '重新评审失败' });
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.classList.remove('is-busy');
+        }
+      }
+    }
+
+    function openOverrideDialog(detail, status) {
+      const noteInput = el('textarea', {
+        class: 'input admin-sug__note-input',
+        rows: '3',
+        maxlength: '500',
+        placeholder: '选填：写给提交人的一句说明（留空会自动带一句默认说明）',
+        'aria-label': '改判说明',
+      });
+      const accepted = status === 'accepted';
+      openDialog({
+        title: accepted ? '强制收录这条建议' : '强制不收录这条建议',
+        desc: '人工改判会覆盖自动评审结论，并追加到状态时间线（用户侧显示为「管理员」）。',
+        body: [el('div', { class: 'field' }, el('span', { class: 'field__label', text: '说明（选填）' }), noteInput)],
+        confirmText: accepted ? '强制收录' : '不收录',
+        danger: !accepted,
+        onSubmit: async () => {
+          const note = noteInput.value.trim();
+          await adminRequest(`/api/admin/suggestions/${encodeURIComponent(detail.id)}`, {
+            method: 'PATCH',
+            body: { status, ...(note ? { note } : {}) },
+          });
+          toast(`已改为「${STATUS_TEXT[status]}」`, { tone: 'ok', title: '已保存' });
+          await loadList();
+          await openDetail(detail.id);
+        },
+      });
+    }
+
+    function buildActions(detail) {
+      const voteBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--sm', dataset: { sugRequeue: '1' } },
+        icon('sparkles', { size: 14 }),
+        '重新评审',
+      );
+      voteBtn.addEventListener('click', () => void requeueVote(detail.id, voteBtn));
+
+      const acceptBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--sm', dataset: { sugAccept: '1' }, onClick: () => openOverrideDialog(detail, 'accepted') },
+        icon('check', { size: 14 }),
+        '强制收录',
+      );
+
+      const rejectBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--sm', dataset: { sugReject: '1' }, onClick: () => openOverrideDialog(detail, 'rejected') },
+        icon('ban', { size: 14 }),
+        '不收录',
+      );
+
+      const discardBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--danger btn--sm', dataset: { sugDiscard: '1' } },
+        icon('trash-2', { size: 14 }),
+        '丢弃建议',
+      );
+      discardBtn.addEventListener('click', () => {
+        openConfirmDialog({
+          title: '丢弃这条建议',
+          desc: `将丢弃 data/suggestions/${detail.id}/（原文、状态、评审明细）：用户侧立刻 404；文件保留 24 小时后物理删除，之后无法恢复。`,
+          confirmText: '丢弃',
+          danger: true,
+          onConfirm: async () => {
+            await adminRequest(`/api/admin/suggestions/${encodeURIComponent(detail.id)}`, { method: 'DELETE' });
+            toast('建议已丢弃', { tone: 'info', title: '已删除' });
+            closeDetail();
+            await loadList();
+          },
+        });
+      });
+
+      return el('div', { class: 'admin__actions admin-sug__actions' }, voteBtn, acceptBtn, rejectBtn, discardBtn);
+    }
+
+    function renderDetail(detail) {
+      const report = detail?.report ?? {};
+      const status = detail?.status ?? {};
+      const vote = detail?.vote ?? {};
+      const history = Array.isArray(status.history) ? status.history : [];
+
+      // 重画详情前先释放上一份附件 blob（否则每点一条都多留几份内存）
+      releaseDetailBlobs();
+
+      const head = el(
+        'div',
+        { class: 'admin-sug__detail-head' },
+        el(
+          'div',
+          { class: 'admin-sug__detail-title' },
+          el('h3', { class: 'admin-sug__title-lg', text: report.title || '（无标题）' }),
+          tag(STATUS_TEXT[status.status] ?? status.status, STATUS_TONE[status.status]),
+          vote.state && vote.state !== status.status
+            ? tag(VOTE_TEXT[vote.state] ?? vote.state, vote.state === 'failed' ? 'danger' : undefined)
+            : null,
+        ),
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => closeDetail() },
+          icon('x', { size: 14 }),
+          '关闭',
+        ),
+      );
+
+      const meta = el(
+        'div',
+        { class: 'admin-sug__info-grid' },
+        infoRow('提交人', report.user_name || report.user_id),
+        infoRow('用户 ID', report.user_id, { mono: true }),
+        infoRow('提交时间', fmtTime(report.created_at)),
+        infoRow('保留期限', `${fmtTime(detail.expires_at)}（${fmtRemain(detail.expires_at)}）`),
+        infoRow('客户端版本', report.app_version),
+        infoRow('建议 ID', report.id, { mono: true }),
+        infoRow('浏览器 / 设备', report.ua),
+        infoRow('最近更新', `${fmtTime(status.updated_at)} · ${status.updated_by || '未知'}`),
+      );
+
+      detailBox.dataset.sugId = report.id;
+      detailBox.replaceChildren(
+        head,
+        meta,
+        block('建议正文', el('pre', { class: 'admin-sug__pre', text: report.body })),
+        block('附件', renderAttachments(report)),
+        block('自动评审', renderVoteSummary(vote)),
+        block('每次投票', renderVotes(vote)),
+        block('状态时间线', renderTimeline(history)),
+        buildActions({ ...detail, id: report.id }),
+        el('div', {
+          class: 'admin__hint',
+          text: `原始文件：data/suggestions/${report.id}/（report.json / status.json / vote.json / attachments）。单票 reason 只在这里可见，用户侧只看到票数汇总。`,
+        }),
+      );
+      detailVoteState = vote.state ?? null;
+      detailBox.hidden = false;
+    }
+
+    function renderDetailSkeleton(id) {
+      detailBox.replaceChildren(el('div', { class: 'admin__empty', text: '正在读取建议详情…' }));
+      detailBox.dataset.sugId = id;
+      detailBox.hidden = false;
+    }
+
+    async function openDetail(id) {
+      if (disposed || !id) return;
+      const seq = ++detailSeq;
+      selectedId = id;
+      for (const row of listBox.querySelectorAll('.admin-sug__row')) {
+        row.dataset.active = row.dataset.sugId === id ? 'true' : 'false';
+      }
+      if (detailBox.dataset.sugId !== id) renderDetailSkeleton(id);
+      try {
+        const detail = await adminRequest(`/api/admin/suggestions/${encodeURIComponent(id)}`);
+        if (disposed || seq !== detailSeq) return;
+        renderDetail(detail);
+      } catch (err) {
+        if (disposed || seq !== detailSeq) return;
+        const message = err?.status === 404 ? '这条建议不存在或已过期（保留 30 天）' : humanError(err);
+        detailBox.replaceChildren(
+          el('div', { class: 'admin__error' }, icon('triangle-alert', { size: 14 }), el('span', { text: message })),
+          el(
+            'div',
+            { class: 'admin__actions' },
+            el('button', { type: 'button', class: 'btn btn--sm', onClick: () => closeDetail() }, '关闭'),
+          ),
+        );
+        detailBox.hidden = false;
+      }
+    }
+
+    /* ------------------------------- 启动 ------------------------------- */
+
+    void loadList();
+
+    // 分区被切换走时：停掉这次挂载的所有副作用
+    suggestionSection.__cleanup = () => {
+      disposed = true;
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      releaseDetailBlobs();
+      detailBox.replaceChildren();
+      listBox.replaceChildren();
+      root.remove();
+    };
+  },
+
+  unmount() {
+    suggestionSection.__cleanup?.();
+    suggestionSection.__cleanup = null;
+  },
+};
+
+export default suggestionSection;

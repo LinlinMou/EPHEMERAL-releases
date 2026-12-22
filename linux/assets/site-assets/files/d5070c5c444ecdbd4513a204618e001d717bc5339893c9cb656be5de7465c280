@@ -1,0 +1,166 @@
+/**
+ * 站点文档中心共享头部（/docs、/docs/api、/admin/docs）。
+ *
+ * 只负责静态 DOM 与站内导航，不读取会话、不依赖聊天栈。接口文本一律走
+ * textContent；调用方把各自的内容放进 extra，避免两个文档页再复制一套 Hero。
+ */
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+function siteLink(href, text, className, navigate) {
+  const link = el('a', className, text);
+  link.href = href;
+  if (typeof navigate === 'function') {
+    link.addEventListener('click', (event) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      event.preventDefault();
+      navigate(href);
+    });
+  }
+  return link;
+}
+
+/* ------------------------- 移动抽屉共享背景滚动锁 ------------------------- */
+
+let scrollLock = null;
+
+/** fixed-body 兼容 iOS/WKWebView，并补偿桌面滚动条消失造成的布局横移。 */
+export function lockDocsScroll() {
+  if (scrollLock) return;
+  const body = document.body;
+  const root = document.documentElement;
+  const scrollY = window.scrollY;
+  const properties = ['position', 'top', 'right', 'bottom', 'left', 'width', 'overflow', 'paddingRight'];
+  const inline = Object.fromEntries(properties.map((name) => [name, body.style[name]]));
+  const rootBehavior = root.style.scrollBehavior;
+  const scrollbar = Math.max(0, window.innerWidth - root.clientWidth);
+  const padding = Number.parseFloat(window.getComputedStyle(body).paddingRight) || 0;
+  scrollLock = { scrollY, inline, rootBehavior };
+
+  body.style.position = 'fixed';
+  body.style.top = `-${Math.round(scrollY)}px`;
+  body.style.right = '0';
+  body.style.left = '0';
+  body.style.width = '100%';
+  body.style.overflow = 'hidden';
+  if (scrollbar > 0) body.style.paddingRight = `${padding + scrollbar}px`;
+}
+
+export function unlockDocsScroll() {
+  if (!scrollLock) return;
+  const current = scrollLock;
+  scrollLock = null;
+  const body = document.body;
+  const root = document.documentElement;
+  for (const [name, value] of Object.entries(current.inline)) body.style[name] = value;
+  root.style.scrollBehavior = 'auto';
+  try {
+    window.scrollTo({ top: current.scrollY, left: 0, behavior: 'instant' });
+  } catch {
+    window.scrollTo(0, current.scrollY);
+  } finally {
+    root.style.scrollBehavior = current.rootBehavior;
+  }
+}
+
+/**
+ * @param {{
+ *   active: 'guides'|'api'|'admin',
+ *   title: string,
+ *   description: string,
+ *   version?: string,
+ *   navigate?: (path: string) => void,
+ *   action?: { href: string, label: string },
+ *   apiClass?: boolean,
+ *   titleHook?: boolean,
+ * }} options
+ */
+export function createDocsHeader(options) {
+  const active = options.active;
+  const apiClass = options.apiClass === true;
+  const hero = el('header', apiClass ? 'docs-hero api-hero' : 'docs-hero');
+  const wrap = el('div', apiClass ? 'wrap docs-hero__wrap api-hero__wrap' : 'wrap docs-hero__wrap');
+
+  const top = el('div', 'docs-hero__top');
+  const crumb = el('nav', 'docs-hero__crumb');
+  crumb.setAttribute('aria-label', '面包屑导航');
+  crumb.append(
+    siteLink('/', '首页', 'docs-hero__crumb-link', options.navigate),
+    el('span', 'docs-hero__crumb-sep', '/'),
+    siteLink('/docs', '文档中心', 'docs-hero__crumb-link', options.navigate),
+    el('span', 'docs-hero__crumb-sep', '/'),
+    el(
+      'span',
+      'docs-hero__crumb-current',
+      active === 'api' ? 'API 参考' : active === 'admin' ? '管理员文档' : '使用文档',
+    ),
+  );
+  const sync = el('p', 'docs-hero__sync');
+  sync.append(el('span', 'docs-hero__sync-dot'), el('span', null, `与 ${options.version || '当前版本'} 实现同步`));
+  top.append(crumb, sync);
+
+  const body = el('div', 'docs-hero__body');
+  const copy = el('div', 'docs-hero__copy');
+  copy.append(
+    el(
+      'p',
+      'docs-hero__eyebrow',
+      active === 'api' ? 'API & PROTOCOL REFERENCE' : active === 'admin' ? 'ADMINISTRATION HANDBOOK' : 'QINIAO DOCUMENTATION',
+    ),
+  );
+  const title = el('h1', 'docs-hero__title', options.title);
+  if (options.titleHook) title.setAttribute('data-doc-title', '');
+  copy.append(title, el('p', 'docs-hero__lead', options.description));
+  body.append(copy);
+  if (options.action) {
+    const action = siteLink(
+      options.action.href,
+      options.action.label,
+      'docs-hero__action',
+      options.navigate,
+    );
+    action.append(el('span', 'docs-hero__action-arrow', '↗'));
+    body.append(action);
+  }
+
+  const tabs = el('nav', 'docs-hero__tabs');
+  tabs.setAttribute('aria-label', '文档中心栏目');
+  const guideTab = siteLink(
+    active === 'admin' ? '/admin/docs' : '/docs',
+    active === 'admin' ? '管理员文档' : '使用文档',
+    'docs-hero__tab',
+    options.navigate,
+  );
+  guideTab.append(el('span', 'docs-hero__tab-meta', active === 'admin' ? 'ADMIN' : 'GUIDES'));
+  const apiTab = siteLink('/docs/api', 'API 与协议', 'docs-hero__tab', options.navigate);
+  apiTab.append(el('span', 'docs-hero__tab-meta', 'REFERENCE'));
+  for (const [name, tab] of [
+    [active === 'admin' ? 'admin' : 'guides', guideTab],
+    ['api', apiTab],
+  ]) {
+    const selected = name === active;
+    tab.classList.toggle('is-active', selected);
+    if (selected) tab.setAttribute('aria-current', 'page');
+  }
+  tabs.append(guideTab, apiTab);
+
+  const extra = el('div', 'docs-hero__extra');
+  extra.setAttribute('data-docs-hero-extra', '');
+  wrap.append(top, body, tabs, extra);
+  hero.append(wrap);
+  return { element: hero, extra };
+}

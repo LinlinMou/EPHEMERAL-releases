@@ -1,0 +1,94 @@
+/**
+ * 主题强调色管理（独立于 76 KB 的 friend-panel.js，避免首屏/settings/actions 拉入整个好友面板）。
+ */
+const ACCENT_KEY = 'eim.accent.v1';
+
+function normalizeHex(value) {
+  const text = String(value ?? '').trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(text)) return text.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(text)) {
+    const [r, g, b] = [text[1], text[2], text[3]];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return '';
+}
+
+function hexToRgb(hex) {
+  const num = parseInt(hex.slice(1), 16);
+  return { r: (num >> 16) & 0xff, g: (num >> 8) & 0xff, b: num & 0xff };
+}
+
+function channelHex(value) {
+  const clamped = Math.max(0, Math.min(255, Math.round(value)));
+  return clamped.toString(16).padStart(2, '0');
+}
+
+function rgbToHex({ r, g, b }) {
+  return `#${channelHex(r)}${channelHex(g)}${channelHex(b)}`;
+}
+
+function lighten(hex, amount) {
+  const { r, g, b } = hexToRgb(hex);
+  return rgbToHex({
+    r: r + (255 - r) * amount,
+    g: g + (255 - g) * amount,
+    b: b + (255 - b) * amount,
+  });
+}
+
+function accentInk({ r, g, b }) {
+  const linear = (value) => {
+    const v = value / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+  return luminance > 0.44 ? '#10140a' : '#f8faf2';
+}
+
+export function readStoredAccent() {
+  try {
+    return normalizeHex(window.localStorage.getItem(ACCENT_KEY) ?? '');
+  } catch {
+    return '';
+  }
+}
+
+export function applyAccent(color, { persist = true, notify = true } = {}) {
+  const root = document.documentElement;
+  const hex = normalizeHex(color);
+  const names = ['--accent', '--accent-strong', '--accent-soft', '--accent-line', '--accent-ink'];
+
+  if (!hex) {
+    for (const name of names) root.style.removeProperty(name);
+    if (persist) {
+      try {
+        window.localStorage.removeItem(ACCENT_KEY);
+      } catch {
+        /* 隐私模式写不进去 */
+      }
+    }
+    if (notify) {
+      window.dispatchEvent(new CustomEvent('eim:accent-changed', { detail: { color: null } }));
+    }
+    return '';
+  }
+
+  const rgb = hexToRgb(hex);
+  root.style.setProperty('--accent', hex);
+  root.style.setProperty('--accent-strong', lighten(hex, 0.22));
+  root.style.setProperty('--accent-soft', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.13)`);
+  root.style.setProperty('--accent-line', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.32)`);
+  root.style.setProperty('--accent-ink', accentInk(rgb));
+
+  if (persist) {
+    try {
+      window.localStorage.setItem(ACCENT_KEY, hex);
+    } catch {
+      /* 隐私模式写不进去 */
+    }
+  }
+  if (notify) {
+    window.dispatchEvent(new CustomEvent('eim:accent-changed', { detail: { color: hex } }));
+  }
+  return hex;
+}

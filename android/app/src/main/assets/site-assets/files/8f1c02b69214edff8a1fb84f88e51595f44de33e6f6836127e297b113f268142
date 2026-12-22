@@ -1,0 +1,1384 @@
+/**
+ * 语音条录制与压缩：Opus 单声道，两条路径。
+ *
+ * ── 路径 1：现场录音（startVoiceRecording）─────────────────────────────────
+ * 麦克风只能实时采集，所以走 MediaRecorder，参数全部按「电话音质 + 最小体积」钉死：
+ * 1) `mimeType: 'audio/webm;codecs=opus'`：Opus 是唯一在所有现代浏览器里都能
+ *    在极低码率下保持可懂度的编码器（8–24 kbps 就是「电话音质」区间）。
+ * 2) `audioBitsPerSecond: 16000`：16 kbps ≈ 2 KB/s，2–10 秒的语音条 = 4–20 KB，
+ *    60 秒的长语音也只有 ~120 KB。服务端只存不转码，码率必须在采集端就压下来。
+ * 3) `channelCount: 1`（约束）：立体声会让码率翻倍，人声没有立体声信息，强制单声道。
+ * 4) 48 kHz 采样：Opus 内部固定 48 kHz，交给浏览器重采样比手工重采样更稳。
+ *
+ * ── 路径 2：音频文件 → 语音条（encodeVoiceFromFile）────────────────────────
+ * 优先走 **WebCodecs 离线编码**：`AudioEncoder('opus')` + 自己封的 WebM（webm.js）。
+ * 它不等实时 —— 20 秒音频约 0.2 秒压完（≈100×），而且能精确指定码率/帧长。
+ * 浏览器没有 WebCodecs（或 WebCodecs 拒绝 Opus）时才考虑退回「等长实时压缩」：
+ * 解码 → MediaStreamDestination → MediaRecorder，必须播完才能压完。
+ * **这条退路只在服务端也压不了时才用**（见 actions.js `sendAudioAsVoiceFile`：
+ * 没有 WebCodecs 的浏览器先把源文件交给服务端 ffmpeg 压，比等长实时快两个量级）。
+ * 文件路径的目标码率与录音不同（20 kbps）：语音条不只是人声，还有音乐片段，
+ * 12 kbps + voip 档位实测会把音乐压成一片糊（详见服务端 src/media/transcode.ts 注释）。
+ * 要原样音质请用「语音条（原音质）」。
+ *
+ * ── 前端拿不到「真实码率」时怎么办 ───────────────────────────────────────────
+ * MediaRecorder 的 `audioBitsPerSecond` 是**约束**不是保证，个别浏览器会忽略低值
+ * （退回 ~64 kbps）。不引 WASM 编码器就无法在浏览器里重编码，所以这里做完录制后实测
+ * `size * 8 / duration` 并返回 `bitsPerSecond`，明显超标时用 console.debug 提示，
+ * 让问题可观测而不是假装压住了。WebCodecs 路径的码率是编码器真实参数，误差很小。
+ *
+ * ── 安全上下文 ─────────────────────────────────────────────────────────────
+ * getUserMedia / AudioContext 只在「安全上下文」（HTTPS 或 http://localhost）可用。
+ * 用 http://192.168.x.x 打开页面时浏览器直接不给麦克风，这里提前给出可读的提示，
+ * 而不是抛一个 NotAllowedError。
+ */
+
+import { muxOpusWebM } from './webm.js';
+
+/** 强制使用的容器/编码器（Opus in WebM） */
+export const VOICE_MIME = 'audio/webm;codecs=opus';
+/** 录音码率：电话音质 */
+export const VOICE_BITS_PER_SECOND = 16000;
+/**
+ * 音频文件压缩的目标码率（可被调用方覆盖）。与服务端 `VOICE_OPUS_BITRATE` 同档：
+ * 20 kbps 单声道是「音乐不至于糊、体积又可控」的分界点（5 分 25 秒 ≈ 0.9 MB）。
+ */
+export const VOICE_FILE_BITS_PER_SECOND = 20000;
+/** 离线编码的采样率/帧长：Opus 原生 48 kHz、20 ms 帧 */
+const OPUS_SAMPLE_RATE = 48000;
+const OPUS_FRAME_MS = 20;
+/** 单条上限 60 秒（只约束录音：到点自动停止并发送） */
+export const VOICE_MAX_MS = 60_000;
+/** 短于 500ms 视为误触，不发送 */
+export const VOICE_MIN_MS = 500;
+/** 每 200ms 切一块：既能及时拿到数据，也不会产生海量小 chunk */
+const TIMESLICE_MS = 200;
+
+export class VoiceError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'VoiceError';
+    this.code = code;
+  }
+}
+
+/* ------------------------------ 能力探测 ------------------------------- */
+
+function mediaRecorderCtor() {
+  return window.MediaRecorder ?? null;
+}
+
+/**
+ * 浏览器是否支持录音，以及会采用哪个 MIME。
+ * @returns {{ ok: boolean, reason: '' | 'insecure' | 'unsupported' | 'mime', mimeType: string }}
+ */
+export function voiceAvailability() {
+  const Ctor = mediaRecorderCtor();
+  if (!window.isSecureContext) {
+    return { ok: false, reason: 'insecure', mimeType: '' };
+  }
+  if (!navigator.mediaDevices?.getUserMedia || typeof Ctor !== 'function') {
+    return { ok: false, reason: 'unsupported', mimeType: '' };
+  }
+  const mimeType = pickVoiceMime();
+  // 连一个候选都报不支持时，仍允许试一次空 mimeType（浏览器自选），
+  // 只有拿不到 MediaRecorder 才算彻底不支持。
+  return { ok: true, reason: mimeType ? '' : 'mime', mimeType };
+}
+
+/** 首选 Opus/WebM；不支持时按兼容性降级（Safari 走 mp4/aac） */
+export function pickVoiceMime() {
+  const Ctor = mediaRecorderCtor();
+  if (typeof Ctor?.isTypeSupported !== 'function') return '';
+  const candidates = [
+    VOICE_MIME,
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+    'audio/mp4;codecs=mp4a.40.2',
+    'audio/mp4',
+  ];
+  for (const mime of candidates) {
+    try {
+      if (Ctor.isTypeSupported(mime)) return mime;
+    } catch {
+      /* 某些实现会抛，忽略继续 */
+    }
+  }
+  return '';
+}
+
+/**
+ * 能不能**非实时**编码：WebCodecs 的 `AudioEncoder`（Chrome/Edge 94+、Safari 16.4+、
+ * Firefox 130+）。有这个就能把 20 秒音频在 0.2 秒里压完，没有就只能等长实时压。
+ * 真正的「Opus 是否被支持」要在 configure 时异步确认（见 `encodeOffline`）。
+ */
+export function canEncodeOffline() {
+  if (typeof window.AudioEncoder !== 'function') return false;
+  return Boolean(window.isSecureContext);
+}
+
+function mapGetUserMediaError(err) {
+  const name = err?.name ?? '';
+  switch (name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return new VoiceError(
+        'denied',
+        '麦克风权限被拒绝。请在浏览器地址栏的权限设置里允许麦克风后重试。',
+      );
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return new VoiceError('no_device', '没有检测到麦克风设备。');
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return new VoiceError('busy', '麦克风被其它程序占用（或系统未授权）。');
+    case 'OverconstrainedError':
+      return new VoiceError('constraint', '录音参数不被当前设备支持。');
+    default:
+      return new VoiceError('unknown', '无法开始录音，请检查麦克风与系统权限。');
+  }
+}
+
+/**
+ * 按优先级尝试若干 MediaRecorder 配置。
+ * 关键参数（mimeType / audioBitsPerSecond）始终排在最前面，
+ * 只有在构造抛错时才降级，所以「能压到目标码率」的实现永远不会被降级覆盖。
+ *
+ * @param {MediaStream} stream
+ * @param {string} mimeType
+ * @param {{ preferVariable?: boolean, bitrate?: number }} [options] 文件压缩时优先 VBR：
+ *   语速有停顿，VBR 的平均码率通常明显低于 CBR，体积更小；浏览器不认这个字典项时
+ *   会被静默忽略，不影响后面的降级链。
+ *   `bitrate` 默认取录音档（16 kbps）；音频文件转语音条时要传 20 kbps。
+ */
+function buildRecorder(stream, mimeType, { preferVariable = false, bitrate = VOICE_BITS_PER_SECOND } = {}) {
+  const Ctor = mediaRecorderCtor();
+  const attempts = [];
+  if (mimeType) {
+    if (preferVariable) {
+      attempts.push({
+        mimeType,
+        audioBitsPerSecond: bitrate,
+        audioBitrateMode: 'variable',
+      });
+    }
+    attempts.push({ mimeType, audioBitsPerSecond: bitrate, audioBitrateMode: 'constant' });
+    attempts.push({ mimeType, audioBitsPerSecond: bitrate });
+    attempts.push({ mimeType });
+  }
+  attempts.push({ audioBitsPerSecond: bitrate });
+  attempts.push(undefined);
+
+  let lastError = null;
+  for (const options of attempts) {
+    try {
+      return options ? new Ctor(stream, options) : new Ctor(stream);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError ?? new VoiceError('unsupported', '无法启动录音器');
+}
+
+function stopStream(stream) {
+  for (const track of stream?.getTracks?.() ?? []) {
+    try {
+      track.stop();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/* -------------------------------- 录音 --------------------------------- */
+
+/**
+ * 开始录音。返回一个句柄：`stop()` 拿结果、`cancel()` 丢弃。
+ *
+ * ```js
+ * const rec = await startVoiceRecording({ onTick, onLevel });
+ * // …用户点击「发送」
+ * const clip = await rec.stop();   // { blob, durationMs, size, bitsPerSecond }
+ * ```
+ *
+ * @param {{
+ *   onTick?: (elapsedMs: number) => void,
+ *   onLevel?: (level: number) => void,
+ *   onLimit?: () => void,
+ *   maxMs?: number,
+ *   minMs?: number,
+ * }} [options]
+ */
+export async function startVoiceRecording(options = {}) {
+  const { onTick, onLevel, onLimit, maxMs = VOICE_MAX_MS, minMs = VOICE_MIN_MS } = options;
+
+  const availability = voiceAvailability();
+  if (!availability.ok) {
+    if (availability.reason === 'insecure') {
+      throw new VoiceError(
+        'insecure',
+        '语音需要 HTTPS 或 localhost：浏览器只在安全上下文开放麦克风。用局域网 IP 的 http 地址打开时无法录音。',
+      );
+    }
+    throw new VoiceError('unsupported', '这个浏览器不支持录音（缺少 MediaRecorder 或 getUserMedia）。');
+  }
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1, // 单声道：码率减半，且人声无立体声信息
+        sampleRate: 48000, // Opus 内部采样率，避免二次重采样
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
+  } catch (err) {
+    throw mapGetUserMediaError(err);
+  }
+
+  const mimeType = availability.mimeType;
+  let recorder;
+  try {
+    recorder = buildRecorder(stream, mimeType);
+  } catch (err) {
+    stopStream(stream);
+    throw err instanceof VoiceError
+      ? err
+      : new VoiceError('unsupported', '无法启动录音器（当前浏览器拒绝这些参数）。');
+  }
+
+  /** 实际生效的编码器：浏览器可能回退到别的容器 */
+  const effectiveMime = recorder.mimeType || mimeType || 'audio/webm';
+
+  const chunks = [];
+  let cancelled = false;
+  let finished = false;
+  let settledClip = null;
+  let resolveStop = null;
+  let stopPromise = null;
+
+  const startedAt = performance.now();
+  const elapsedMs = () => Math.max(0, Math.round(performance.now() - startedAt));
+
+  /* ---- 电平表（可选装饰：AudioContext 不可用时静默跳过） ---- */
+  let audioContext = null;
+  let meterFrame = 0;
+  let meterBuffer = null;
+  try {
+    const Ctx = window.AudioContext ?? window.webkitAudioContext;
+    if (Ctx && typeof onLevel === 'function') {
+      audioContext = new Ctx();
+      const source = audioContext.createMediaStreamSource(stream);
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.72;
+      source.connect(analyser); // 不接 destination：避免自己听自己造成啸叫
+      meterBuffer = new Uint8Array(analyser.fftSize);
+
+      const tick = () => {
+        if (finished) return;
+        analyser.getByteTimeDomainData(meterBuffer);
+        let sum = 0;
+        for (let i = 0; i < meterBuffer.length; i += 1) {
+          const v = (meterBuffer[i] - 128) / 128;
+          sum += v * v;
+        }
+        // RMS → 0..1，乘个系数让说话时的条形更明显（视觉映射，不参与任何编码决策）
+        onLevel(Math.min(1, Math.sqrt(sum / meterBuffer.length) * 3.4));
+        meterFrame = requestAnimationFrame(tick);
+      };
+      tick();
+    }
+    // 用户可能在录音前就授权了，个别浏览器会把 context 挂起
+    if (audioContext?.state === 'suspended') void audioContext.resume().catch(() => {});
+  } catch {
+    audioContext = null;
+  }
+
+  const disposeMeter = () => {
+    if (meterFrame) cancelAnimationFrame(meterFrame);
+    meterFrame = 0;
+    try {
+      audioContext?.close();
+    } catch {
+      /* ignore */
+    }
+    audioContext = null;
+    onLevel?.(0);
+  };
+
+  /**
+   * 收尾：停轨道、算时长与实测码率。
+   * 幂等——浏览器主动 stop（例如拔掉麦克风）与用户 stop 会走到同一个出口。
+   */
+  function finalize() {
+    if (finished) return settledClip;
+    finished = true;
+    clearInterval(timer);
+
+    const durationMs = Math.min(elapsedMs(), maxMs + 1000);
+    disposeMeter();
+    stopStream(stream);
+
+    if (cancelled) {
+      settledClip = null;
+    } else {
+      const blob = new Blob(chunks, { type: effectiveMime });
+      const bitsPerSecond =
+        durationMs > 0 && blob.size > 0 ? Math.round((blob.size * 8 * 1000) / durationMs) : 0;
+      settledClip = {
+        blob,
+        mime: blob.type || effectiveMime,
+        durationMs,
+        size: blob.size,
+        bitsPerSecond,
+        tooShort: durationMs < minMs || blob.size === 0,
+      };
+      // 只打印体积/码率，不打印任何音频内容
+      console.debug(
+        `[voice] ${durationMs}ms / ${blob.size}B / ~${bitsPerSecond}bps（目标 ${VOICE_BITS_PER_SECOND}bps）`,
+      );
+      if (bitsPerSecond > VOICE_BITS_PER_SECOND * 2.5) {
+        // 说明当前浏览器没有严格遵守码率约束：功能正常，但体积会比预期大
+        console.debug(
+          `[voice] 实测码率 ${bitsPerSecond} bps，高于目标 ${VOICE_BITS_PER_SECOND} bps（浏览器忽略了 audioBitsPerSecond）`,
+        );
+      }
+    }
+
+    resolveStop?.(settledClip);
+    resolveStop = null;
+    return settledClip;
+  }
+
+  recorder.addEventListener('dataavailable', (event) => {
+    // 空的 chunk 是正常现象（停止前的最后一拍可能没有数据）
+    if (event.data && event.data.size > 0) chunks.push(event.data);
+  });
+  recorder.addEventListener('error', () => finalize());
+  recorder.addEventListener('stop', () => finalize());
+
+  const timer = window.setInterval(() => {
+    const elapsed = elapsedMs();
+    onTick?.(elapsed);
+    if (elapsed >= maxMs) {
+      onLimit?.();
+      void stop(); // 到点自动结束，调用方在 stop() 里拿到结果并发送
+    }
+  }, 100);
+
+  try {
+    recorder.start(TIMESLICE_MS);
+  } catch (err) {
+    clearInterval(timer);
+    disposeMeter();
+    stopStream(stream);
+    throw err instanceof VoiceError ? err : new VoiceError('unsupported', '录音启动失败');
+  }
+
+  onTick?.(0);
+
+  /**
+   * 停止并拿到结果。可重复调用（拿到同一个 Promise）。
+   * 录音已被浏览器结束时立即 resolve，不会挂死。
+   */
+  function stop() {
+    if (stopPromise) return stopPromise;
+    stopPromise = new Promise((resolve) => {
+      resolveStop = resolve;
+      if (finished) {
+        resolve(settledClip);
+        return;
+      }
+      if (recorder.state === 'inactive') {
+        finalize();
+        return;
+      }
+      try {
+        recorder.stop();
+      } catch {
+        finalize();
+      }
+    });
+    return stopPromise;
+  }
+
+  /** 丢弃本次录音（不产生任何消息） */
+  function cancel() {
+    cancelled = true;
+    void stop();
+  }
+
+  return {
+    mimeType: effectiveMime,
+    /** 目标码率（写进 message.meta 便于排查） */
+    targetBitsPerSecond: VOICE_BITS_PER_SECOND,
+    get state() {
+      return finished ? 'done' : recorder.state;
+    },
+    get elapsedMs() {
+      return elapsedMs();
+    },
+    stop,
+    cancel,
+  };
+}
+
+/* --------------------- 音频文件 → 语音条：解码 + 两条编码路径 --------------------- */
+
+function closeContext(context) {
+  try {
+    context?.close?.().catch?.(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+
+/** decoderConfig.description 可能是 ArrayBuffer 也可能是视图：统一拷成 Uint8Array */
+function toBytes(source) {
+  if (!source) return null;
+  if (ArrayBuffer.isView(source)) {
+    return new Uint8Array(source.buffer.slice(source.byteOffset, source.byteOffset + source.byteLength));
+  }
+  return new Uint8Array(source.slice ? source.slice(0) : source);
+}
+
+/**
+ * 解码成 AudioBuffer（尽量 48 kHz，采样率不对就让浏览器重采样）。
+ * 解不出来（损坏文件、DRM、浏览器不支持的边缘编码）抛 code='decode'。
+ */
+async function decodeAudioFile(file, signal) {
+  throwIfAudioFileAborted(signal);
+  const Ctor = window.AudioContext ?? window.webkitAudioContext;
+  if (typeof Ctor !== 'function') throw new VoiceError('unsupported', '这个浏览器不支持音频解码');
+  if (!window.isSecureContext) {
+    throw new VoiceError('insecure', '音频压缩需要 HTTPS 或 localhost（浏览器只在安全上下文开放 WebAudio）');
+  }
+
+  let context;
+  try {
+    context = new Ctor({ sampleRate: OPUS_SAMPLE_RATE });
+  } catch {
+    context = new Ctor();
+  }
+  // 没有用户手势时 context 可能挂在 suspended：解码仍然可用，但顺手唤醒一下更稳
+  if (context.state === 'suspended') void context.resume?.().catch?.(() => {});
+
+  let buffer;
+  try {
+    const bytes = await awaitWithAudioFileAbort(file.arrayBuffer(), signal);
+    buffer = await awaitWithAudioFileAbort(context.decodeAudioData(bytes), signal);
+  } catch {
+    closeContext(context);
+    throwIfAudioFileAborted(signal);
+    throw new VoiceError('decode', '无法解码这个音频文件');
+  }
+
+  const sourceDurationMs = Math.round((buffer.duration || 0) * 1000);
+  if (!Number.isFinite(sourceDurationMs) || sourceDurationMs <= 0) {
+    closeContext(context);
+    throw new VoiceError('decode', '这个音频的时长无效');
+  }
+  return { context, buffer, sourceDurationMs };
+}
+
+/**
+ * 取单声道 48 kHz 样本：多声道按 WebAudio 的标准公式下混，采样率不对就重采样。
+ * Opus 的原生采样率是 48 kHz，解码时对齐以后编码器不必再转。
+ */
+async function monoAt48k(buffer) {
+  const needsResample = Math.abs(buffer.sampleRate - OPUS_SAMPLE_RATE) > 1;
+  if (!needsResample && buffer.numberOfChannels === 1) {
+    return { samples: buffer.getChannelData(0), sampleRate: buffer.sampleRate };
+  }
+  const OAC = window.OfflineAudioContext ?? window.webkitOfflineAudioContext;
+  if (typeof OAC !== 'function') throw new VoiceError('unsupported', '这个浏览器不支持音频重采样');
+  const frames = Math.max(1, Math.ceil((buffer.duration || 0) * OPUS_SAMPLE_RATE));
+  const offline = new OAC(1, frames, OPUS_SAMPLE_RATE);
+  const source = offline.createBufferSource();
+  source.buffer = buffer;
+  source.connect(offline.destination);
+  source.start();
+  const rendered = await offline.startRendering();
+  return { samples: rendered.getChannelData(0), sampleRate: rendered.sampleRate };
+}
+
+/**
+ * 把一个已有的音频文件「压成语音条」（用户选文件 → 选「语音条（压缩）」时走这里）。
+ *
+ * 为什么不是简单地上传原文件：语音条的定位是「电话音质、体积可控」。一首 8 MB 的 mp3
+ * 直接塞进语音气泡，在慢速内网穿透下要传很久；12 kbps 的 Opus 只要 ~90 KB/分钟。
+ *
+ * 两条路，优先快的那条：
+ *   1) **WebCodecs 离线编码**：`AudioEncoder('opus')` + 自己封的 WebM（webm.js），
+ *      不等实时 —— 20 秒音频约 0.2 秒压完（≈100×），码率还能精确指定；
+ *   2) **等长实时压缩**（降级，没有 WebCodecs 的浏览器）：
+ *      解码 → MediaStreamDestination → MediaRecorder，「压 30 秒要等 30 秒」，
+ *      所以调用方**必须**显示进度（onProgress），不能一声不响地卡住。
+ *
+ * 约束：
+ *   - **不截断**：60 秒只约束「录音」；文件语音条按完整时长压缩（调用方可传 maxMs，
+ *     但默认不设上限）；
+ *   - 无法解码（DRM、损坏文件、浏览器不支持的编码）直接抛错，由调用方降级成「发文件」，
+ *     绝不假装压缩成功发出去一条放不响的语音。
+ *
+ * @param {Blob} file
+ * @param {{
+ *   maxMs?: number,
+ *   bitrate?: number,
+ *   onProgress?: (positionMs: number, totalMs: number) => void,
+ *   signal?: AbortSignal,
+ * }} [options]
+ * @returns {Promise<{
+ *   blob: Blob, mime: string, durationMs: number, size: number, bitsPerSecond: number,
+ *   truncated: boolean, mode: 'offline' | 'realtime', elapsedMs: number,
+ * }>}
+ */
+export async function encodeVoiceFromFile(file, options = {}) {
+  const {
+    maxMs = Number.POSITIVE_INFINITY,
+    bitrate = VOICE_FILE_BITS_PER_SECOND,
+    onProgress,
+    signal,
+  } = options;
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new VoiceError('unsupported', '没有可压缩的音频数据');
+  }
+  if (signal?.aborted) throw new VoiceError('aborted', '已取消');
+
+  // 离线路径不需要 MediaRecorder / 麦克风权限，只有降级路径才要求完整的录音能力
+  const offline = canEncodeOffline();
+  if (!offline) {
+    const availability = voiceAvailability();
+    if (!availability.ok) {
+      throw new VoiceError(
+        availability.reason === 'insecure' ? 'insecure' : 'unsupported',
+        availability.reason === 'insecure'
+          ? '音频压缩需要 HTTPS 或 localhost（浏览器只在安全上下文开放 WebAudio/录音能力）'
+          : '这个浏览器不支持音频压缩',
+      );
+    }
+  }
+
+  const decoded = await decodeAudioFile(file);
+  try {
+    // 默认不截断（60 秒只限制录音）；调用方显式给 maxMs 时才按上限裁剪
+    const durationMs = Math.min(decoded.sourceDurationMs, maxMs);
+    const truncated = decoded.sourceDurationMs > maxMs + 250;
+
+    if (offline) {
+      try {
+        const clip = await encodeOffline(decoded.buffer, durationMs, { bitrate, onProgress, signal });
+        return { ...clip, truncated };
+      } catch (err) {
+        if (err instanceof VoiceError && err.code === 'aborted') throw err;
+        if (signal?.aborted) throw new VoiceError('aborted', '已取消');
+        // WebCodecs 这台机器上编不了 Opus（或封装失败）：退回等长实时压缩。
+        // 慢一点但一定出得来，绝不让用户等完之后收到一句「不支持」。
+        console.debug('[voice] 离线编码不可用，退回等长实时压缩：', err?.message ?? err);
+      }
+    }
+
+    const clip = await encodeRealtime(decoded, { durationMs, bitrate, onProgress, signal });
+    return { ...clip, truncated };
+  } finally {
+    closeContext(decoded.context);
+  }
+}
+
+/**
+ * 让出主线程，让进度条/取消按钮保持响应。
+ * 用 MessageChannel 而不是 `setTimeout(…, 0)`：嵌套的定时器会被浏览器夹紧到 4 ms，
+ * 5 分钟的音频要让出 300 多次，光等待就白搭 1.3 秒；MessageChannel 是宏任务但不被夹紧。
+ */
+const yieldChannel = (() => {
+  if (typeof MessageChannel !== 'function') return null;
+  const channel = new MessageChannel();
+  const queue = [];
+  channel.port1.onmessage = () => {
+    const resolve = queue.shift();
+    resolve?.();
+  };
+  return (resolve) => {
+    queue.push(resolve);
+    channel.port2.postMessage(0);
+  };
+})();
+
+function yieldToMain() {
+  return new Promise((resolve) => {
+    if (yieldChannel) yieldChannel(resolve);
+    else setTimeout(resolve, 0);
+  });
+}
+
+/**
+ * 按顺序问 `isConfigSupported`，返回第一个被接受的配置。
+ * 没有 `isConfigSupported`（旧实现）时直接用第一份，交给 `configure` 抛错兜底。
+ */
+async function pickEncoderConfig(Encoder, candidates) {
+  if (typeof Encoder?.isConfigSupported !== 'function') return candidates[0] ?? null;
+  for (const candidate of candidates) {
+    try {
+      const support = await Encoder.isConfigSupported(candidate);
+      if (support?.supported) return candidate;
+    } catch {
+      /* 这个实现不认这份配置，试下一份 */
+    }
+  }
+  return null;
+}
+
+/**
+ * 离线编码（快的那条路）：一次性把样本喂给 `AudioEncoder`，不等实时。
+ * 输出是裸 Opus 包，这里用 webm.js 封成 .webm（顺带写入正确时长）。
+ */
+async function encodeOffline(buffer, durationMs, { bitrate = VOICE_FILE_BITS_PER_SECOND, onProgress, signal } = {}) {
+  const Encoder = window.AudioEncoder;
+  if (typeof Encoder !== 'function') throw new VoiceError('unsupported', '这个浏览器不支持离线音频编码');
+
+  const { samples, sampleRate } = await monoAt48k(buffer);
+
+  /**
+   * 编码参数：`opus` 是 WebCodecs 的 Opus 扩展字段（Chromium 支持 application/complexity/
+   * signal/frameDuration）。默认值在部分实现里是 VOIP 档 —— 那个档位在 20 kbps 会把
+   * 8 kHz 以上砍掉、音乐直接糊掉，所以这里显式要 audio（语音/音乐通用）档，
+   * 并把复杂度和帧长钉死。不认识这些字段的实现会**静默忽略**（WebIDL 字典语义），
+   * 不会因此配置失败；万一真被拒绝，下面还有不带扩展的基础配置兜底。
+   */
+  const baseConfig = { codec: 'opus', sampleRate, numberOfChannels: 1, bitrate };
+  const tunedConfig = {
+    ...baseConfig,
+    opus: { application: 'audio', complexity: 10, frameDuration: OPUS_FRAME_MS * 1000, signal: 'music' },
+  };
+
+  const config = await pickEncoderConfig(Encoder, [tunedConfig, baseConfig]);
+  if (!config) throw new VoiceError('unsupported', '当前浏览器不支持 Opus 编码（WebCodecs）');
+
+  const startedAt = performance.now();
+  /** @type {Array<{ data: Uint8Array, timeMs: number }>} */
+  const packets = [];
+  let codecPrivate = null;
+  let failure = null;
+
+  let encoder;
+  try {
+    encoder = new Encoder({
+      output(chunk, metadata) {
+        const description = metadata?.decoderConfig?.description;
+        if (!codecPrivate && description) codecPrivate = toBytes(description);
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        packets.push({ data, timeMs: Math.round((chunk.timestamp || 0) / 1000) });
+      },
+      error(err) {
+        failure = err instanceof Error ? err : new VoiceError('unsupported', String(err?.message ?? err));
+      },
+    });
+    try {
+      encoder.configure(config);
+    } catch (err) {
+      // 带扩展字段的配置被拒时退回基础配置（宁可音质差一点，也别整个失败）
+      if (config === baseConfig) throw err;
+      console.debug('[voice] Opus 扩展配置被拒，退回基础配置：', err?.message ?? err);
+      encoder.configure(baseConfig);
+    }
+  } catch (err) {
+    throw err instanceof VoiceError ? err : new VoiceError('unsupported', '当前浏览器无法配置 Opus 编码器');
+  }
+
+  const frameSamples = Math.max(1, Math.round((sampleRate * OPUS_FRAME_MS) / 1000));
+  const targetSamples = Math.min(samples.length, Math.round((durationMs / 1000) * sampleRate));
+  const yieldEvery = Math.max(1, Math.round(1000 / OPUS_FRAME_MS)); // 约每 1 秒音频让出一次
+
+  try {
+    let offset = 0;
+    let index = 0;
+    while (offset < targetSamples) {
+      if (signal?.aborted) throw new VoiceError('aborted', '已取消');
+      if (failure) throw failure;
+      const count = Math.min(frameSamples, targetSamples - offset);
+      // 末尾不足一帧补零：Opus 的帧长固定，不能喂半帧
+      const frame = new Float32Array(frameSamples);
+      frame.set(samples.subarray(offset, offset + count), 0);
+      const audioData = new AudioData({
+        format: 'f32-planar',
+        sampleRate,
+        numberOfFrames: frameSamples,
+        numberOfChannels: 1,
+        timestamp: Math.round((index * frameSamples * 1e6) / sampleRate),
+        data: frame,
+      });
+      encoder.encode(audioData);
+      audioData.close();
+      offset += count;
+      index += 1;
+      if (index % yieldEvery === 0) {
+        onProgress?.(Math.min(durationMs, Math.round((offset / sampleRate) * 1000)), durationMs);
+        // 让出主线程：编码器内部有队列，这样既不憋内存，进度条和「取消」也一直响应
+        await yieldToMain();
+      }
+    }
+    await encoder.flush();
+    if (signal?.aborted) throw new VoiceError('aborted', '已取消');
+    if (failure) throw failure;
+  } catch (err) {
+    throw err instanceof VoiceError ? err : new VoiceError('unsupported', '离线音频编码失败');
+  } finally {
+    try {
+      encoder.close();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (packets.length === 0) throw new VoiceError('decode', '压缩后没有音频数据');
+
+  const last = packets[packets.length - 1];
+  const muxedDurationMs = Math.max(1, Math.min(durationMs, last.timeMs + OPUS_FRAME_MS));
+  const bytes = muxOpusWebM({
+    packets,
+    durationMs: muxedDurationMs,
+    codecPrivate,
+    sampleRate,
+    channels: 1,
+    frameMs: OPUS_FRAME_MS,
+  });
+
+  const blob = new Blob([bytes], { type: 'audio/webm' });
+  const bitsPerSecond = Math.round((blob.size * 8 * 1000) / muxedDurationMs);
+  const elapsedMs = Math.round(performance.now() - startedAt);
+  console.debug(
+    `[voice] 离线压缩 ${durationMs}ms → ${blob.size}B / ~${bitsPerSecond}bps / 用时 ${elapsedMs}ms`,
+  );
+  onProgress?.(muxedDurationMs, muxedDurationMs);
+
+  return {
+    blob,
+    mime: 'audio/webm',
+    durationMs: muxedDurationMs,
+    size: blob.size,
+    bitsPerSecond,
+    mode: 'offline',
+    elapsedMs,
+  };
+}
+
+const AUDIO_FILE_MAX_BYTES = 90 * 1024 * 1024;
+const AUDIO_FILE_BITRATES = new Set([320000, 160000, 80000, 40000, 20000]);
+const AUDIO_FILE_ENCODER_QUEUE_LIMIT = 8;
+
+function throwIfAudioFileAborted(signal) {
+  if (signal?.aborted) throw new VoiceError('aborted', '已取消');
+}
+
+function awaitWithAudioFileAbort(promise, signal) {
+  throwIfAudioFileAborted(signal);
+  if (!signal) return promise;
+
+  return new Promise((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      cleanup();
+      reject(new VoiceError('aborted', '已取消'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+async function waitForAudioFileEncoderCapacity(encoder, signal) {
+  while (encoder.encodeQueueSize >= AUDIO_FILE_ENCODER_QUEUE_LIMIT) {
+    throwIfAudioFileAborted(signal);
+    await new Promise((resolve, reject) => {
+      let timer = 0;
+      let settled = false;
+      const cleanup = () => {
+        encoder.removeEventListener('dequeue', onDequeue);
+        signal?.removeEventListener?.('abort', onAbort);
+        if (timer) clearTimeout(timer);
+      };
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const onDequeue = () => finish();
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new VoiceError('aborted', '已取消'));
+      };
+
+      encoder.addEventListener('dequeue', onDequeue, { once: true });
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      timer = setTimeout(finish, 50);
+      if (signal?.aborted) onAbort();
+      else if (encoder.encodeQueueSize < AUDIO_FILE_ENCODER_QUEUE_LIMIT) finish();
+    });
+  }
+  throwIfAudioFileAborted(signal);
+}
+
+function interpolateAudioFileSample(channel, position) {
+  if (!channel?.length) return 0;
+  const last = channel.length - 1;
+  const base = Math.min(last, Math.floor(position));
+  const next = Math.min(last, base + 1);
+  const fraction = Math.max(0, Math.min(1, position - base));
+  return channel[base] + (channel[next] - channel[base]) * fraction;
+}
+
+function mixAudioFileStereoSample(sourceChannels, position) {
+  const count = sourceChannels.length;
+  if (count === 1) {
+    const mono = interpolateAudioFileSample(sourceChannels[0], position);
+    return [mono, mono];
+  }
+
+  let left = interpolateAudioFileSample(sourceChannels[0], position);
+  let right = interpolateAudioFileSample(sourceChannels[1], position);
+  const surround = 0.70710678;
+
+  if (count === 4) {
+    left += interpolateAudioFileSample(sourceChannels[2], position) * surround;
+    right += interpolateAudioFileSample(sourceChannels[3], position) * surround;
+  } else if (count >= 3) {
+    left += interpolateAudioFileSample(sourceChannels[2], position) * surround;
+    right += interpolateAudioFileSample(sourceChannels[2], position) * surround;
+    if (count === 5) {
+      left += interpolateAudioFileSample(sourceChannels[3], position) * surround;
+      right += interpolateAudioFileSample(sourceChannels[4], position) * surround;
+    } else if (count >= 6) {
+      left += interpolateAudioFileSample(sourceChannels[4], position) * surround;
+      right += interpolateAudioFileSample(sourceChannels[5], position) * surround;
+      if (count === 7) {
+        const rear = interpolateAudioFileSample(sourceChannels[6], position) * surround;
+        left += rear;
+        right += rear;
+      } else if (count >= 8) {
+        left += interpolateAudioFileSample(sourceChannels[6], position) * surround;
+        right += interpolateAudioFileSample(sourceChannels[7], position) * surround;
+      }
+    }
+  }
+
+  return [Math.max(-1, Math.min(1, left)), Math.max(-1, Math.min(1, right))];
+}
+
+function makeAudioFileOpusFrame(sourceChannels, sourceRate, firstSample, totalSamples, outputChannels) {
+  const frameSamples = Math.round((OPUS_SAMPLE_RATE * OPUS_FRAME_MS) / 1000);
+  const frame = new Float32Array(frameSamples * outputChannels);
+  const lastSourceSample = Math.max(0, (sourceChannels[0]?.length ?? 1) - 1);
+
+  for (let index = 0; index < frameSamples; index += 1) {
+    const outputSample = firstSample + index;
+    if (outputSample >= totalSamples) break;
+    const sourcePosition = Math.min(lastSourceSample, (outputSample * sourceRate) / OPUS_SAMPLE_RATE);
+    if (outputChannels === 1) {
+      frame[index] = interpolateAudioFileSample(sourceChannels[0], sourcePosition);
+    } else {
+      const [left, right] = mixAudioFileStereoSample(sourceChannels, sourcePosition);
+      frame[index] = left;
+      frame[frameSamples + index] = right;
+    }
+  }
+
+  return frame;
+}
+
+/**
+ * 把完整音频文件离线压成 CBR Opus/WebM，供大文件本地压缩使用。
+ * WebAudio 仍会整段解码；编码转换只暂存 20ms 帧，不创建整段重采样副本。
+ *
+ * @param {Blob} file
+ * @param {{ bitrate?: number, signal?: AbortSignal,
+ *   onProgress?: (positionMs: number, totalMs: number) => void, maxBytes?: number }} [options]
+ * @returns {Promise<{ blob: Blob, mime: string, durationMs: number, size: number,
+ *   bitsPerSecond: number, mode: 'offline', elapsedMs: number }>}
+ */
+export async function encodeAudioFile(file, options = {}) {
+  const {
+    bitrate = 160000,
+    signal,
+    onProgress,
+    maxBytes = AUDIO_FILE_MAX_BYTES,
+  } = options;
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new VoiceError('unsupported', '没有可压缩的音频数据');
+  }
+  if (!AUDIO_FILE_BITRATES.has(bitrate)) {
+    throw new VoiceError('invalid_options', '码率必须是 320、160、80、40 或 20 kbps');
+  }
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    throw new VoiceError('invalid_options', 'maxBytes 必须是正整数');
+  }
+  if (onProgress != null && typeof onProgress !== 'function') {
+    throw new VoiceError('invalid_options', 'onProgress 必须是函数');
+  }
+  throwIfAudioFileAborted(signal);
+  if (!canEncodeOffline()) {
+    throw new VoiceError('unsupported', '这个浏览器不支持离线 Opus 编码');
+  }
+
+  const decoded = await decodeAudioFile(file, signal);
+  try {
+    throwIfAudioFileAborted(signal);
+    return await encodeDecodedAudioFile(decoded.buffer, {
+      bitrate,
+      signal,
+      onProgress,
+      maxBytes,
+      durationMs: decoded.sourceDurationMs,
+    });
+  } finally {
+    closeContext(decoded.context);
+  }
+}
+
+async function encodeDecodedAudioFile(buffer, { bitrate, signal, onProgress, maxBytes, durationMs }) {
+  const Encoder = window.AudioEncoder;
+  const AudioDataCtor = window.AudioData ?? globalThis.AudioData;
+  if (typeof Encoder !== 'function' || typeof AudioDataCtor !== 'function') {
+    throw new VoiceError('unsupported', '这个浏览器不支持离线 Opus 编码');
+  }
+  throwIfAudioFileAborted(signal);
+
+  const sourceRate = buffer.sampleRate;
+  const sourceChannelCount = buffer.numberOfChannels;
+  if (!Number.isFinite(sourceRate) || sourceRate <= 0 || !Number.isInteger(sourceChannelCount) || sourceChannelCount < 1) {
+    throw new VoiceError('decode', '音频采样率或声道数无效');
+  }
+  const sourceChannels = Array.from({ length: sourceChannelCount }, (_, index) => buffer.getChannelData(index));
+  const totalSamples = Math.max(1, Math.round((buffer.length * OPUS_SAMPLE_RATE) / sourceRate));
+  if (!Number.isSafeInteger(totalSamples)) throw new VoiceError('decode', '音频时长超出浏览器处理范围');
+  const sampleDurationMs = (totalSamples * 1000) / OPUS_SAMPLE_RATE;
+  if (Math.abs(sampleDurationMs - durationMs) > 1) {
+    throw new VoiceError('decode', '解码后的音频时长不一致');
+  }
+
+  // Opus 不接受单声道 320 kbps；单声道源复制成双声道帧以保留目标码率。
+  const outputChannels = sourceChannelCount > 1 || bitrate === 320000 ? 2 : 1;
+  const baseConfig = {
+    codec: 'opus',
+    sampleRate: OPUS_SAMPLE_RATE,
+    numberOfChannels: outputChannels,
+    bitrate,
+    bitrateMode: 'constant',
+  };
+  const tunedConfig = {
+    ...baseConfig,
+    opus: { application: 'audio', complexity: 10, frameDuration: OPUS_FRAME_MS * 1000, signal: 'music' },
+  };
+  let config = null;
+  const startedAt = performance.now();
+  if (typeof Encoder.isConfigSupported === 'function') {
+    for (const candidate of [tunedConfig, baseConfig]) {
+      throwIfAudioFileAborted(signal);
+      try {
+        const support = await awaitWithAudioFileAbort(Encoder.isConfigSupported(candidate), signal);
+        if (support?.supported) {
+          config = candidate;
+          break;
+        }
+      } catch (err) {
+        if (err instanceof VoiceError && err.code === 'aborted') throw err;
+      }
+    }
+  } else {
+    config = tunedConfig;
+  }
+  if (!config) throw new VoiceError('unsupported', '当前浏览器不支持所需码率的 CBR Opus 编码');
+  throwIfAudioFileAborted(signal);
+
+  const frameSamples = Math.round((OPUS_SAMPLE_RATE * OPUS_FRAME_MS) / 1000);
+  const frameCount = Math.ceil(totalSamples / frameSamples);
+  const packets = [];
+  let encodedBytes = 0;
+  let codecPrivate = null;
+  let firstTimestampUs = null;
+  let failure = null;
+  let encoder;
+
+  try {
+    encoder = new Encoder({
+      output(chunk, metadata) {
+        if (failure) return;
+        const description = metadata?.decoderConfig?.description;
+        if (!codecPrivate && description) codecPrivate = toBytes(description);
+        // Opus 的 lookahead 会在 flush 时产生补偿尾包，输出不与输入帧严格一一对应。
+        if (packets.length >= frameCount + 2) {
+          failure = new VoiceError('encode', 'Opus 编码输出超出完整音频时长');
+          return;
+        }
+        if (encodedBytes + chunk.byteLength > maxBytes) {
+          failure = new VoiceError('too_large', '压缩后的实际大小超过允许上限，已取消发送');
+          return;
+        }
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        if (data.byteLength === 0) {
+          failure = new VoiceError('encode', 'Opus 编码器返回了空数据');
+          return;
+        }
+        if (firstTimestampUs === null) firstTimestampUs = chunk.timestamp;
+        const expectedTimestampUs = firstTimestampUs + packets.length * OPUS_FRAME_MS * 1000;
+        if (!Number.isFinite(chunk.timestamp) || Math.abs(chunk.timestamp - expectedTimestampUs) > 1) {
+          failure = new VoiceError('encode', 'Opus 编码输出的时长或顺序不完整');
+          return;
+        }
+        encodedBytes += data.byteLength;
+        packets.push({ data, timeMs: Math.round((chunk.timestamp - firstTimestampUs) / 1000) });
+      },
+      error(error) {
+        failure = error instanceof VoiceError
+          ? error
+          : new VoiceError('encode', 'Opus 编码器发生错误');
+      },
+    });
+
+    try {
+      encoder.configure(config);
+    } catch (error) {
+      if (config === baseConfig) throw error;
+      encoder.configure(baseConfig);
+    }
+    if (!Number.isFinite(encoder.encodeQueueSize)) {
+      throw new VoiceError('unsupported', '当前浏览器无法限制 Opus 编码队列');
+    }
+
+    onProgress?.(0, durationMs);
+    for (let frameIndex = 0; frameIndex < frameCount; frameIndex += 1) {
+      throwIfAudioFileAborted(signal);
+      if (failure) throw failure;
+      await waitForAudioFileEncoderCapacity(encoder, signal);
+      if (failure) throw failure;
+
+      const firstSample = frameIndex * frameSamples;
+      const frame = makeAudioFileOpusFrame(
+        sourceChannels,
+        sourceRate,
+        firstSample,
+        totalSamples,
+        outputChannels,
+      );
+      const audioData = new AudioDataCtor({
+        format: 'f32-planar',
+        sampleRate: OPUS_SAMPLE_RATE,
+        numberOfFrames: frameSamples,
+        numberOfChannels: outputChannels,
+        timestamp: Math.round((firstSample * 1e6) / OPUS_SAMPLE_RATE),
+        data: frame,
+      });
+      try {
+        encoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
+
+      const submittedSamples = Math.min(totalSamples, firstSample + frameSamples);
+      if ((frameIndex + 1) % (1000 / OPUS_FRAME_MS) === 0 || frameIndex + 1 === frameCount) {
+        onProgress?.(Math.min(durationMs, Math.round((submittedSamples * 1000) / OPUS_SAMPLE_RATE)), durationMs);
+        await yieldToMain();
+      }
+    }
+
+    throwIfAudioFileAborted(signal);
+    if (failure) throw failure;
+    await awaitWithAudioFileAbort(encoder.flush(), signal);
+    throwIfAudioFileAborted(signal);
+    if (failure) throw failure;
+    if (packets.length < frameCount) {
+      throw new VoiceError('encode', 'Opus 编码输出不完整，无法封装完整音频');
+    }
+
+    const bytes = muxOpusWebM({
+      packets,
+      durationMs,
+      codecPrivate,
+      sampleRate: OPUS_SAMPLE_RATE,
+      channels: outputChannels,
+      frameMs: OPUS_FRAME_MS,
+    });
+    if (bytes.byteLength > maxBytes) {
+      throw new VoiceError('too_large', '封装后的音频超过允许上限，已取消发送');
+    }
+
+    const blob = new Blob([bytes], { type: 'audio/webm' });
+    if (blob.size === 0) throw new VoiceError('encode', '压缩后没有音频数据');
+    if (blob.size > maxBytes) throw new VoiceError('too_large', '封装后的音频超过允许上限，已取消发送');
+    const bitsPerSecond = Math.round((blob.size * 8 * 1000) / durationMs);
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    onProgress?.(durationMs, durationMs);
+
+    return {
+      blob,
+      mime: blob.type || 'audio/webm',
+      durationMs,
+      size: blob.size,
+      bitsPerSecond,
+      mode: 'offline',
+      elapsedMs,
+    };
+  } catch (error) {
+    if (signal?.aborted) throw new VoiceError('aborted', '已取消');
+    if (error instanceof VoiceError) throw error;
+    throw new VoiceError('encode', '离线音频编码失败');
+  } finally {
+    try {
+      if (encoder && encoder.state !== 'closed') encoder.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 等长实时压缩（降级路径）：解码 → MediaStreamDestination → MediaRecorder。
+ * 浏览器里没有非实时编码器时的唯一选择，压缩耗时 = 音频时长。
+ */
+async function encodeRealtime({ context, buffer }, { durationMs, bitrate = VOICE_FILE_BITS_PER_SECOND, onProgress, signal } = {}) {
+  const destination = context.createMediaStreamDestination();
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(destination);
+
+  let recorder;
+  try {
+    recorder = buildRecorder(destination.stream, pickVoiceMime(), { preferVariable: true, bitrate });
+  } catch (err) {
+    try {
+      source.disconnect();
+      context.close?.();
+    } catch {
+      /* ignore */
+    }
+    throw err instanceof VoiceError ? err : new VoiceError('unsupported', '无法启动音频编码器');
+  }
+
+  const chunks = [];
+  recorder.addEventListener('dataavailable', (event) => {
+    if (event.data && event.data.size > 0) chunks.push(event.data);
+  });
+
+  const startedAt = performance.now();
+  let aborted = false;
+  let stopTimer = 0;
+  let progressTimer = 0;
+  let safetyTimer = 0;
+  let settled = false;
+  let resolveStopped = () => {};
+  /** 录制真正结束（stop 事件 / error / 兜底超时）都会 resolve，绝不挂死界面 */
+  const stopped = new Promise((resolve) => {
+    resolveStopped = () => {
+      if (settled) return;
+      settled = true;
+      resolve(undefined);
+    };
+  });
+
+  const cleanup = () => {
+    if (stopTimer) clearTimeout(stopTimer);
+    if (progressTimer) clearInterval(progressTimer);
+    if (safetyTimer) clearTimeout(safetyTimer);
+    stopTimer = 0;
+    progressTimer = 0;
+    safetyTimer = 0;
+    try {
+      source.disconnect();
+    } catch {
+      /* ignore */
+    }
+    // context 的生命周期归 encodeVoiceFromFile 管（离线路径也在用它），这里不关
+  };
+
+  recorder.addEventListener('stop', () => resolveStopped(), { once: true });
+  recorder.addEventListener('error', () => resolveStopped(), { once: true });
+
+  const finish = () => {
+    if (settled) return;
+    try {
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+        return;
+      }
+    } catch {
+      /* 落到下面的兜底 resolve */
+    }
+    resolveStopped();
+  };
+
+  const abort = () => {
+    aborted = true;
+    finish();
+    try {
+      source.stop();
+    } catch {
+      /* ignore */
+    }
+    resolveStopped();
+  };
+  signal?.addEventListener?.('abort', abort, { once: true });
+
+  try {
+    recorder.start(TIMESLICE_MS);
+    // 只播到 durationMs（超出部分不编码）：start(when, offset, duration)
+    source.start(0, 0, Math.max(0.05, durationMs / 1000));
+
+    progressTimer = window.setInterval(() => {
+      const position = Math.min(durationMs, Math.round(performance.now() - startedAt));
+      onProgress?.(position, durationMs);
+    }, 200);
+    onProgress?.(0, durationMs);
+
+    source.onended = () => finish();
+    stopTimer = window.setTimeout(finish, durationMs + 150);
+    // 兜底：个别浏览器在 destination 流上不派发 stop，界面不能永远卡在「压缩中」
+    safetyTimer = window.setTimeout(() => {
+      finish();
+      resolveStopped();
+    }, durationMs + 5000);
+
+    await stopped;
+  } finally {
+    signal?.removeEventListener?.('abort', abort);
+    cleanup();
+  }
+
+  if (aborted) throw new VoiceError('aborted', '已取消');
+
+  const blob = new Blob(chunks, { type: recorder.mimeType || pickVoiceMime() || 'audio/webm' });
+  if (blob.size === 0) throw new VoiceError('decode', '压缩后没有音频数据');
+  const bitsPerSecond =
+    durationMs > 0 ? Math.round((blob.size * 8 * 1000) / durationMs) : 0;
+
+  return {
+    blob,
+    mime: blob.type || 'audio/webm',
+    durationMs,
+    size: blob.size,
+    bitsPerSecond,
+    mode: 'realtime',
+    elapsedMs: Math.round(performance.now() - startedAt),
+  };
+}
+
+/**
+ * 播放用的小工具：同一时间只允许一条语音在播。
+ * 用 Audio 对象而不是 <audio> 元素——气泡里不需要原生控件。
+ */
+export function createVoicePlayer() {
+  let audio = null;
+  let currentKey = null;
+  let onUpdate = null;
+
+  function release() {
+    if (!audio) return;
+    audio.onended = null;
+    audio.onerror = null;
+    audio.onpause = null;
+    audio.ontimeupdate = null;
+    try {
+      audio.pause();
+    } catch {
+      /* ignore */
+    }
+    audio.src = '';
+    audio = null;
+  }
+
+  function emit(state, position, duration) {
+    onUpdate?.(state, position, duration);
+  }
+
+  return {
+    /**
+     * @param {string} key 消息唯一键（相同键重复点击 = 暂停/继续）
+     * @param {string} url blob: URL
+     * @param {(state: 'playing'|'paused'|'ended'|'error', positionMs: number, durationMs: number) => void} update
+     */
+    toggle(key, url, update) {
+      if (audio && currentKey === key) {
+        if (audio.paused) {
+          void audio.play().catch(() => emit('error', 0, 0));
+        } else {
+          audio.pause();
+        }
+        return;
+      }
+
+      release();
+      currentKey = key;
+      onUpdate = update;
+
+      audio = new Audio();
+      audio.preload = 'metadata';
+      audio.src = url;
+
+      const durationOf = () => (Number.isFinite(audio.duration) ? audio.duration * 1000 : 0);
+
+      // MediaRecorder 产出的 WebM 常常没有写时长（duration 是 Infinity），
+      // 所以时长以「录制时实测的 durationMs」为准，这里只做补充。
+      audio.onloadedmetadata = () => {
+        if (!audio.paused && !audio.ended) emit('playing', (audio.currentTime || 0) * 1000, durationOf());
+      };
+      audio.ontimeupdate = () => {
+        emit(audio.paused ? 'paused' : 'playing', (audio.currentTime || 0) * 1000, durationOf());
+      };
+      // 用户点击自己的播放键暂停时，也要让气泡回到「可继续播放」的样子
+      audio.onpause = () => {
+        if (audio.ended) return;
+        emit('paused', (audio.currentTime || 0) * 1000, durationOf());
+      };
+      audio.onended = () => {
+        emit('ended', 0, durationOf());
+        release();
+        currentKey = null;
+      };
+      audio.onerror = () => {
+        emit('error', 0, 0);
+        release();
+        currentKey = null;
+      };
+
+      // 以 play() 的结果为准：resolve 即进入 playing，reject 才是真的失败。
+      // （不要用 loadedmetadata 猜状态——它可能晚于 play() 到达，把 playing 覆盖成 paused）
+      void audio
+        .play()
+        .then(() => {
+          emit('playing', (audio.currentTime || 0) * 1000, durationOf());
+        })
+        .catch(() => {
+          emit('error', 0, 0);
+          release();
+          currentKey = null;
+        });
+    },
+
+    /** 停止当前播放（切换会话/删除消息时调用） */
+    stop() {
+      currentKey = null;
+      onUpdate = null;
+      release();
+    },
+
+    get playingKey() {
+      return currentKey;
+    },
+  };
+}

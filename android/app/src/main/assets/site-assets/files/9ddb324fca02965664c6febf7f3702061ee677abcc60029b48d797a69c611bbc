@@ -1,0 +1,83 @@
+/**
+ * SoundFont 高质合成的渲染 worker（module worker，零构建）。
+ *
+ * 一个 worker 负责若干条 lane（见 soundfont-plan.js 的 assignLanesToWorkers）；
+ * 主线程把「这块区间该渲染哪几帧」派过来，它把每条 lane 的**未限幅浮点样本**甩回去。
+ * 相加 / 限幅 / MP3 编码都在主线程做（限幅是全曲反馈状态，不能拆）。
+ *
+ * 为什么用「常驻 + 多次往返」而不是 runWorker() 的一次性协议：
+ * 高质合成是流式的（边渲染边编码），一首 10 分钟的曲子要分几百块，
+ * 每块起一次 worker 光启动就是几秒 —— 那还不如单线程。
+ *
+ * 协议（与 soundfont-pool.js 对应）：
+ *   收 init：{ pcm(Int16Array，转移所有权), lanes: 音源[][], timelines, starts: Int32Array, outRate }
+ *        → 回 { type:'ready', laneCount }
+ *   收 render：{ index, from, to }（块区间，块边界由主线程统一规划）
+ *        → 回 { type:'chunk', index, buffers: ArrayBuffer[], lastActiveBlocks: number[], done }
+ *          （buffers 按 lanes 顺序，每个是 Float32Array 的底层缓冲，长度 = starts[to]-starts[from]）
+ *   任何异常 → { type:'error', message }
+ */
+
+import { createLaneEngine } from '../soundfont-lane.js';
+
+let engine = null;
+let starts = null;
+let laneCount = 0;
+
+self.addEventListener('message', (event) => {
+  const message = event?.data;
+  if (!message || typeof message !== 'object') return;
+
+  if (message.type === 'init') {
+    try {
+      const lanes = Array.isArray(message.lanes) ? message.lanes : [];
+      if (!Array.isArray(message.starts) && !(message.starts instanceof Int32Array)) {
+        throw new Error('worker 收到非法块边界');
+      }
+      starts = message.starts instanceof Int32Array ? message.starts : Int32Array.from(message.starts);
+      engine = createLaneEngine({
+        lanes,
+        timelines: message.timelines,
+        starts,
+        outRate: Number(message.outRate) || 44100,
+      });
+      laneCount = engine.laneCount;
+      self.postMessage({ type: 'ready', laneCount });
+    } catch (error) {
+      self.postMessage({ type: 'error', message: String(error?.message ?? error) });
+    }
+    return;
+  }
+
+  if (message.type === 'render') {
+    if (!engine) {
+      self.postMessage({ type: 'error', message: 'worker 还没初始化就收到了渲染请求' });
+      return;
+    }
+    const from = Math.max(0, Math.floor(Number(message.from) || 0));
+    const to = Math.min(starts.length - 1, Math.floor(Number(message.to) || 0));
+    if (!(to > from)) {
+      self.postMessage({ type: 'error', message: `worker 收到非法块区间 ${from}..${to}` });
+      return;
+    }
+    try {
+      const totalFrames = starts[to] - starts[from];
+      const buffers = [];
+      for (let lane = 0; lane < laneCount; lane += 1) buffers.push(new Float32Array(totalFrames));
+      const result = engine.renderRange(from, to, buffers);
+      // 直接把所有权交出去：一块 1.5 秒 × 几条 lane 就是几百 KB，复制不值当
+      self.postMessage(
+        {
+          type: 'chunk',
+          index: message.index,
+          buffers: buffers.map((buffer) => buffer.buffer),
+          lastActiveBlocks: result.lastActiveBlocks,
+          done: result.done,
+        },
+        buffers.map((buffer) => buffer.buffer),
+      );
+    } catch (error) {
+      self.postMessage({ type: 'error', message: String(error?.message ?? error) });
+    }
+  }
+});

@@ -1,0 +1,145 @@
+[
+  {
+    "tag": "windows-v1.0.6",
+    "name": "qiniao-1.0.6-setup.exe",
+    "size": 123436959,
+    "sha256": "DC8674FE52063ABD3C25B773F062A827A878089923E8C1E989D5EA3822A9F9CF",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.6/qiniao-1.0.6-setup.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.6/qiniao-1.0.6-setup.exe"
+  },
+  {
+    "tag": "windows-v1.0.6",
+    "name": "qiniao-1.0.6-portable.exe",
+    "size": 111966584,
+    "sha256": "7F0D5D15FF66B8064B3B80A36B50E06AA79BBD7F069CB7D6E2109B6DC287D809",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.6/qiniao-1.0.6-portable.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.6/qiniao-1.0.6-portable.exe"
+  },
+  {
+    "tag": "linux-v1.0.6",
+    "name": "qiniao-1.0.6-linux-x64.tar.gz",
+    "size": 125563701,
+    "sha256": "FCEB972C91FA0D0808F0A067170EC90BC879DDD2B48EF3AC8C72262CA5489E8F",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.6/qiniao-1.0.6-linux-x64.tar.gz",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.6/qiniao-1.0.6-linux-x64.tar.gz"
+  },
+  {
+    "tag": "linux-v1.0.6",
+    "name": "qiniao-1.0.6-linux-x64.deb",
+    "size": 125633890,
+    "sha256": "C1A156C8A978797F09B170B60E91C9C20793E1576F41432C548A79CFB5203F57",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.6/qiniao-1.0.6-linux-x64.deb",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.6/qiniao-1.0.6-linux-x64.deb"
+  },
+  {
+    "tag": "android-v1.0.6",
+    "name": "qiniao-1.0.6.apk",
+    "size": 3458308,
+    "sha256": "53C03392BD2F402F4F9CF852612F5379BDA892068BF985E83B91CE9293EF86DC",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.6/qiniao-1.0.6.apk",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.6/qiniao-1.0.6.apk"
+  },
+  {
+    "tag": "android-v1.0.7",
+    "name": "qiniao-1.0.7.apk",
+    "size": 4411325,
+    "sha256": "A284E43E09A5ADDC4A61D077913C7C01E8D01D31FEBC359C4CF62D265C7409F7",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.7/qiniao-1.0.7.apk",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.7/qiniao-1.0.7.apk"
+  },
+  {
+    "tag": "windows-v1.0.8",
+    "name": "qiniao-1.0.8-setup.exe",
+    "size": 123452257,
+    "sha256": "01F749911A454FF72D5483DB65EA406AEDB2E0688BA8AFEBAA3D99AB50CA6878",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.8/qiniao-1.0.8-setup.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.8/qiniao-1.0.8-setup.exe"
+  },
+  {
+    "tag": "windows-v1.0.8",
+    "name": "qiniao-1.0.8-portable.exe",
+    "size": 111973591,
+    "sha256": "5D3A8C0D20F48E25CE5A60FD8090773D9E7F5B447EDDA77C7AAB34CFB21DE029",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.8/qiniao-1.0.8-portable.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.8/qiniao-1.0.8-portable.exe"
+  },
+  {
+    "tag": "linux-v1.0.8",
+    "name": "qiniao-1.0.8-linux-x64.tar.gz",
+    "size": 125584200,
+    "sha256": "E01F41D5AFBCD005581C1C5DBBE150AFA3890B274B94511F54757575EF1D5246",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.8/qiniao-1.0.8-linux-x64.tar.gz",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.8/qiniao-1.0.8-linux-x64.tar.gz"
+  },
+  {
+    "tag": "linux-v1.0.8",
+    "name": "qiniao-1.0.8-linux-x64.deb",
+    "size": 125653798,
+    "sha256": "D99FDFE7346A2678F24436EF6B9D40232BC3480AB10589C89DDB921824C38E95",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.8/qiniao-1.0.8-linux-x64.deb",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.8/qiniao-1.0.8-linux-x64.deb"
+  },
+  {
+    "tag": "android-v1.0.8",
+    "name": "qiniao-1.0.8.apk",
+    "size": 4424069,
+    "sha256": "421EBDA8AF6F5E490E4B22D49903994453FD2CE2C5C341EDEAC533C2B5E2DFC8",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.8/qiniao-1.0.8.apk",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.8/qiniao-1.0.8.apk"
+  },
+  {
+    "tag": "windows-v1.0.9",
+    "name": "qiniao-1.0.9-setup.exe",
+    "size": 123453995,
+    "sha256": "D168949621743D21C19F6B921B84DA1F13F0B5B9EC8F81A623BCB7BC2249E6E7",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.9/qiniao-1.0.9-setup.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.9/qiniao-1.0.9-setup.exe"
+  },
+  {
+    "tag": "windows-v1.0.9",
+    "name": "qiniao-1.0.9-portable.exe",
+    "size": 111998117,
+    "sha256": "B3D8C492380D3C0A5473742F7862E1FB8970022E5B4A05D590321BDC11016727",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.9/qiniao-1.0.9-portable.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.9/qiniao-1.0.9-portable.exe"
+  },
+  {
+    "tag": "linux-v1.0.9",
+    "name": "qiniao-1.0.9-linux-x64.tar.gz",
+    "size": 125585877,
+    "sha256": "C13CE487926CD5DEC8F9460B1AA87862CD086B9864EE2EA4621398B00AB42CE5",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.9/qiniao-1.0.9-linux-x64.tar.gz",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.9/qiniao-1.0.9-linux-x64.tar.gz"
+  },
+  {
+    "tag": "linux-v1.0.9",
+    "name": "qiniao-1.0.9-linux-x64.deb",
+    "size": 125655842,
+    "sha256": "32BC0B09D77E458063F7A2735AA6D6EDDFC4E87E634DD0305034C5987885CABF",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.9/qiniao-1.0.9-linux-x64.deb",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.9/qiniao-1.0.9-linux-x64.deb"
+  },
+  {
+    "tag": "android-v1.0.9",
+    "name": "qiniao-1.0.9.apk",
+    "size": 4426124,
+    "sha256": "B7B82AF05C0FB211E89ED677E99FB9B9BA51C452AF82DB053DD20E6C64384129",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.9/qiniao-1.0.9.apk",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.9/qiniao-1.0.9.apk"
+  },
+  {
+    "tag": "android-v1.0.10",
+    "name": "qiniao-1.0.10.apk",
+    "size": 4426936,
+    "sha256": "B69F9A335E6EF723A88E385D3A2E72D091802EE9000A7BEECCC5D9126F9C0490",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.10/qiniao-1.0.10.apk",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.10/qiniao-1.0.10.apk"
+  },
+  {
+    "tag": "android-embedded-v1.0.0",
+    "name": "qiniao-embedded-1.0.0.apk",
+    "note": "独立内嵌版；发布 APK 后补充 size 与 sha256",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk"
+  }
+]

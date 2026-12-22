@@ -1,0 +1,72 @@
+/**
+ * Toast：右下角堆叠，进出都有动效；点击立即关闭。
+ * 用 aria-live="polite" 让屏幕阅读器也能收到（连接状态、发送失败等）。
+ */
+
+import { el } from './dom.js';
+import { icon } from './icons.js';
+import { TIMING } from './config.js';
+
+const TONE_GLYPH = {
+  ok: 'check',
+  warn: 'triangle-alert',
+  danger: 'triangle-alert',
+  info: 'sparkles',
+};
+
+let container = null;
+
+function getContainer() {
+  if (container && container.isConnected) return container;
+  container = el('div', {
+    class: 'toasts',
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-atomic': 'false',
+  });
+  document.getElementById('portal')?.append(container);
+  return container;
+}
+
+function dismiss(node) {
+  if (!node.isConnected || node.dataset.exiting === 'true') return;
+  node.dataset.exiting = 'true';
+  window.setTimeout(() => node.remove(), 220);
+}
+
+/**
+ * @param {string} message 正文
+ * @param {{ title?: string, tone?: 'info'|'ok'|'warn'|'danger', timeout?: number }} [options]
+ */
+export function toast(message, options = {}) {
+  if (!message) return null;
+  const tone = TONE_GLYPH[options.tone] ? options.tone : 'info';
+  const root = getContainer();
+
+  // 最多同时保留 4 条，超出的先移除最旧的一条
+  const existing = root.querySelectorAll('.toast:not([data-exiting="true"])');
+  if (existing.length >= 4) dismiss(existing[0]);
+
+  const node = el(
+    'div',
+    {
+      class: 'toast',
+      dataset: { tone },
+      role: 'status',
+    },
+    el('span', { class: 'toast__icon' }, icon(TONE_GLYPH[tone], { size: 15 })),
+    el(
+      'div',
+      { class: 'toast__content' },
+      options.title ? el('div', { class: 'toast__title', text: options.title }) : null,
+      el('div', { class: 'toast__body', text: message }),
+    ),
+  );
+
+  node.addEventListener('click', () => dismiss(node));
+  root.append(node);
+
+  const timeout = options.timeout ?? TIMING.toast;
+  if (timeout > 0) window.setTimeout(() => dismiss(node), timeout);
+  return node;
+}

@@ -1,0 +1,99 @@
+{
+  "name": "qiniao-bridge",
+  "version": "1.4.5",
+  "private": true,
+  "description": "栖鸟桥 · OneBot 转接桌面客户端（Windows / Linux）",
+  "main": "src/main/index.js",
+  "author": "QiNiao",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "smoke": "electron . --smoke",
+    "prepare:win": "node ../scripts/build-bridge-package.mjs win 1.4.5",
+    "prepare:linux": "node ../scripts/build-bridge-package.mjs linux 1.4.5",
+    "dist:win": "npm run prepare:win && node node_modules/electron-builder/cli.js --prepackaged ../windows-bridge/dist-v1.4.5/win-unpacked --win portable nsis --x64 --config.directories.output=../windows-bridge/dist-v1.4.5 --config.win.signAndEditExecutable=false --config.win.signExecutable=false",
+    "dist:linux": "npm run prepare:linux && node node_modules/electron-builder/cli.js --prepackaged ../linux-bridge/dist-v1.4.5/linux-unpacked --linux tar.gz --x64 --config.directories.output=../linux-bridge/dist-v1.4.5",
+    "verify:win": "node ../scripts/verify-bridge-package.mjs ../windows-bridge/dist-v1.4.5/win-unpacked/resources/app.asar",
+    "verify:linux": "node ../scripts/verify-bridge-package.mjs ../linux-bridge/dist-v1.4.5/linux-unpacked/resources/app.asar"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.qiniao.ephemeral.bridge",
+    "productName": "栖鸟桥",
+    "copyright": "Copyright © 2026 QiNiao",
+    "asar": true,
+    "compression": "normal",
+    "npmRebuild": false,
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "node_modules/ws/**/*",
+      "!**/*.map"
+    ],
+    "extraResources": [
+      {
+        "from": "assets",
+        "to": "assets"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "portable": {
+      "artifactName": "qiniao-bridge-${version}-win-portable.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": false,
+      "createStartMenuShortcut": true,
+      "shortcutName": "栖鸟桥",
+      "uninstallDisplayName": "栖鸟桥 ${version}",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "deleteAppDataOnUninstall": false,
+      "include": "installer.nsh",
+      "artifactName": "qiniao-bridge-${version}-win-setup.${ext}"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "tar.gz",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Utility",
+      "icon": "assets/logo.png",
+      "maintainer": "QiNiao",
+      "artifactName": "qiniao-bridge-${version}-linux-x64.${ext}"
+    }
+  }
+}

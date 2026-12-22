@@ -1,0 +1,1593 @@
+/**
+ * 站点 SPA · 交互式 API 与协议参考视图（路由 `/docs/api`）。
+ *
+ * 挂载契约（由 site/router 调用）：
+ *   export function mount(container, ctx) → cleanup
+ *   export default mount
+ *
+ * 严格约束：
+ *   - 仅 import 同层站点数据模块 `../api-docs-data.js`，严禁触碰聊天栈；
+ *   - CSP 合规：零内联脚本、零外链资源，动态内容一律 createElement + textContent，
+ *     仅静态内联 SVG 图标使用 innerHTML；
+ *   - 卸载时清理所有事件监听、IntersectionObserver、MediaQueryList 监听与定时器。
+ */
+
+import {
+  API_VERSION,
+  AUTH_FILTERS,
+  AUTH_SCHEMES,
+  ERROR_CODES,
+  ERROR_ENVELOPE_NOTES,
+  ERROR_ENVELOPE_SNIPPET,
+  HERO_METRICS,
+  HTTP_DOMAINS,
+  IM_WS_CLIENT_FRAMES,
+  IM_WS_HANDSHAKE_SNIPPET,
+  IM_WS_SERVER_FRAMES,
+  ONEBOT_ACTION_FILTERS,
+  ONEBOT_ACTIONS,
+  ONEBOT_CONNECTION,
+  ONEBOT_EVENTS,
+  ONEBOT_RETCODES,
+  ONEBOT_SEGMENTS,
+} from '../api-docs-data.js';
+import { createDocsHeader, lockDocsScroll, unlockDocsScroll } from '../docs-ui.js';
+
+/* ------------------------------- 静态图标 ------------------------------- */
+
+const ICON_COPY =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/></svg>';
+
+const ICON_CHECK =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8"/></svg>';
+
+const ICON_SEARCH =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.8"/><path d="m10.8 10.8 3 3"/></svg>';
+
+const ICON_CHEVRON =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 6.2 3.5 3.6 3.5-3.6"/></svg>';
+
+const ICON_MENU =
+  '<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.8h13M2.5 9h10M2.5 13.2h13"/></svg>';
+
+const ICON_CLOSE =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+
+const ONEBOT_FRAME_SNIPPET = `// 1) 调用动作（Bot → 栖鸟）
+→ {
+    "action": "send_group_msg",
+    "params": {
+      "group_id": 300001,
+      "message": [
+        { "type": "at", "data": { "qq": "100001" } },
+        { "type": "text", "data": { "text": " 你好，栖鸟！" } }
+      ]
+    },
+    "echo": "req-001"
+  }
+
+// 2) 动作回执（栖鸟 → Bot）
+← {
+    "status": "ok",
+    "retcode": 0,
+    "data": { "message_id": 42 },
+    "echo": "req-001"
+  }`;
+
+const ONEBOT_STATUS_META = {
+  ok: { label: '已实现', tone: 'ok' },
+  index_200: { label: '按索引返回/200', tone: 'warn' },
+  honest_empty: { label: '诚实空值', tone: 'mute' },
+  always_200: { label: '恒 200', tone: 'warn' },
+  unsupported_201: { label: '不支持 201', tone: 'danger' },
+};
+
+const ONEBOT_CAT_LABEL = {
+  standard: '标准',
+  extension: '扩展',
+  redpacket: 'Token 红包',
+};
+
+const AUTH_BADGE_TONE = {
+  公开: 'public',
+  '公开+PoW': 'pow',
+  JWT: 'jwt',
+  'JWT+PoW': 'jwt',
+  'Agent Token': 'bridge',
+  Admin: 'admin',
+  Root: 'root',
+};
+
+/* ------------------------------- 小工具 ------------------------------- */
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function iconSpan(svg, className = 'api-icon') {
+  const span = el('span', className);
+  span.setAttribute('aria-hidden', 'true');
+  span.innerHTML = svg;
+  return span;
+}
+
+function resolveOrigins() {
+  const fallback = 'https://example.com';
+  let httpOrigin = fallback;
+  try {
+    if (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null') {
+      httpOrigin = window.location.origin.replace(/\/+$/, '');
+    }
+  } catch {
+    httpOrigin = fallback;
+  }
+  const wsOrigin = httpOrigin.replace(/^http/i, 'ws');
+  return { httpOrigin, wsOrigin };
+}
+
+function escapeShellSingleQuote(str) {
+  return String(str).replace(/'/g, `'\\''`);
+}
+
+function buildCurlCommand(ep, httpOrigin) {
+  const isSse = ep.method === 'SSE';
+  const httpMethod = isSse ? 'GET' : ep.method;
+  const samplePath = ep.path
+    .replace(/:slug\b/g, 'getting-started')
+    .replace(/:kind\b/g, 'user')
+    .replace(/:agentId\b/g, 'ag_01')
+    .replace(/:userId\b/g, '100002')
+    .replace(/:botId\b/g, '200001')
+    .replace(/:ruleId\b/g, 'rl_01')
+    .replace(/:memoryId\b/g, 'mem_01')
+    .replace(/:file\b/g, 'screenshot.png')
+    .replace(/:id\b/g, '100001');
+
+  const query = ep.curl?.query ? `?${ep.curl.query}` : '';
+  const url = `${httpOrigin}${samplePath}${query}`;
+
+  const lines = [];
+  const flags = [];
+  if (ep.curl?.extraFlags?.length) flags.push(...ep.curl.extraFlags);
+  if (httpMethod !== 'GET') flags.push(`-X ${httpMethod}`);
+
+  const head = flags.length ? `curl ${flags.join(' ')} "${url}"` : `curl "${url}"`;
+  lines.push(head);
+
+  if (ep.curl?.accept) {
+    lines.push(`  -H "Accept: ${ep.curl.accept}"`);
+  }
+
+  if (ep.auth === 'Agent Token') {
+    lines.push('  -H "Authorization: Bearer qnb_<AGENT_TOKEN>"');
+  } else if (ep.auth === 'JWT' || ep.auth === 'JWT+PoW' || ep.auth === 'Admin' || ep.auth === 'Root') {
+    lines.push('  -H "Authorization: Bearer <ACCESS_TOKEN>"');
+  }
+
+  if (ep.curl?.multipart?.length) {
+    for (const part of ep.curl.multipart) {
+      lines.push(`  ${part}`);
+    }
+  } else if (ep.curl?.binary) {
+    lines.push(`  -H "Content-Type: ${ep.curl.contentType || 'application/octet-stream'}"`);
+    lines.push(`  --data-binary "@${ep.curl.binary}"`);
+  } else if (ep.curl?.body) {
+    lines.push('  -H "Content-Type: application/json"');
+    const json = JSON.stringify(ep.curl.body, null, 2)
+      .split('\n')
+      .map((line, idx) => (idx === 0 ? line : `  ${line}`))
+      .join('\n');
+    lines.push(`  -d '${escapeShellSingleQuote(json)}'`);
+  }
+
+  return lines.join(' \\\n');
+}
+
+function renderPathNodes(pathStr) {
+  const frag = document.createDocumentFragment();
+  const tokens = String(pathStr).split(/(:[a-zA-Z0-9_]+)/g);
+  for (const token of tokens) {
+    if (!token) continue;
+    if (token.startsWith(':')) {
+      frag.appendChild(el('span', 'api-path__param', token));
+    } else {
+      frag.appendChild(document.createTextNode(token));
+    }
+  }
+  return frag;
+}
+
+function buildSearchText(ep, domainTitle) {
+  const parts = [
+    ep.method,
+    ep.path,
+    ep.summary,
+    ep.desc || '',
+    ep.auth,
+    domainTitle,
+    ...(ep.params || []).map((p) => `${p.name} ${p.type} ${p.desc}`),
+    ...(ep.notes || []),
+    ep.response?.shape || '',
+  ];
+  return parts.join(' ').toLowerCase();
+}
+
+function statusBucketClass(statusCode) {
+  const n = Number(statusCode);
+  if (n >= 500) return 'api-http--5xx';
+  if (n === 429) return 'api-http--429';
+  if (n === 401 || n === 403) return 'api-http--40x';
+  return 'api-http--4xx';
+}
+
+/* ------------------------------- 主视图 ------------------------------- */
+
+/**
+ * 挂载交互式 API 文档视图。
+ * @param {HTMLElement} container router 提供的视图挂载点
+ * @param {{ path?: string, params?: object, query?: object, role?: string, navigate?: Function }} ctx
+ * @returns {() => void} cleanup
+ */
+export function mount(container, ctx = {}) {
+  if (!container) return () => {};
+
+  const navigate = typeof ctx?.navigate === 'function' ? ctx.navigate : null;
+  const { httpOrigin, wsOrigin } = resolveOrigins();
+
+  const bus = {
+    disposed: false,
+    listeners: [],
+    timers: new Set(),
+    observer: null,
+    desktopQuery: null,
+    desktopHandler: null,
+  };
+
+  function on(target, type, handler, options) {
+    if (!target) return;
+    target.addEventListener(type, handler, options);
+    bus.listeners.push(() => target.removeEventListener(type, handler, options));
+  }
+
+  function later(fn, ms) {
+    const id = setTimeout(() => {
+      bus.timers.delete(id);
+      if (!bus.disposed) fn();
+    }, ms);
+    bus.timers.add(id);
+    return id;
+  }
+
+  function cleanup() {
+    bus.disposed = true;
+    lockApiBodyScroll(false);
+    for (const off of bus.listeners) {
+      try {
+        off();
+      } catch {
+        /* ignore */
+      }
+    }
+    bus.listeners.length = 0;
+    for (const id of bus.timers) clearTimeout(id);
+    bus.timers.clear();
+    if (bus.observer) {
+      try {
+        bus.observer.disconnect();
+      } catch {
+        /* ignore */
+      }
+      bus.observer = null;
+    }
+    if (bus.desktopQuery && bus.desktopHandler) {
+      try {
+        if (typeof bus.desktopQuery.removeEventListener === 'function') {
+          bus.desktopQuery.removeEventListener('change', bus.desktopHandler);
+        } else if (typeof bus.desktopQuery.removeListener === 'function') {
+          bus.desktopQuery.removeListener(bus.desktopHandler);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /* 剪贴板复制（兼容非 HTTPS 本地开发 fallback） */
+  const liveRegion = el('span', 'api-sr-only');
+  liveRegion.setAttribute('role', 'status');
+  liveRegion.setAttribute('aria-live', 'polite');
+
+  async function copyText(text, triggerBtn, labelNode, idleText) {
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied || bus.disposed) return;
+
+    liveRegion.textContent = '已复制到剪贴板';
+    if (triggerBtn) {
+      triggerBtn.dataset.copied = 'true';
+      const iconEl = triggerBtn.querySelector('.api-icon');
+      if (iconEl) iconEl.innerHTML = ICON_CHECK;
+      if (labelNode) labelNode.textContent = '已复制';
+      later(() => {
+        delete triggerBtn.dataset.copied;
+        if (iconEl) iconEl.innerHTML = ICON_COPY;
+        if (labelNode && idleText !== undefined) labelNode.textContent = idleText;
+      }, 1700);
+    }
+  }
+
+  function makeCopyButton(getText, { label = '复制', ariaLabel = '复制到剪贴板', compact = false } = {}) {
+    const btn = el('button', compact ? 'api-copy-btn api-copy-btn--compact' : 'api-copy-btn');
+    btn.type = 'button';
+    btn.setAttribute('aria-label', ariaLabel);
+    btn.appendChild(iconSpan(ICON_COPY));
+    const textSpan = label ? el('span', 'api-copy-btn__text', label) : null;
+    if (textSpan) btn.appendChild(textSpan);
+    on(btn, 'click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const val = typeof getText === 'function' ? getText() : getText;
+      void copyText(val, btn, textSpan, label);
+    });
+    return btn;
+  }
+
+  function makeCodeCard({ title, code, notes = [], copyLabel = '复制' }) {
+    const card = el('div', 'api-codecard');
+    const bar = el('div', 'api-codecard__bar');
+    const dots = el('span', 'api-codecard__dots');
+    dots.setAttribute('aria-hidden', 'true');
+    dots.append(el('i'), el('i'), el('i'));
+    bar.append(dots, el('span', 'api-codecard__title', title));
+    bar.appendChild(makeCopyButton(code, { label: copyLabel, ariaLabel: `复制 ${title}` }));
+    card.appendChild(bar);
+
+    const pre = el('pre', 'api-codecard__body');
+    const codeEl = el('code', '', code);
+    pre.appendChild(codeEl);
+    card.appendChild(pre);
+
+    if (notes.length > 0) {
+      const ul = el('ul', 'api-codecard__notes');
+      for (const note of notes) {
+        ul.appendChild(el('li', '', note));
+      }
+      card.appendChild(ul);
+    }
+    return card;
+  }
+
+  /* ----------------------------------------------------------------------
+     整体骨架
+     ---------------------------------------------------------------------- */
+  const root = el('div', 'view--api-docs docs-hub-root');
+  root.dataset.apiDocs = '';
+  root.appendChild(liveRegion);
+
+  /* ======================= 1. 与使用文档共享的文档中心头部 ======================= */
+  const docsHeader = createDocsHeader({
+    active: 'api',
+    title: '栖鸟 API 与协议参考',
+    description:
+      '面向客户端开发者与 OneBot 11 生态维护者的协议手册：HTTP REST、实时统计 SSE、人类 IM WebSocket、OneBot 11 动作 / 消息段 / 事件与桥客户端配对协议。',
+    version: API_VERSION,
+    navigate,
+    action: { href: '/download', label: '下载栖鸟桥' },
+    apiClass: true,
+    titleHook: true,
+  });
+  const hero = docsHeader.element;
+  const heroWrap = docsHeader.extra;
+
+  /* Live Base-URL Bar */
+  const baseUrls = [
+    { label: 'HTTP REST / SSE', tag: 'BASE URL', value: httpOrigin },
+    { label: '人类 IM WebSocket', tag: 'CLIENT WS', value: `${wsOrigin}/ws` },
+    { label: 'OneBot 11 WebSocket', tag: 'BOT WS', value: `${wsOrigin}/onebot/v11/ws/<Bot UID>` },
+  ];
+
+  const urlsGrid = el('div', 'api-urls');
+  for (const item of baseUrls) {
+    const uCard = el('div', 'api-url-card');
+    const uMeta = el('div', 'api-url-card__head');
+    uMeta.append(el('span', 'api-url-card__label', item.label), el('span', 'api-url-card__tag', item.tag));
+    const uRow = el('div', 'api-url-card__row');
+    const uCode = el('code', 'api-url-card__val', item.value);
+    uRow.append(uCode, makeCopyButton(item.value, { label: '复制', ariaLabel: `复制 ${item.label} 地址`, compact: true }));
+    uCard.append(uMeta, uRow);
+    urlsGrid.appendChild(uCard);
+  }
+  heroWrap.appendChild(urlsGrid);
+
+  /* Compact Telemetry Strip */
+  const metricsList = el('dl', 'api-metrics');
+  for (const m of HERO_METRICS) {
+    const mItem = el('div', 'api-metrics__item');
+    mItem.append(el('dt', 'api-metrics__val', m.value), el('dd', 'api-metrics__label', m.label));
+    metricsList.appendChild(mItem);
+  }
+  heroWrap.appendChild(metricsList);
+
+  root.appendChild(hero);
+
+  /* ============================ 2. Main Shell & Sidebar ============================ */
+  const shell = el('div', 'api-shell wrap');
+
+  /* Mobile bar (<1024px) */
+  const mobileBar = el('div', 'api-mobile-bar');
+  const drawerToggle = el('button', 'api-mobile-bar__btn');
+  drawerToggle.type = 'button';
+  drawerToggle.setAttribute('aria-expanded', 'false');
+  drawerToggle.setAttribute('aria-controls', 'api-docs-drawer');
+  drawerToggle.append(iconSpan(ICON_MENU), el('span', '', '目录与筛选'));
+  const mobileStatus = el('span', 'api-mobile-bar__status', '全部协议与端点');
+  mobileBar.append(drawerToggle, mobileStatus);
+  shell.appendChild(mobileBar);
+
+  const grid = el('div', 'api-grid');
+  grid.dataset.drawer = 'closed';
+
+  const scrim = el('div', 'api-scrim');
+  scrim.hidden = true;
+
+  /* Sidebar */
+  const aside = el('aside', 'api-aside');
+  aside.id = 'api-docs-drawer';
+  aside.setAttribute('aria-label', 'API 文档目录与筛选');
+
+  const panel = el('div', 'api-aside__panel');
+
+  const drawerHeader = el('div', 'api-aside__mobile-head');
+  drawerHeader.appendChild(el('span', 'api-aside__mobile-title', '目录与筛选'));
+  const drawerClose = el('button', 'api-aside__close');
+  drawerClose.type = 'button';
+  drawerClose.setAttribute('aria-label', '关闭目录抽屉');
+  drawerClose.appendChild(iconSpan(ICON_CLOSE));
+  drawerHeader.appendChild(drawerClose);
+  panel.appendChild(drawerHeader);
+
+  /* Search box */
+  const searchWrap = el('div', 'api-search');
+  searchWrap.appendChild(iconSpan(ICON_SEARCH, 'api-search__icon'));
+  const searchInput = el('input', 'api-search__input');
+  searchInput.type = 'search';
+  searchInput.placeholder = '搜索路径、动作、WS 帧或错误码…';
+  searchInput.setAttribute('aria-label', '搜索 API 端点、OneBot 动作、WS 帧或错误码');
+  searchInput.autocomplete = 'off';
+  searchInput.spellcheck = false;
+  const searchHint = el('kbd', 'api-search__kbd', '/');
+  const searchClear = el('button', 'api-search__clear');
+  searchClear.type = 'button';
+  searchClear.hidden = true;
+  searchClear.setAttribute('aria-label', '清空搜索');
+  searchClear.appendChild(iconSpan(ICON_CLOSE));
+  searchWrap.append(searchInput, searchHint, searchClear);
+  panel.appendChild(searchWrap);
+
+  /* Auth/Protocol filter chips */
+  const filterBlock = el('div', 'api-filter-block');
+  filterBlock.appendChild(el('div', 'api-aside__label', '鉴权与协议筛选'));
+  const filterChipsWrap = el('div', 'api-chips');
+  filterChipsWrap.setAttribute('role', 'group');
+  filterChipsWrap.setAttribute('aria-label', '按鉴权或协议筛选');
+
+  const authChipButtons = new Map();
+  for (const f of AUTH_FILTERS) {
+    const chip = el('button', 'api-chip', f.label);
+    chip.type = 'button';
+    chip.dataset.filter = f.id;
+    chip.setAttribute('aria-pressed', f.id === 'all' ? 'true' : 'false');
+    if (f.id === 'all') chip.classList.add('is-active');
+    authChipButtons.set(f.id, chip);
+    filterChipsWrap.appendChild(chip);
+  }
+  filterBlock.appendChild(filterChipsWrap);
+  panel.appendChild(filterBlock);
+
+  /* TOC Navigation */
+  const tocNav = el('nav', 'api-toc');
+  tocNav.setAttribute('aria-label', '章节导航');
+
+  const tocLinks = new Map();
+  const domainTocCounts = new Map();
+
+  function addTocLink(id, num, label, { sub = false, countText = '' } = {}) {
+    const a = el('a', sub ? 'api-toc__link api-toc__link--sub' : 'api-toc__link');
+    a.href = `#${id}`;
+    a.dataset.target = id;
+    if (num) a.appendChild(el('span', 'api-toc__num', num));
+    a.appendChild(el('span', 'api-toc__text', label));
+    let badge = null;
+    if (countText !== null && (sub || countText)) {
+      badge = el('span', 'api-toc__count', countText);
+      a.appendChild(badge);
+    }
+    tocLinks.set(id, a);
+    return { link: a, badge };
+  }
+
+  const tocTopList = el('div', 'api-toc__group');
+  tocTopList.appendChild(el('div', 'api-aside__label', '章节目录'));
+  tocTopList.appendChild(addTocLink('sec-auth', '01', '快速上手与鉴权').link);
+  tocTopList.appendChild(addTocLink('sec-http', '02', 'HTTP REST & SSE').link);
+
+  const tocDomains = el('div', 'api-toc__sublist');
+  for (const domain of HTTP_DOMAINS) {
+    const { link, badge } = addTocLink(domain.id, '', domain.title, {
+      sub: true,
+      countText: String(domain.endpoints.length),
+    });
+    domainTocCounts.set(domain.id, badge);
+    tocDomains.appendChild(link);
+  }
+  tocTopList.appendChild(tocDomains);
+
+  const { link: obTocLink, badge: obTocCount } = addTocLink('sec-onebot', '03', 'OneBot 11 协议', {
+    countText: String(ONEBOT_ACTIONS.length),
+  });
+  tocTopList.appendChild(obTocLink);
+
+  const tocObSubs = el('div', 'api-toc__sublist');
+  tocObSubs.appendChild(addTocLink('ob-connect', '', '连接与鉴权规范', { sub: true, countText: null }).link);
+  tocObSubs.appendChild(addTocLink('ob-actions', '', '74 个动作清单', { sub: true, countText: null }).link);
+  tocObSubs.appendChild(addTocLink('ob-events', '', '5 类事件与 25 消息段', { sub: true, countText: null }).link);
+  tocObSubs.appendChild(addTocLink('ob-retcode', '', 'Retcode 映射表', { sub: true, countText: null }).link);
+  tocTopList.appendChild(tocObSubs);
+
+  const { link: wsTocLink, badge: wsTocCount } = addTocLink('sec-imws', '04', '人类 IM WebSocket', {
+    countText: String(IM_WS_CLIENT_FRAMES.length + IM_WS_SERVER_FRAMES.length),
+  });
+  tocTopList.appendChild(wsTocLink);
+
+  const { link: errTocLink, badge: errTocCount } = addTocLink('sec-errors', '05', '统一错误码速查', {
+    countText: String(ERROR_CODES.length),
+  });
+  tocTopList.appendChild(errTocLink);
+
+  tocNav.appendChild(tocTopList);
+  panel.appendChild(tocNav);
+  aside.appendChild(panel);
+
+  /* Main content column */
+  const content = el('div', 'api-content');
+
+  /* Active filter status bar */
+  const filterBanner = el('div', 'api-filter-banner');
+  filterBanner.hidden = true;
+  filterBanner.setAttribute('role', 'status');
+  filterBanner.setAttribute('aria-live', 'polite');
+  const filterBannerText = el('span', 'api-filter-banner__text');
+  const filterResetBtn = el('button', 'api-filter-banner__reset', '重置筛选');
+  filterResetBtn.type = 'button';
+  filterBanner.append(filterBannerText, filterResetBtn);
+  content.appendChild(filterBanner);
+
+  /* ----------------------------------------------------------------------
+     SECTION 01 · 快速上手与鉴权约定
+     ---------------------------------------------------------------------- */
+  const secAuth = el('section', 'api-section');
+  secAuth.id = 'sec-auth';
+  secAuth.dataset.section = 'sec-auth';
+
+  const secAuthHead = el('div', 'api-section__head');
+  secAuthHead.append(
+    el('span', 'api-section__num', '01 · QUICKSTART & AUTH'),
+    el('h2', 'api-section__title', '快速上手与鉴权约定'),
+    el(
+      'p',
+      'api-section__desc',
+      '所有 HTTP 接口默认挂在 /api（健康检查为 /healthz），默认 JSON 编解码与 Cache-Control: no-store。以下五种机制覆盖人类端、Bot 端与本地桥客户端的全部鉴权与限流边界。',
+    ),
+  );
+  secAuth.appendChild(secAuthHead);
+
+  const authGrid = el('div', 'api-auth-grid');
+  for (const scheme of AUTH_SCHEMES) {
+    const card = el('article', 'api-ed-card');
+    card.append(
+      el('span', 'api-ed-card__tag', scheme.tag),
+      el('h3', 'api-ed-card__title', scheme.title),
+      el('code', 'api-ed-card__header', scheme.header),
+      el('p', 'api-ed-card__summary', scheme.summary),
+    );
+    const list = el('ul', 'api-ed-card__list');
+    for (const b of scheme.bullets) {
+      list.appendChild(el('li', '', b));
+    }
+    card.appendChild(list);
+    authGrid.appendChild(card);
+  }
+  secAuth.appendChild(authGrid);
+
+  const envelopeBlock = el('div', 'api-subblock');
+  envelopeBlock.appendChild(el('h3', 'api-subblock__title', '统一错误响应体与滑动续期头'));
+  envelopeBlock.appendChild(
+    makeCodeCard({
+      title: 'UNIFIED ERROR ENVELOPE · APPLICATION/JSON',
+      code: ERROR_ENVELOPE_SNIPPET,
+      notes: ERROR_ENVELOPE_NOTES,
+      copyLabel: '复制示例',
+    }),
+  );
+  secAuth.appendChild(envelopeBlock);
+  content.appendChild(secAuth);
+
+  /* ----------------------------------------------------------------------
+     SECTION 02 · HTTP REST & SSE 接口目录
+     ---------------------------------------------------------------------- */
+  const secHttp = el('section', 'api-section');
+  secHttp.id = 'sec-http';
+  secHttp.dataset.section = 'sec-http';
+
+  const secHttpHead = el('div', 'api-section__head');
+  secHttpHead.append(
+    el('span', 'api-section__num', '02 · HTTP REST & SSE'),
+    el('h2', 'api-section__title', 'HTTP REST & SSE 接口目录'),
+    el(
+      'p',
+      'api-section__desc',
+      '点击任意端点展开参数表、响应结构、注意事项及自动注入当前站点域名的实时 cURL 命令；可配合左侧搜索框与鉴权标签快速筛选。',
+    ),
+  );
+  secHttp.appendChild(secHttpHead);
+
+  const httpEmpty = el('div', 'api-empty');
+  httpEmpty.hidden = true;
+  httpEmpty.append(
+    el('p', 'api-empty__title', '没有匹配的 HTTP / SSE 端点'),
+    el('p', 'api-empty__desc', '当前筛选条件下未命中 HTTP 端点；可查看下方 OneBot 11 / WebSocket / 错误码结果，或重置筛选条件。'),
+  );
+  secHttp.appendChild(httpEmpty);
+
+  const domainRefs = [];
+
+  function buildEndpointBody(ep) {
+    const body = el('div', 'api-ep__body');
+
+    if (ep.desc) {
+      body.appendChild(el('p', 'api-ep__desc', ep.desc));
+    }
+
+    if (ep.params && ep.params.length > 0) {
+      const pTitle = el('h4', 'api-ep__subhead', '请求参数');
+      body.appendChild(pTitle);
+
+      const tWrap = el('div', 'api-table-wrap');
+      const table = el('table', 'api-table api-table--params');
+      const thead = el('thead');
+      const hr = el('tr');
+      for (const h of ['参数名', '位置', '类型', '约束 / 说明']) {
+        hr.appendChild(el('th', '', h));
+      }
+      thead.appendChild(hr);
+      table.appendChild(thead);
+
+      const tbody = el('tbody');
+      for (const p of ep.params) {
+        const tr = el('tr');
+        const nameTd = el('td', 'api-table__mono');
+        nameTd.appendChild(el('code', '', p.name));
+        if (p.req) {
+          nameTd.appendChild(el('span', 'api-req-dot', '必填'));
+        }
+        const locTd = el('td');
+        locTd.appendChild(el('span', 'api-loc-pill', p.loc));
+        const typeTd = el('td', 'api-table__mono');
+        typeTd.appendChild(el('code', 'api-type-code', p.type));
+        const descTd = el('td', '', p.desc);
+        tr.append(nameTd, locTd, typeTd, descTd);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      tWrap.appendChild(table);
+      body.appendChild(tWrap);
+    }
+
+    /* Response */
+    if (ep.response) {
+      const rHead = el('div', 'api-ep__resp-head');
+      rHead.append(
+        el('h4', 'api-ep__subhead', '响应结构'),
+        el('span', 'api-status-pill', ep.response.status),
+      );
+      body.appendChild(rHead);
+      const rPre = el('pre', 'api-resp-pre');
+      rPre.appendChild(el('code', '', ep.response.shape));
+      body.appendChild(rPre);
+    }
+
+    /* Notes */
+    if (ep.notes && ep.notes.length > 0) {
+      const nTitle = el('h4', 'api-ep__subhead', '错误码与行为约定');
+      const ul = el('ul', 'api-ep__notes');
+      for (const n of ep.notes) {
+        ul.appendChild(el('li', '', n));
+      }
+      body.append(nTitle, ul);
+    }
+
+    /* Live cURL */
+    const curlStr = buildCurlCommand(ep, httpOrigin);
+    body.appendChild(
+      makeCodeCard({
+        title: `LIVE CURL · ${ep.method} ${ep.path}`,
+        code: curlStr,
+        copyLabel: '复制 cURL',
+      }),
+    );
+
+    return body;
+  }
+
+  for (const domain of HTTP_DOMAINS) {
+    const dSec = el('section', 'api-domain');
+    dSec.id = domain.id;
+    dSec.dataset.section = domain.id;
+
+    const dHead = el('div', 'api-domain__head');
+    const dHeadMain = el('div', 'api-domain__titles');
+    const dTitleRow = el('div', 'api-domain__title-row');
+    dTitleRow.append(
+      el('span', 'api-domain__idx', domain.index),
+      el('h3', 'api-domain__title', domain.title),
+    );
+    const dCountBadge = el('span', 'api-domain__count', `${domain.endpoints.length} 项`);
+    dTitleRow.appendChild(dCountBadge);
+    dHeadMain.append(dTitleRow, el('p', 'api-domain__sub', domain.subtitle));
+
+    const toggleAllBtn = el('button', 'api-domain__toggle', '展开本组');
+    toggleAllBtn.type = 'button';
+    dHead.append(dHeadMain, toggleAllBtn);
+    dSec.appendChild(dHead);
+
+    const epList = el('div', 'api-ep-list');
+    const epRefs = [];
+
+    for (const ep of domain.endpoints) {
+      const details = el('details', 'api-ep');
+      details.id = `ep-${ep.id}`;
+      details.dataset.method = ep.method.toLowerCase();
+
+      const summary = el('summary', 'api-ep__head');
+      const methodBadge = el('span', `api-method api-method--${ep.method.toLowerCase()}`, ep.method);
+      const pathEl = el('code', 'api-ep__path');
+      pathEl.appendChild(renderPathNodes(ep.path));
+      const sumText = el('span', 'api-ep__summary', ep.summary);
+      const authTone = AUTH_BADGE_TONE[ep.auth] || 'jwt';
+      const authBadge = el('span', `api-auth-pill api-auth-pill--${authTone}`, ep.auth);
+      const chevron = iconSpan(ICON_CHEVRON, 'api-ep__chevron');
+
+      summary.append(methodBadge, pathEl, sumText, authBadge, chevron);
+      details.appendChild(summary);
+
+      let hydrated = false;
+      on(details, 'toggle', () => {
+        if (details.open && !hydrated) {
+          hydrated = true;
+          details.appendChild(buildEndpointBody(ep));
+        }
+      });
+
+      epList.appendChild(details);
+      epRefs.push({
+        ep,
+        details,
+        searchText: buildSearchText(ep, domain.title),
+      });
+    }
+
+    on(toggleAllBtn, 'click', () => {
+      const visible = epRefs.filter((item) => !item.details.hidden);
+      const shouldOpen = visible.some((item) => !item.details.open);
+      for (const item of visible) {
+        item.details.open = shouldOpen;
+      }
+      toggleAllBtn.textContent = shouldOpen ? '折叠本组' : '展开本组';
+    });
+
+    dSec.appendChild(epList);
+    secHttp.appendChild(dSec);
+    domainRefs.push({
+      domain,
+      section: dSec,
+      countBadge: dCountBadge,
+      toggleAllBtn,
+      epRefs,
+    });
+  }
+
+  content.appendChild(secHttp);
+
+  /* ----------------------------------------------------------------------
+     SECTION 03 · OneBot 11 WebSocket 协议完整参考
+     ---------------------------------------------------------------------- */
+  const secOb = el('section', 'api-section');
+  secOb.id = 'sec-onebot';
+  secOb.dataset.section = 'sec-onebot';
+
+  const secObHead = el('div', 'api-section__head');
+  secObHead.append(
+    el('span', 'api-section__num', '03 · ONEBOT 11 WEBSOCKET'),
+    el('h2', 'api-section__title', 'OneBot 11 协议完整参考'),
+    el(
+      'p',
+      'api-section__desc',
+      '反向 / 正向 WebSocket 共用同一端点，完整覆盖 74 个动作、25 种消息段、5 类事件与标准 / Legacy retcode 映射，原生兼容 NoneBot2、Koishi、AstrBot 等框架。',
+    ),
+  );
+  secOb.appendChild(secObHead);
+
+  /* 03.A 连接与鉴权规范 */
+  const obConnBlock = el('div', 'api-subblock');
+  obConnBlock.id = 'ob-connect';
+  obConnBlock.dataset.section = 'ob-connect';
+  obConnBlock.appendChild(el('h3', 'api-subblock__title', '连接端点、鉴权优先级与生命周期'));
+
+  const obConnGrid = el('div', 'api-ob-conn-grid');
+
+  const obSpecCard = el('div', 'api-ed-card api-ed-card--wide');
+  obSpecCard.append(
+    el('span', 'api-ed-card__tag', 'WEBSOCKET ENDPOINT'),
+    el('code', 'api-ed-card__header', `${wsOrigin}${ONEBOT_CONNECTION.endpointTemplate}`),
+  );
+
+  const authPriorityTitle = el('p', 'api-mini-label', '鉴权方式（三选一，优先级从高到低）');
+  const authPriorityList = el('ol', 'api-priority-list');
+  for (const a of ONEBOT_CONNECTION.authPriority) {
+    const li = el('li');
+    li.append(el('span', 'api-priority-idx', a.order), el('strong', '', `${a.method}：`), el('code', '', a.format));
+    authPriorityList.appendChild(li);
+  }
+
+  const rulesDl = el('dl', 'api-kv-list');
+  for (const r of ONEBOT_CONNECTION.rules) {
+    const row = el('div', 'api-kv-list__row');
+    row.append(el('dt', '', r.label), el('dd', '', r.value));
+    rulesDl.appendChild(row);
+  }
+
+  obSpecCard.append(authPriorityTitle, authPriorityList, rulesDl);
+  obConnGrid.append(
+    obSpecCard,
+    makeCodeCard({
+      title: 'ONEBOT 11 WIRE FRAME · JSON OVER WS',
+      code: ONEBOT_FRAME_SNIPPET,
+      notes: [
+        'echo 字段原样回传（任意 JSON 类型），用于并发动作请求与响应配对。',
+        '单 Bot 仅保持 1 条活跃连接；新连接顶替旧连接时先发 lifecycle/disable 再以 4410 关闭。',
+      ],
+      copyLabel: '复制帧示例',
+    }),
+  );
+  obConnBlock.appendChild(obConnGrid);
+  secOb.appendChild(obConnBlock);
+
+  /* 03.B 全部 74 个动作交互清单 */
+  const obActionsBlock = el('div', 'api-subblock');
+  obActionsBlock.id = 'ob-actions';
+  obActionsBlock.dataset.section = 'ob-actions';
+
+  const obActHeader = el('div', 'api-subblock__bar');
+  obActHeader.appendChild(el('h3', 'api-subblock__title', '全部 74 个 OneBot 11 动作清单'));
+  const obActCounter = el('span', 'api-domain__count', '显示 74 / 74');
+  obActHeader.appendChild(obActCounter);
+  obActionsBlock.appendChild(obActHeader);
+
+  const obChipsBar = el('div', 'api-chips api-chips--inline');
+  obChipsBar.setAttribute('role', 'group');
+  obChipsBar.setAttribute('aria-label', '按分类或状态筛选 OneBot 动作');
+  const obChipButtons = new Map();
+  for (const f of ONEBOT_ACTION_FILTERS) {
+    const btn = el('button', 'api-chip');
+    btn.type = 'button';
+    btn.dataset.obFilter = f.id;
+    btn.setAttribute('aria-pressed', f.id === 'all' ? 'true' : 'false');
+    if (f.id === 'all') btn.classList.add('is-active');
+    btn.append(el('span', '', f.label), el('span', 'api-chip__count', String(f.count)));
+    obChipButtons.set(f.id, btn);
+    obChipsBar.appendChild(btn);
+  }
+  obActionsBlock.appendChild(obChipsBar);
+
+  const obTableWrap = el('div', 'api-table-wrap');
+  const obTable = el('table', 'api-table api-table--actions');
+  const obThead = el('thead');
+  const obHr = el('tr');
+  for (const col of ['动作名 (action)', '分类', '实现状态', '核心参数', '说明']) {
+    obHr.appendChild(el('th', '', col));
+  }
+  obThead.appendChild(obHr);
+  obTable.appendChild(obThead);
+
+  const obTbody = el('tbody');
+  const obActionRows = [];
+
+  for (const act of ONEBOT_ACTIONS) {
+    const tr = el('tr');
+
+    const nameTd = el('td', 'api-table__mono');
+    const nameBtn = el('button', 'api-code-copy');
+    nameBtn.type = 'button';
+    nameBtn.title = `点击复制动作名 ${act.name}`;
+    nameBtn.append(el('code', '', act.name), iconSpan(ICON_COPY));
+    on(nameBtn, 'click', () => {
+      void copyText(act.name, nameBtn, null);
+    });
+    nameTd.appendChild(nameBtn);
+
+    const catTd = el('td');
+    catTd.appendChild(el('span', `api-cat-pill api-cat-pill--${act.cat}`, ONEBOT_CAT_LABEL[act.cat] || act.cat));
+
+    const stMeta = ONEBOT_STATUS_META[act.status] || { label: act.status, tone: 'ok' };
+    const stTd = el('td');
+    stTd.appendChild(el('span', `api-st-pill api-st-pill--${stMeta.tone}`, stMeta.label));
+
+    const paramTd = el('td', 'api-table__mono api-table__params-cell');
+    paramTd.appendChild(el('code', '', act.params));
+
+    const descTd = el('td', '', act.desc);
+
+    tr.append(nameTd, catTd, stTd, paramTd, descTd);
+    obTbody.appendChild(tr);
+
+    obActionRows.push({
+      act,
+      tr,
+      searchText: `${act.name} ${ONEBOT_CAT_LABEL[act.cat]} ${stMeta.label} ${act.params} ${act.desc}`.toLowerCase(),
+    });
+  }
+  obTable.appendChild(obTbody);
+  obTableWrap.appendChild(obTable);
+  obActionsBlock.appendChild(obTableWrap);
+
+  const obEmpty = el('div', 'api-empty');
+  obEmpty.hidden = true;
+  obEmpty.appendChild(el('p', 'api-empty__desc', '没有匹配的 OneBot 11 动作。'));
+  obActionsBlock.appendChild(obEmpty);
+
+  secOb.appendChild(obActionsBlock);
+
+  /* 03.C 5 类事件 + 25 种消息段 */
+  const obEventsBlock = el('div', 'api-subblock');
+  obEventsBlock.id = 'ob-events';
+  obEventsBlock.dataset.section = 'ob-events';
+  obEventsBlock.appendChild(el('h3', 'api-subblock__title', '5 类 post_type 上报事件'));
+
+  const eventsGrid = el('div', 'api-events-grid');
+  for (const ev of ONEBOT_EVENTS) {
+    const card = el('article', 'api-ed-card');
+    card.append(
+      el('code', 'api-ed-card__tag api-ed-card__tag--mono', `post_type: "${ev.postType}"`),
+      el('h4', 'api-ed-card__title', ev.title),
+      el('p', 'api-ed-card__summary', ev.desc),
+    );
+    const subWrap = el('div', 'api-tag-cloud');
+    for (const s of ev.subTypes) {
+      subWrap.appendChild(el('span', 'api-mini-tag', s));
+    }
+    card.appendChild(subWrap);
+    eventsGrid.appendChild(card);
+  }
+  obEventsBlock.appendChild(eventsGrid);
+
+  obEventsBlock.appendChild(el('h3', 'api-subblock__title api-subblock__title--gap', '25 种支持的消息段（Message Segments）'));
+  obEventsBlock.appendChild(
+    el(
+      'p',
+      'api-section__desc',
+      '单条消息最多 100 段，普通段 data 序列化上限 64 KB，媒体段与 node 段放宽至 1 MB；未知扩展段不会被丢弃，原样保留在 envelope.meta.onebot 中。',
+    ),
+  );
+
+  const segGrid = el('div', 'api-seg-grid');
+  for (const seg of ONEBOT_SEGMENTS) {
+    const chip = el('div', `api-seg-card api-seg-card--${seg.group}`);
+    chip.append(el('code', 'api-seg-card__type', seg.type), el('span', 'api-seg-card__label', seg.label));
+    segGrid.appendChild(chip);
+  }
+  obEventsBlock.appendChild(segGrid);
+  secOb.appendChild(obEventsBlock);
+
+  /* 03.D Retcode 映射表 */
+  const obRetBlock = el('div', 'api-subblock');
+  obRetBlock.id = 'ob-retcode';
+  obRetBlock.dataset.section = 'ob-retcode';
+  obRetBlock.appendChild(el('h3', 'api-subblock__title', 'Retcode 返回码（标准码 vs Legacy 兼容码）'));
+  obRetBlock.appendChild(
+    el(
+      'p',
+      'api-section__desc',
+      '默认输出 OneBot 11 标准 retcode；若上游旧版 SDK 只识别 go-cqhttp 1400/1500 系返回码，可在服务端环境变量开启 ONEBOT_LEGACY_RETCODE=true。',
+    ),
+  );
+
+  const retTableWrap = el('div', 'api-table-wrap');
+  const retTable = el('table', 'api-table api-table--retcode');
+  const retHead = el('thead');
+  const retHr = el('tr');
+  for (const h of ['标准 retcode', 'Legacy 兼容码', 'status', '语义说明']) {
+    retHr.appendChild(el('th', '', h));
+  }
+  retHead.appendChild(retHr);
+  retTable.appendChild(retHead);
+
+  const retBody = el('tbody');
+  for (const r of ONEBOT_RETCODES) {
+    const tr = el('tr');
+    const stdTd = el('td', 'api-table__mono');
+    stdTd.appendChild(el('span', `api-ret-pill ${r.std === 0 ? 'is-ok' : r.std === 1 ? 'is-async' : 'is-err'}`, String(r.std)));
+    const legTd = el('td', 'api-table__mono');
+    legTd.appendChild(el('code', '', String(r.legacy)));
+    const stTd = el('td', 'api-table__mono');
+    stTd.appendChild(el('code', '', r.status));
+    tr.append(stdTd, legTd, stTd, el('td', '', r.meaning));
+    retBody.appendChild(tr);
+  }
+  retTable.appendChild(retBody);
+  retTableWrap.appendChild(retTable);
+  obRetBlock.appendChild(retTableWrap);
+  secOb.appendChild(obRetBlock);
+
+  content.appendChild(secOb);
+
+  /* ----------------------------------------------------------------------
+     SECTION 04 · 人类 IM WebSocket（/ws）线协议
+     ---------------------------------------------------------------------- */
+  const secWs = el('section', 'api-section');
+  secWs.id = 'sec-imws';
+  secWs.dataset.section = 'sec-imws';
+
+  const secWsHead = el('div', 'api-section__head');
+  secWsHead.append(
+    el('span', 'api-section__num', '04 · HUMAN IM WEBSOCKET'),
+    el('h2', 'api-section__title', '人类 IM WebSocket（/ws）线协议'),
+    el(
+      'p',
+      'api-section__desc',
+      '面向人类客户端的双向 JSON 文本帧通道（全部 snake_case）。群与消息用户 ID 均为十进制字符串，message_id 为逻辑 UUID；ACK 确认时必须使用投递行 id。',
+    ),
+  );
+  secWs.appendChild(secWsHead);
+
+  secWs.appendChild(
+    makeCodeCard({
+      title: `HANDSHAKE · ${wsOrigin}/ws`,
+      code: IM_WS_HANDSHAKE_SNIPPET,
+      notes: [
+        '认证成功回执 ready 中的 chat_version 与 chat_digest 可用于跨设备快速比对 7 天中转窗口差异。',
+        '若某个 message.send 导致帧级 error，服务端会回带原始 client_msg_id，便于客户端精准标记失败。',
+      ],
+      copyLabel: '复制握手示例',
+    }),
+  );
+
+  const wsFrameRows = [];
+
+  function buildWsTable(title, frames, dirTag) {
+    const block = el('div', 'api-subblock');
+    const bar = el('div', 'api-subblock__bar');
+    bar.append(el('h3', 'api-subblock__title', title), el('span', 'api-loc-pill', dirTag));
+    block.appendChild(bar);
+
+    const tWrap = el('div', 'api-table-wrap');
+    const table = el('table', 'api-table api-table--ws');
+    const thead = el('thead');
+    const hr = el('tr');
+    for (const h of ['操作码 (op)', '关键字段', '说明']) {
+      hr.appendChild(el('th', '', h));
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = el('tbody');
+    for (const f of frames) {
+      const tr = el('tr');
+      const opTd = el('td', 'api-table__mono');
+      opTd.appendChild(el('code', 'api-op-code', f.op));
+      const fieldsTd = el('td', 'api-table__mono api-table__params-cell');
+      fieldsTd.appendChild(el('code', '', f.fields));
+      tr.append(opTd, fieldsTd, el('td', '', f.desc));
+      tbody.appendChild(tr);
+      wsFrameRows.push({
+        tr,
+        searchText: `${f.op} ${f.fields} ${f.desc} ${dirTag}`.toLowerCase(),
+      });
+    }
+    table.appendChild(tbody);
+    tWrap.appendChild(table);
+    block.appendChild(tWrap);
+    return block;
+  }
+
+  secWs.appendChild(buildWsTable('客户端 → 服务端帧', IM_WS_CLIENT_FRAMES, 'CLIENT → SERVER'));
+  secWs.appendChild(buildWsTable('服务端 → 客户端帧', IM_WS_SERVER_FRAMES, 'SERVER → CLIENT'));
+
+  const wsEmpty = el('div', 'api-empty');
+  wsEmpty.hidden = true;
+  wsEmpty.appendChild(el('p', 'api-empty__desc', '没有匹配的 IM WebSocket 帧。'));
+  secWs.appendChild(wsEmpty);
+
+  content.appendChild(secWs);
+
+  /* ----------------------------------------------------------------------
+     SECTION 05 · 统一错误码速查表
+     ---------------------------------------------------------------------- */
+  const secErr = el('section', 'api-section');
+  secErr.id = 'sec-errors';
+  secErr.dataset.section = 'sec-errors';
+
+  const secErrHead = el('div', 'api-section__head');
+  secErrHead.append(
+    el('span', 'api-section__num', '05 · ERROR CODES'),
+    el('h2', 'api-section__title', '统一错误码速查表'),
+    el(
+      'p',
+      'api-section__desc',
+      '全部来自后端 src/util/errors.ts 的 ErrorCode 联合类型；非 2xx HTTP 响应一律返回 { error, message, details? }，点击任意错误码可一键复制。',
+    ),
+  );
+  secErr.appendChild(secErrHead);
+
+  const errTableWrap = el('div', 'api-table-wrap');
+  const errTable = el('table', 'api-table api-table--errors');
+  const errHead = el('thead');
+  const errHr = el('tr');
+  for (const h of ['错误码 (error)', 'HTTP', '归属域', '语义说明']) {
+    errHr.appendChild(el('th', '', h));
+  }
+  errHead.appendChild(errHr);
+  errTable.appendChild(errHead);
+
+  const errBody = el('tbody');
+  const errRows = [];
+  for (const item of ERROR_CODES) {
+    const tr = el('tr');
+    const codeTd = el('td', 'api-table__mono');
+    const codeBtn = el('button', 'api-code-copy');
+    codeBtn.type = 'button';
+    codeBtn.title = `点击复制错误码 ${item.code}`;
+    codeBtn.append(el('code', '', item.code), iconSpan(ICON_COPY));
+    on(codeBtn, 'click', () => {
+      void copyText(item.code, codeBtn, null);
+    });
+    codeTd.appendChild(codeBtn);
+
+    const statusTd = el('td', 'api-table__mono');
+    statusTd.appendChild(el('span', `api-http-pill ${statusBucketClass(item.status)}`, String(item.status)));
+
+    const grpTd = el('td');
+    grpTd.appendChild(el('span', 'api-loc-pill', item.group));
+
+    tr.append(codeTd, statusTd, grpTd, el('td', '', item.meaning));
+    errBody.appendChild(tr);
+
+    errRows.push({
+      tr,
+      searchText: `${item.code} ${item.status} ${item.group} ${item.meaning}`.toLowerCase(),
+    });
+  }
+  errTable.appendChild(errBody);
+  errTableWrap.appendChild(errTable);
+  secErr.appendChild(errTableWrap);
+
+  const errEmpty = el('div', 'api-empty');
+  errEmpty.hidden = true;
+  errEmpty.appendChild(el('p', 'api-empty__desc', '没有匹配的错误码。'));
+  secErr.appendChild(errEmpty);
+
+  content.appendChild(secErr);
+
+  grid.append(aside, content);
+  shell.append(scrim, grid);
+  root.appendChild(shell);
+
+  container.textContent = '';
+  container.appendChild(root);
+
+  /* ==========================================================================
+     交互逻辑：搜索、筛选、抽屉与活跃章节高亮
+     ========================================================================== */
+
+  const state = {
+    query: '',
+    authFilter: 'all',
+    obFilter: 'all',
+  };
+
+  function matchesObChip(act, filterId) {
+    if (filterId === 'all') return true;
+    if (filterId === 'standard' || filterId === 'extension' || filterId === 'redpacket') {
+      return act.cat === filterId;
+    }
+    if (filterId === 'missing_200') {
+      return act.status === 'index_200' || act.status === 'always_200';
+    }
+    if (filterId === 'unsupported_201') {
+      return act.status === 'unsupported_201';
+    }
+    return true;
+  }
+
+  function applyFilters() {
+    const q = state.query.trim().toLowerCase();
+    const af = state.authFilter;
+    const isFiltering = q.length > 0 || af !== 'all';
+
+    searchClear.hidden = q.length === 0;
+    searchHint.hidden = q.length > 0;
+
+    /* 1) HTTP 端点筛选 */
+    let httpMatched = 0;
+    for (const dRef of domainRefs) {
+      let domainVisible = 0;
+      for (const eRef of dRef.epRefs) {
+        const authOk =
+          af === 'all'
+            ? true
+            : af === 'onebot'
+              ? false
+              : eRef.ep.authGroup === af;
+        const queryOk = !q || eRef.searchText.includes(q);
+        const show = authOk && queryOk;
+        eRef.details.hidden = !show;
+        if (show) {
+          domainVisible += 1;
+          httpMatched += 1;
+        }
+      }
+      dRef.section.hidden = domainVisible === 0;
+      dRef.countBadge.textContent = `${domainVisible} 项`;
+      const tocBadge = domainTocCounts.get(dRef.domain.id);
+      if (tocBadge) tocBadge.textContent = String(domainVisible);
+      const tocLink = tocLinks.get(dRef.domain.id);
+      if (tocLink) tocLink.classList.toggle('is-dim', domainVisible === 0);
+    }
+
+    /* 若筛选芯片是 OneBot，突出展示第 03 节并收起 HTTP 占位 */
+    secHttp.hidden = af === 'onebot' && !q;
+    httpEmpty.hidden = secHttp.hidden || httpMatched > 0;
+
+    /* 2) OneBot 11 74 个动作筛选 */
+    let obMatched = 0;
+    for (const row of obActionRows) {
+      const chipOk = matchesObChip(row.act, state.obFilter);
+      const queryOk = !q || row.searchText.includes(q);
+      const show = chipOk && queryOk;
+      row.tr.hidden = !show;
+      if (show) obMatched += 1;
+    }
+    obActCounter.textContent = `显示 ${obMatched} / ${ONEBOT_ACTIONS.length}`;
+    if (obTocCount) obTocCount.textContent = String(obMatched);
+    obEmpty.hidden = obMatched > 0;
+
+    /* 3) IM WS 帧筛选 */
+    let wsMatched = 0;
+    for (const row of wsFrameRows) {
+      const show = !q || row.searchText.includes(q);
+      row.tr.hidden = !show;
+      if (show) wsMatched += 1;
+    }
+    if (wsTocCount) wsTocCount.textContent = String(wsMatched);
+    wsEmpty.hidden = wsMatched > 0;
+
+    /* 4) 错误码筛选 */
+    let errMatched = 0;
+    for (const row of errRows) {
+      const show = !q || row.searchText.includes(q);
+      row.tr.hidden = !show;
+      if (show) errMatched += 1;
+    }
+    if (errTocCount) errTocCount.textContent = String(errMatched);
+    errEmpty.hidden = errMatched > 0;
+
+    /* 5) 状态条与手机栏提示 */
+    filterBanner.hidden = !isFiltering;
+    if (isFiltering) {
+      const parts = [];
+      if (af !== 'onebot' || q) parts.push(`${httpMatched} 个 HTTP 端点`);
+      parts.push(`${obMatched} 个 OneBot 动作`);
+      if (q) {
+        parts.push(`${wsMatched} 个 WS 帧`);
+        parts.push(`${errMatched} 个错误码`);
+      }
+      const filterLabel = AUTH_FILTERS.find((x) => x.id === af)?.label ?? af;
+      const prefix = af !== 'all' ? `筛选「${filterLabel}」· ` : '';
+      filterBannerText.textContent = `${prefix}已匹配 ${parts.join(' · ')}`;
+      mobileStatus.textContent = `已匹配 ${httpMatched + obMatched} 项`;
+    } else {
+      mobileStatus.textContent = '全部协议与端点';
+    }
+  }
+
+  /* 搜索输入（防抖 80ms） */
+  let searchTimer = null;
+  on(searchInput, 'input', () => {
+    state.query = searchInput.value;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = later(applyFilters, 80);
+  });
+  on(searchInput, 'search', () => {
+    state.query = searchInput.value;
+    if (searchTimer) clearTimeout(searchTimer);
+    applyFilters();
+  });
+  on(searchClear, 'click', () => {
+    searchInput.value = '';
+    state.query = '';
+    applyFilters();
+    searchInput.focus();
+  });
+
+  /* Auth/Protocol 芯片点击 */
+  for (const [id, btn] of authChipButtons) {
+    on(btn, 'click', () => {
+      state.authFilter = id;
+      for (const [otherId, otherBtn] of authChipButtons) {
+        const active = otherId === id;
+        otherBtn.classList.toggle('is-active', active);
+        otherBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      applyFilters();
+      if (id === 'onebot') {
+        scrollToTarget('sec-onebot');
+      }
+    });
+  }
+
+  /* OneBot 74 动作筛选芯片 */
+  for (const [id, btn] of obChipButtons) {
+    on(btn, 'click', () => {
+      state.obFilter = id;
+      for (const [otherId, otherBtn] of obChipButtons) {
+        const active = otherId === id;
+        otherBtn.classList.toggle('is-active', active);
+        otherBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      applyFilters();
+    });
+  }
+
+  /* 重置筛选 */
+  on(filterResetBtn, 'click', () => {
+    state.query = '';
+    state.authFilter = 'all';
+    state.obFilter = 'all';
+    searchInput.value = '';
+    for (const [id, btn] of authChipButtons) {
+      btn.classList.toggle('is-active', id === 'all');
+      btn.setAttribute('aria-pressed', id === 'all' ? 'true' : 'false');
+    }
+    for (const [id, btn] of obChipButtons) {
+      btn.classList.toggle('is-active', id === 'all');
+      btn.setAttribute('aria-pressed', id === 'all' ? 'true' : 'false');
+    }
+    applyFilters();
+  });
+
+  /* 手机抽屉逻辑（<1024px） */
+  const desktopQuery =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 1024px)')
+      : null;
+  bus.desktopQuery = desktopQuery;
+
+  function isDesktop() {
+    return desktopQuery ? desktopQuery.matches : window.innerWidth >= 1024;
+  }
+
+  function lockApiBodyScroll(locked) {
+    if (locked) lockDocsScroll();
+    else unlockDocsScroll();
+  }
+
+  function trapApiDrawerFocus(event) {
+    if (event.key !== 'Tab' || grid.dataset.drawer !== 'open') return;
+    const focusable = [...aside.querySelectorAll('a[href], button:not([disabled]), input:not([disabled])')]
+      .filter((node) => !node.hidden && node.getClientRects().length > 0);
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  function applyDrawer(open, { restoreFocus = false } = {}) {
+    if (isDesktop()) {
+      grid.dataset.drawer = 'closed';
+      scrim.hidden = true;
+      drawerToggle.setAttribute('aria-expanded', 'false');
+      aside.removeAttribute('aria-hidden');
+      aside.removeAttribute('aria-modal');
+      aside.removeAttribute('role');
+      aside.inert = false;
+      lockApiBodyScroll(false);
+      return;
+    }
+    const nextOpen = Boolean(open);
+    grid.dataset.drawer = nextOpen ? 'open' : 'closed';
+    scrim.hidden = !nextOpen;
+    drawerToggle.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+    lockApiBodyScroll(nextOpen);
+    if (nextOpen) {
+      aside.removeAttribute('aria-hidden');
+      aside.setAttribute('role', 'dialog');
+      aside.setAttribute('aria-modal', 'true');
+      aside.inert = false;
+      later(() => searchInput.focus(), 40);
+    } else {
+      aside.setAttribute('aria-hidden', 'true');
+      aside.removeAttribute('aria-modal');
+      aside.removeAttribute('role');
+      aside.inert = true;
+      if (restoreFocus) drawerToggle.focus();
+    }
+  }
+
+  bus.desktopHandler = () => applyDrawer(false);
+  if (desktopQuery) {
+    if (typeof desktopQuery.addEventListener === 'function') {
+      desktopQuery.addEventListener('change', bus.desktopHandler);
+    } else if (typeof desktopQuery.addListener === 'function') {
+      desktopQuery.addListener(bus.desktopHandler);
+    }
+  }
+  applyDrawer(false);
+
+  on(drawerToggle, 'click', () => {
+    applyDrawer(grid.dataset.drawer !== 'open', { restoreFocus: true });
+  });
+  on(drawerClose, 'click', () => applyDrawer(false, { restoreFocus: true }));
+  on(scrim, 'click', () => applyDrawer(false, { restoreFocus: true }));
+
+  /* 键盘快捷键：Escape 关抽屉，`/` 聚焦搜索 */
+  on(document, 'keydown', (event) => {
+    trapApiDrawerFocus(event);
+    if (event.key === 'Escape' && grid.dataset.drawer === 'open') {
+      event.preventDefault();
+      applyDrawer(false, { restoreFocus: true });
+      return;
+    }
+    if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      const active = document.activeElement;
+      const tag = active ? active.tagName : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active?.isContentEditable) return;
+      event.preventDefault();
+      if (!isDesktop() && grid.dataset.drawer !== 'open') {
+        applyDrawer(true);
+      } else {
+        searchInput.focus();
+      }
+    }
+  });
+
+  /* 目录跳转与滚动高亮 */
+  let activeTocId = 'sec-auth';
+  function setActiveToc(id) {
+    if (!id || !tocLinks.has(id)) return;
+    activeTocId = id;
+    for (const [linkId, linkEl] of tocLinks) {
+      const current = linkId === id;
+      linkEl.classList.toggle('is-active', current);
+      if (current) linkEl.setAttribute('aria-current', 'location');
+      else linkEl.removeAttribute('aria-current');
+    }
+  }
+
+  function scrollToTarget(id) {
+    const target = document.getElementById(id);
+    if (!target) return;
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    setActiveToc(id);
+    try {
+      window.history.replaceState(window.history.state, '', `#${encodeURIComponent(id)}`);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  on(tocNav, 'click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const link = target ? target.closest('a.api-toc__link') : null;
+    if (!link) return;
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const id = link.dataset.target;
+    if (!id) return;
+    if (!isDesktop()) applyDrawer(false, { restoreFocus: true });
+    scrollToTarget(id);
+  });
+
+  /* IntersectionObserver 监听当前可见章节 */
+  const observedEls = [...tocLinks.keys()]
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
+
+  if (typeof IntersectionObserver === 'function' && observedEls.length > 0) {
+    const visibleMap = new Map();
+    bus.observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          visibleMap.set(entry.target.id, entry.isIntersecting ? entry.boundingClientRect.top : null);
+        }
+        let bestId = null;
+        let bestTop = Infinity;
+        for (const [id, top] of visibleMap) {
+          if (top === null) continue;
+          const dist = Math.abs(top - 96);
+          if (dist < bestTop) {
+            bestTop = dist;
+            bestId = id;
+          }
+        }
+        if (bestId && bestId !== activeTocId) {
+          setActiveToc(bestId);
+        }
+      },
+      { rootMargin: '-84px 0px -65% 0px', threshold: [0, 0.2] },
+    );
+    for (const node of observedEls) bus.observer.observe(node);
+  }
+  setActiveToc('sec-auth');
+
+  /* 若 URL 带初始 hash，挂载后平滑定位 */
+  if (typeof window !== 'undefined' && window.location.hash) {
+    const rawId = window.location.hash.slice(1);
+    let decodedId = rawId;
+    try {
+      decodedId = decodeURIComponent(rawId);
+    } catch {
+      decodedId = rawId;
+    }
+    if (decodedId) {
+      later(() => {
+        const elTarget = document.getElementById(decodedId);
+        if (elTarget) {
+          if (elTarget.tagName === 'DETAILS') elTarget.open = true;
+          elTarget.scrollIntoView({ behavior: 'auto', block: 'start' });
+          if (tocLinks.has(decodedId)) setActiveToc(decodedId);
+        }
+      }, 40);
+    }
+  }
+
+  return cleanup;
+}
+
+export default mount;

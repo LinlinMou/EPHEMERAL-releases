@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 栖鸟自适应启动图标（方形）。背景为站点瓦片深色 #0A0B0C，前景为站点叶片。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:targetApi="33">
+
+    <background android:drawable="@color/ic_launcher_background" />
+
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+
+    <!-- Android 13+ 主题图标（系统按 alpha 着色），更早版本会忽略该节点 -->
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>

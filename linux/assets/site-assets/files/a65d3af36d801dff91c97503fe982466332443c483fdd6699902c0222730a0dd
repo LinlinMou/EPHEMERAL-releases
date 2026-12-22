@@ -1,0 +1,152 @@
+/**
+ * 戳一戳交互：双击头像直接戳；右键头像弹出小菜单（戳一戳 / 复制 ID）。
+ *
+ * 只绑定在头像节点上，不拦截消息气泡的右键菜单：
+ * 头像上的 contextmenu 会 stopPropagation，消息流里的「撤回 / 复制文字」菜单不受影响。
+ *
+ * 需要在聊天页、成员面板、会话列表里复用，所以做成一个独立的小模块，
+ * 真正的网络动作由调用方注入（onPoke），避免 UI 组件直接依赖 actions。
+ *
+ * v75.3：头像菜单**不再提供**「自定义戳一戳…」。戳一戳文案由被戳方自己配置
+ * （设置 → 聊天 → 我的戳一戳；Bot 在 Bot 设置里配置），发起者不能定义别人的文案。
+ * 因此菜单只保留「戳一戳 / 复制 ID」，避免在别人头像上打开自己的设置造成误解。
+ */
+
+import { copyText, el } from './dom.js';
+import { icon } from './icons.js';
+import { toast } from './toast.js';
+
+let activeMenu = null;
+const pulseFrames = new WeakMap();
+const pulseTimers = new WeakMap();
+
+function closeMenu() {
+  if (!activeMenu) return;
+  activeMenu.remove();
+  activeMenu = null;
+  document.removeEventListener('pointerdown', onDocPointerDown, true);
+  document.removeEventListener('keydown', onDocKeydown, true);
+}
+
+function onDocPointerDown(event) {
+  if (activeMenu && !activeMenu.contains(event.target)) closeMenu();
+}
+
+function onDocKeydown(event) {
+  if (event.key === 'Escape') closeMenu();
+}
+
+export function pulsePoke(node) {
+  if (!node) return;
+  // 先让浏览器绘制一次移除状态，再添加类重播动画；读取 offsetWidth 会强制同步全页布局。
+  const previousFrame = pulseFrames.get(node);
+  if (previousFrame !== undefined) window.cancelAnimationFrame(previousFrame);
+  const previousTimer = pulseTimers.get(node);
+  if (previousTimer !== undefined) window.clearTimeout(previousTimer);
+
+  node.classList.remove('is-poked');
+  const frame = window.requestAnimationFrame(() => {
+    const nextFrame = window.requestAnimationFrame(() => {
+      pulseFrames.delete(node);
+      node.classList.add('is-poked');
+      const timer = window.setTimeout(() => {
+        node.classList.remove('is-poked');
+        pulseTimers.delete(node);
+      }, 700);
+      pulseTimers.set(node, timer);
+    });
+    pulseFrames.set(node, nextFrame);
+  });
+  pulseFrames.set(node, frame);
+}
+
+/**
+ * @param {HTMLElement} node 头像节点（或包含头像的包装节点）
+ * @param {{
+ *   targetId: string,
+ *   groupId?: string,
+ *   name?: string,
+ *   selfId?: string | null,
+ *   onPoke?: (input: { targetId: string, groupId?: string }) => void,
+ * }} options
+ */
+export function attachPoke(node, options = {}) {
+  const targetId = String(options.targetId ?? '').trim();
+  if (!node || !targetId) return node;
+  if (options.selfId && options.selfId === targetId) return node;
+
+  const groupId = options.groupId ? String(options.groupId) : undefined;
+  const name = String(options.name ?? targetId);
+  node.classList.add('poke-target');
+  node.title = name ? `双击戳一戳 ${name}` : '双击戳一戳';
+
+  const doPoke = () => {
+    pulsePoke(node);
+    options.onPoke?.({ targetId, ...(groupId ? { groupId } : {}) });
+  };
+
+  node.addEventListener('dblclick', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    doPoke();
+  });
+
+  node.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    closeMenu();
+
+    const rect = node.getBoundingClientRect();
+    const x = Number.isFinite(event.clientX) && event.clientX > 0 ? event.clientX : rect.left + 12;
+    const y = Number.isFinite(event.clientY) && event.clientY > 0 ? event.clientY : rect.top + 12;
+
+    const menu = el(
+      'div',
+      { class: 'poke-menu', role: 'menu', 'aria-label': '头像操作' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'poke-menu__item',
+          role: 'menuitem',
+          onClick: () => {
+            closeMenu();
+            doPoke();
+          },
+        },
+        icon('hand', { size: 13 }),
+        '戳一戳',
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'poke-menu__item',
+          role: 'menuitem',
+          onClick: async () => {
+            closeMenu();
+            const ok = await copyText(targetId);
+            toast(ok ? 'ID 已复制' : '复制失败，请手动选择', { tone: ok ? 'ok' : 'danger' });
+          },
+        },
+        icon('copy', { size: 13 }),
+        '复制 ID',
+      ),
+    );
+
+    menu.style.left = `${Math.min(x, window.innerWidth - 168)}px`;
+    menu.style.top = `${Math.min(y, window.innerHeight - 104)}px`;
+    document.getElementById('portal')?.append(menu);
+    activeMenu = menu;
+    window.setTimeout(() => {
+      document.addEventListener('pointerdown', onDocPointerDown, true);
+      document.addEventListener('keydown', onDocKeydown, true);
+    }, 0);
+  });
+
+  return node;
+}
+
+export function closePokeMenu() {
+  closeMenu();
+}

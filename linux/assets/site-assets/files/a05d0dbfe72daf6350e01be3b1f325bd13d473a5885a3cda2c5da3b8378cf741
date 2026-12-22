@@ -1,0 +1,741 @@
+/**
+ * 图片裁剪（v75）：选图 → 全屏裁剪 → canvas 导出成**受字节上限约束**的 File。
+ *
+ * 谁在用：设置页头像、Bot 资料、群头像、个人资料卡背景图（F2/F3/F4 共用这一个模块）。
+ * 契约（改动请同步 docs/handoff/v75-plan.md §4.2 并通知所有调用方）：
+ *
+ *   pickCroppedImage({ accept = 'image/*', aspect = 1, maxSize = 512,
+ *                      maxBytes = 512 * 1024, title = '裁剪图片' })
+ *     -> Promise<File | null>
+ *   cropImageFile(file, { aspect, maxSize, maxBytes, title }) -> Promise<File | null>
+ *
+ * 几条硬约束（都是被线上问题逼出来的）：
+ *  1. **取消必须返回 null**，不能抛错、也不能返回半截 File —— 调用方 `if (!file) return;`
+ *     是最自然的写法，抛错会把「用户点了取消」变成一条红色 toast。
+ *  2. **导出字节数必须真的 ≤ maxBytes**：头像是 512 KB 的硬上限（服务端同样拦），
+ *     canvas 压到 512×512 的 JPEG 一般只有几十 KB，但保留透明的 PNG 可能反而更大，
+ *     所以这里是「质量 ↔ 尺寸」两段式循环，直到达标为止，而不是压一次赌运气。
+ *  3. 不引第三方库：解码用 `createImageBitmap`（没有就退回 `<img>`），编码用 canvas。
+ *  4. 触屏与鼠标都要能用：Pointer Events 统一处理单指拖动、双指 pinch、滚轮缩放、
+ *     双击放大/还原；`touch-action: none` 写在 media.css 的 `.crop__stage` 上。
+ *  5. 遮罩只是**取景提示**：`aspect === 1` 画圆形（头像在页面上本来就是圆形显示），
+ *     其它比例画矩形。导出的永远是紧贴遮罩的方图/矩形图，不做圆形裁切（JPEG 没有透明）。
+ */
+
+import { el } from '../dom.js';
+
+/** 头像类上传的默认上限：与 api.js 的 AVATAR_MAX_BYTES、服务端 avatars 路由一致 */
+export const CROP_MAX_BYTES = 512 * 1024;
+/** 头像类默认长边 */
+export const CROP_MAX_SIZE = 512;
+
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 6;
+/** 双击/双击轻点放大的档位（1 ↔ 2） */
+const DOUBLE_TAP_ZOOM = 2;
+/** 滚轮缩放：每 1px deltaY 的乘性系数 */
+const WHEEL_STEP = 1.0015;
+
+const TEXT = {
+  hint: '拖动移动 · 滚轮或双指缩放 · 双击放大 / 还原',
+  reset: '重置',
+  cancel: '取消',
+  confirm: '确定',
+};
+
+/* --------------------------------- 选文件 -------------------------------- */
+
+/**
+ * 打开系统文件选择器。取消返回 null。
+ *
+ * 取消检测：现代浏览器在 input 上派发 `cancel` 事件；老浏览器没有，就用
+ * 「窗口重新获得焦点 + 文件列表仍为空」兜底（延迟 400ms，避开「刚点开就失焦」的假阳性）。
+ */
+function pickFile(accept, title) {
+  return new Promise((resolve) => {
+    const input = el('input', {
+      type: 'file',
+      class: 'sr-only',
+      accept,
+      tabindex: '-1',
+      'aria-hidden': 'true',
+      title,
+    });
+
+    let settled = false;
+    const finish = (file) => {
+      if (settled) return;
+      settled = true;
+      input.remove();
+      resolve(file ?? null);
+    };
+
+    input.addEventListener('change', () => finish(input.files?.[0] ?? null));
+    input.addEventListener('cancel', () => finish(null));
+
+    document.body.append(input);
+    input.click();
+
+    // 兜底：不支持 cancel 事件的浏览器（Safari 老版本）
+    if (!('oncancel' in input)) {
+      window.addEventListener(
+        'focus',
+        () => {
+          window.setTimeout(() => {
+            if (!settled && (!input.files || input.files.length === 0)) finish(null);
+          }, 400);
+        },
+        { once: true },
+      );
+    }
+  });
+}
+
+/* --------------------------------- 解码 --------------------------------- */
+
+function loadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    const node = new Image();
+    node.decoding = 'async';
+    node.onload = () => resolve(node);
+    node.onerror = () => reject(new Error('这个图片格式无法在浏览器里打开，请换一张'));
+    node.src = url;
+  });
+}
+
+/**
+ * 统一成「有 width/height、能 drawImage、有 previewUrl、能 close」的对象。
+ * previewUrl 同时用于取景框里的预览图与 `<img>` 解码回退。
+ */
+async function decodeImage(file) {
+  let previewUrl = '';
+  try {
+    previewUrl = URL.createObjectURL(file);
+  } catch {
+    throw new Error('这个图片无法读取，请重新选择');
+  }
+
+  let bitmap = null;
+  if (typeof createImageBitmap === 'function') {
+    try {
+      bitmap = await createImageBitmap(file);
+    } catch {
+      bitmap = null; // HEIC 等：退回 <img>，让浏览器自己试
+    }
+  }
+
+  if (bitmap) {
+    return {
+      source: bitmap,
+      width: bitmap.width,
+      height: bitmap.height,
+      previewUrl,
+      close() {
+        try {
+          bitmap.close?.();
+        } catch {
+          /* ignore */
+        }
+        try {
+          URL.revokeObjectURL(previewUrl);
+        } catch {
+          /* ignore */
+        }
+      },
+    };
+  }
+
+  try {
+    const image = await loadImageElement(previewUrl);
+    const width = image.naturalWidth || image.width;
+    const height = image.naturalHeight || image.height;
+    if (!width || !height) throw new Error('这个图片没有有效的尺寸，请换一张');
+    return {
+      source: image,
+      width,
+      height,
+      previewUrl,
+      close() {
+        try {
+          URL.revokeObjectURL(previewUrl);
+        } catch {
+          /* ignore */
+        }
+      },
+    };
+  } catch (err) {
+    try {
+      URL.revokeObjectURL(previewUrl);
+    } catch {
+      /* ignore */
+    }
+    throw err instanceof Error ? err : new Error('这个图片无法打开，请换一张');
+  }
+}
+
+/**
+ * 源图是不是「真的带透明像素」。
+ * JPEG 一定没有；PNG/WebP/GIF/AVIF 可能有，抽 48×48 采样一遍再决定导出格式
+ * （导出 PNG 的体积通常是 JPEG 的好几倍，不该给不透明的照片平白加体积）。
+ */
+function hasTransparency(source) {
+  try {
+    const size = 48;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.drawImage(source, 0, 0, size, size);
+    const { data } = ctx.getImageData(0, 0, size, size);
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 250) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function baseName(name) {
+  const raw = String(name || 'image');
+  const dot = raw.lastIndexOf('.');
+  return (dot > 0 ? raw.slice(0, dot) : raw).slice(0, 96) || 'image';
+}
+
+function encodeCanvas(canvas, type, quality) {
+  return new Promise((resolve, reject) => {
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (blob && blob.size > 0) resolve(blob);
+          else reject(new Error('图片编码失败，请换一张试试'));
+        },
+        type,
+        type === 'image/png' ? undefined : quality,
+      );
+    } catch {
+      reject(new Error('图片编码失败，请换一张试试'));
+    }
+  });
+}
+
+/**
+ * 按 maxBytes 约束反复重编码：先降质量，再降尺寸。
+ * 返回值保证 `size <= maxBytes`，否则抛错（绝不悄悄交回一张超标的图）。
+ *
+ * @param {{ width: number, height: number, paint: (ctx, w, h) => void }} draw
+ */
+async function encodeWithinLimit(canvas, type, maxBytes, draw) {
+  let scale = 1;
+  let quality = 0.92;
+  let last = 0;
+
+  // 32 次足够从 1.0 走到 0.04（每步 ×0.82 约 16 次）+ 质量档 6 次；再多就是「这张图根本压不下来」
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const width = Math.max(24, Math.round(draw.width * scale));
+    const height = Math.max(24, Math.round(draw.height * scale));
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('这个浏览器不能处理图片，请换一个');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    // eslint-disable-next-line no-await-in-loop
+    const blob = await (async () => {
+      draw.paint(ctx, width, height);
+      return encodeCanvas(canvas, type, quality);
+    })();
+    last = blob.size;
+    if (blob.size <= maxBytes) return blob;
+
+    // 两段式：先把质量从 0.92 降到 0.4（保留分辨率），再在 0.4 上一直降到 24px。
+    // 不能在降尺寸后又把质量调回去 —— 那会让每一步尺寸都重新走一遍质量阶梯，
+    // 32 次循环根本到不了 24px（实测噪声图会卡在 ~190px / 13KB 然后报错）。
+    if (type !== 'image/png' && quality > 0.4) {
+      quality = Math.max(0.4, quality - 0.1);
+      continue;
+    }
+    if (width > 24 || height > 24) {
+      scale *= 0.82;
+      continue;
+    }
+    break;
+  }
+
+  throw new Error(
+    `图片压缩后仍有 ${Math.max(1, Math.round(last / 1024))} KB，超过上限（${Math.max(1, Math.round(maxBytes / 1024))} KB），请换一张更小的图片`,
+  );
+}
+
+/* --------------------------------- 裁剪 UI -------------------------------- */
+
+/**
+ * 全屏裁剪。
+ *
+ * 几何：stage 是固定尺寸的取景框（`aspect` 决定宽高比），图片以 cover 方式铺进去，
+ * 用户在此基础上做 zoom（1–6 倍）与平移。导出时把 stage 坐标系按同一比例放大到输出画布，
+ * 因此「用户看到什么就得到什么」。
+ *
+ * @returns {Promise<{ crop: { stageW: number, stageH: number, baseScale: number,
+ *          zoom: number, offsetX: number, offsetY: number } } | null>}
+ *          取消返回 null
+ */
+function openCropper({ decoded, aspect, round, title }) {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+
+  const picture = el('img', {
+    class: 'crop__pic',
+    alt: '',
+    draggable: 'false',
+    'aria-hidden': 'true',
+    src: decoded.previewUrl,
+  });
+
+  const mask = el('span', {
+    class: 'crop__mask',
+    'aria-hidden': 'true',
+    dataset: { shape: round ? 'circle' : 'rect' },
+  });
+
+  const stage = el('div', { class: 'crop__stage' }, picture, mask);
+  const zoomLabel = el('span', { class: 'crop__zoom', text: '1.0×' });
+
+  const resetBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => reset() },
+    TEXT.reset,
+  );
+  const cancelBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost', onClick: () => finish('cancel') },
+    TEXT.cancel,
+  );
+  const confirmBtn = el('button', { type: 'submit', class: 'btn btn--primary' }, TEXT.confirm);
+
+  const panel = el(
+    'div',
+    {
+      class: 'crop__panel',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': title || '裁剪图片',
+    },
+    el(
+      'div',
+      { class: 'crop__head' },
+      el('h2', { class: 'crop__title', text: title || '裁剪图片' }),
+      el('span', { class: 'crop__hint', text: TEXT.hint }),
+    ),
+    stage,
+    el(
+      'div',
+      { class: 'crop__foot' },
+      el('div', { class: 'crop__foot-left' }, resetBtn, zoomLabel),
+      el('div', { class: 'crop__foot-right' }, cancelBtn, confirmBtn),
+    ),
+  );
+
+  const overlay = el('form', { class: 'crop' }, panel);
+
+  /* ------------------------------ 状态与几何 ------------------------------ */
+
+  let stageW = 1;
+  let stageH = 1;
+  /** cover 铺满取景框所需的基准缩放（相对图片原始像素） */
+  let baseScale = 1;
+  let zoom = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let closed = false;
+
+  function layout() {
+    const maxW = Math.min(window.innerWidth * 0.92, 640);
+    const maxH = Math.max(140, window.innerHeight - 220);
+    let width = maxW;
+    let height = width / safeAspect;
+    if (height > maxH) {
+      height = maxH;
+      width = height * safeAspect;
+    }
+    stageW = Math.max(120, Math.round(width));
+    stageH = Math.max(120, Math.round(height));
+    stage.style.width = `${stageW}px`;
+    stage.style.height = `${stageH}px`;
+    baseScale = Math.max(stageW / decoded.width, stageH / decoded.height);
+    clampOffsets();
+    paint();
+  }
+
+  function scaleOf() {
+    return baseScale * zoom;
+  }
+
+  function maxOffset() {
+    const scale = scaleOf();
+    return {
+      x: Math.max(0, (decoded.width * scale - stageW) / 2),
+      y: Math.max(0, (decoded.height * scale - stageH) / 2),
+    };
+  }
+
+  function clampOffsets() {
+    const limit = maxOffset();
+    offsetX = Math.min(limit.x, Math.max(-limit.x, offsetX));
+    offsetY = Math.min(limit.y, Math.max(-limit.y, offsetY));
+  }
+
+  function paint() {
+    picture.style.width = `${decoded.width}px`;
+    picture.style.height = `${decoded.height}px`;
+    picture.style.transform =
+      `translate(-50%, -50%) translate(${offsetX}px, ${offsetY}px) scale(${scaleOf()})`;
+    zoomLabel.textContent = `${zoom.toFixed(1)}×`;
+  }
+
+  /**
+   * 以取景框中心为原点的某个点（px/py）为锚点缩放：滚轮与双击共用。
+   * 缩放后让锚点下的图像内容保持不动 —— 否则用户每次滚轮都会觉得图「往左上跑」。
+   */
+  function zoomAt(nextZoom, px = 0, py = 0) {
+    const wanted = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoom));
+    if (Math.abs(wanted - zoom) < 0.001) return;
+    const before = scaleOf();
+    const after = baseScale * wanted;
+    if (after !== before) {
+      offsetX = px - ((px - offsetX) * after) / before;
+      offsetY = py - ((py - offsetY) * after) / before;
+    }
+    zoom = wanted;
+    if (zoom <= 1.001) {
+      // 回到 1× 时重新居中：不然「缩小后只看到一角」会让人以为图没铺满
+      zoom = 1;
+      offsetX = 0;
+      offsetY = 0;
+    }
+    clampOffsets();
+    paint();
+  }
+
+  function reset() {
+    zoom = 1;
+    offsetX = 0;
+    offsetY = 0;
+    paint();
+  }
+
+  /** 指针位置 → 相对取景框中心的坐标 */
+  function anchorOf(event) {
+    const rect = stage.getBoundingClientRect();
+    return {
+      x: event.clientX - (rect.left + rect.width / 2),
+      y: event.clientY - (rect.top + rect.height / 2),
+    };
+  }
+
+  /* ------------------------------- 手势处理 ------------------------------- */
+
+  /** 按下的指针：pointerId -> { x, y } */
+  const pointers = new Map();
+  let dragStart = null;
+  let pinchStart = null;
+  let lastTap = { at: 0, x: 0, y: 0 };
+
+  function pointerDistance() {
+    const list = [...pointers.values()];
+    if (list.length < 2) return 0;
+    return Math.hypot(list[0].x - list[1].x, list[0].y - list[1].y);
+  }
+
+  function pointerMidpoint() {
+    const list = [...pointers.values()];
+    if (list.length < 2) return { x: 0, y: 0 };
+    return { x: (list[0].x + list[1].x) / 2, y: (list[0].y + list[1].y) / 2 };
+  }
+
+  function onPointerDown(event) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault();
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+
+    if (pointers.size === 1) {
+      dragStart = { x: event.clientX, y: event.clientY, ox: offsetX, oy: offsetY };
+      const now = Date.now();
+      const near = Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) < 22;
+      // 双击（触屏就是「快速双击」）：两档之间切换
+      if (now - lastTap.at < 320 && near) {
+        const anchor = anchorOf(event);
+        zoomAt(zoom > 1.05 ? 1 : DOUBLE_TAP_ZOOM, anchor.x, anchor.y);
+        lastTap = { at: 0, x: 0, y: 0 };
+        dragStart = null;
+      } else {
+        lastTap = { at: now, x: event.clientX, y: event.clientY };
+      }
+      return;
+    }
+
+    if (pointers.size === 2) {
+      // 第二根手指落下：放弃单指拖动，切成 pinch（同时支持双指平移）
+      dragStart = null;
+      const rect = stage.getBoundingClientRect();
+      const mid = pointerMidpoint();
+      pinchStart = {
+        distance: pointerDistance() || 1,
+        zoom,
+        ox: offsetX,
+        oy: offsetY,
+        ax: mid.x - (rect.left + rect.width / 2),
+        ay: mid.y - (rect.top + rect.height / 2),
+      };
+    }
+  }
+
+  function onPointerMove(event) {
+    if (!pointers.has(event.pointerId)) return;
+    event.preventDefault();
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+    if (pointers.size >= 2 && pinchStart) {
+      const distance = pointerDistance();
+      if (distance <= 0) return;
+      const nextZoom = Math.min(
+        MAX_ZOOM,
+        Math.max(MIN_ZOOM, pinchStart.zoom * (distance / pinchStart.distance)),
+      );
+      const before = baseScale * pinchStart.zoom;
+      const after = baseScale * Math.max(MIN_ZOOM, nextZoom);
+      const rect = stage.getBoundingClientRect();
+      const mid = pointerMidpoint();
+      const ax = mid.x - (rect.left + rect.width / 2);
+      const ay = mid.y - (rect.top + rect.height / 2);
+      if (before > 0 && after > 0) {
+        // 锚点跟随双指中点：既缩放又平移，手指之间的内容不会漂
+        offsetX = ax - ((pinchStart.ax - pinchStart.ox) * after) / before;
+        offsetY = ay - ((pinchStart.ay - pinchStart.oy) * after) / before;
+      }
+      zoom = Math.max(MIN_ZOOM, nextZoom);
+      clampOffsets();
+      paint();
+      return;
+    }
+
+    if (!dragStart) return;
+    // 1× 时图刚好铺满取景框，没有可移动的余量
+    if (zoom <= 1.001) return;
+    offsetX = dragStart.ox + (event.clientX - dragStart.x);
+    offsetY = dragStart.oy + (event.clientY - dragStart.y);
+    clampOffsets();
+    paint();
+  }
+
+  function endPointer(event) {
+    if (!pointers.has(event.pointerId)) return;
+    pointers.delete(event.pointerId);
+    try {
+      stage.releasePointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (pointers.size < 2) pinchStart = null;
+    if (pointers.size === 0) dragStart = null;
+  }
+
+  function onWheel(event) {
+    event.preventDefault();
+    // deltaMode: 0=px 1=line 2=page
+    const delta =
+      event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 240 : event.deltaY;
+    if (!delta) return;
+    const anchor = anchorOf(event);
+    zoomAt(zoom * Math.pow(WHEEL_STEP, -delta), anchor.x, anchor.y);
+  }
+
+  /* -------------------------------- 生命周期 ------------------------------ */
+
+  function onKeydown(event) {
+    if (event.key === 'Escape') {
+      // 捕获阶段拦下：输入区的 Esc（撤销引用）与别的浮层不该同时响应
+      event.preventDefault();
+      event.stopPropagation();
+      finish('cancel');
+      return;
+    }
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      finish('confirm');
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    // 焦点陷阱：遮罩把所有按钮都盖住了，Tab 跑到背后等于丢失位置
+    const focusable = Array.from(panel.querySelectorAll('button:not([disabled])')).filter(
+      (node) => node.offsetParent !== null,
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    } else if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  }
+
+  let resolveResult = null;
+  const result = new Promise((resolve) => {
+    resolveResult = resolve;
+  });
+
+  function snapshot() {
+    return { stageW, stageH, baseScale, zoom, offsetX, offsetY };
+  }
+
+  function finish(kind) {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKeydown, true);
+    window.removeEventListener('resize', layout);
+    overlay.dataset.exiting = 'true';
+    window.setTimeout(() => overlay.remove(), 180);
+    resolveResult(kind === 'confirm' ? { crop: snapshot() } : null);
+  }
+
+  overlay.addEventListener('submit', (event) => {
+    event.preventDefault();
+    finish('confirm');
+  });
+
+  stage.addEventListener('pointerdown', onPointerDown);
+  stage.addEventListener('pointermove', onPointerMove);
+  stage.addEventListener('pointerup', endPointer);
+  stage.addEventListener('pointercancel', endPointer);
+  stage.addEventListener('lostpointercapture', endPointer);
+  stage.addEventListener('wheel', onWheel, { passive: false });
+  // 双击不再触发浏览器自己的缩放/选中（本站已禁用页面缩放，这里再兜一层）
+  stage.addEventListener('dblclick', (event) => event.preventDefault());
+  stage.addEventListener('contextmenu', (event) => event.preventDefault());
+
+  const portal = document.getElementById('portal') ?? document.body;
+  portal.append(overlay);
+  document.addEventListener('keydown', onKeydown, true);
+  window.addEventListener('resize', layout);
+  layout();
+  requestAnimationFrame(() => confirmBtn.focus?.());
+
+  return result;
+}
+
+/* --------------------------------- 导出 --------------------------------- */
+
+async function exportFile({ decoded, crop, maxSize, maxBytes }) {
+  const longest = Math.max(64, Math.round(Number(maxSize) || CROP_MAX_SIZE));
+  // 输出画布按取景框的宽高比换算，长边 ≤ maxSize
+  const factor = longest / Math.max(crop.stageW, crop.stageH);
+  const outWidth = Math.max(24, Math.round(crop.stageW * factor));
+  const outHeight = Math.max(24, Math.round(crop.stageH * factor));
+
+  const transparent = hasTransparency(decoded.source);
+  const type = transparent ? 'image/png' : 'image/jpeg';
+
+  const canvas = document.createElement('canvas');
+  const blob = await encodeWithinLimit(canvas, type, maxBytes, {
+    width: outWidth,
+    height: outHeight,
+    paint(ctx, canvasW, canvasH) {
+      const scale = canvasW / crop.stageW;
+      const imageScale = crop.baseScale * crop.zoom;
+      const drawW = decoded.width * imageScale * scale;
+      const drawH = decoded.height * imageScale * scale;
+      const drawX = canvasW / 2 + crop.offsetX * scale - drawW / 2;
+      const drawY = canvasH / 2 + crop.offsetY * scale - drawH / 2;
+      if (type === 'image/jpeg') {
+        // JPEG 没有透明通道：先铺白底，否则透明像素会变黑
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvasW, canvasH);
+      }
+      ctx.drawImage(decoded.source, drawX, drawY, drawW, drawH);
+    },
+  });
+
+  return { blob, type };
+}
+
+/* --------------------------------- 对外 --------------------------------- */
+
+/**
+ * 选一张图并裁剪。取消（关掉选择器 / 点取消 / Esc）返回 null。
+ *
+ * @param {{
+ *   accept?: string,
+ *   aspect?: number,
+ *   maxSize?: number,
+ *   maxBytes?: number,
+ *   title?: string,
+ * }} [options]
+ *   accept   文件选择器的 accept，默认 `image/*`
+ *   aspect   取景框宽高比，默认 1（方形 + 圆形遮罩；用于头像）
+ *   maxSize  导出图片的长边像素，默认 512
+ *   maxBytes 导出文件字节上限，默认 512 KB（超出自动降质量 / 降尺寸）
+ *   title    对话框标题
+ * @returns {Promise<File|null>}
+ */
+export async function pickCroppedImage({
+  accept = 'image/*',
+  aspect = 1,
+  maxSize = CROP_MAX_SIZE,
+  maxBytes = CROP_MAX_BYTES,
+  title = '裁剪图片',
+} = {}) {
+  const file = await pickFile(accept, title);
+  if (!file) return null;
+  return cropImageFile(file, { aspect, maxSize, maxBytes, title });
+}
+
+/**
+ * 裁剪一个已有的 File / Blob。取消返回 null；不是图片或打不开则抛中文 Error。
+ *
+ * @param {File|Blob} file
+ * @param {{ aspect?: number, maxSize?: number, maxBytes?: number, title?: string }} [options]
+ * @returns {Promise<File|null>}
+ */
+export async function cropImageFile(file, options = {}) {
+  if (!file || typeof file.size !== 'number' || file.size === 0) {
+    throw new Error('没有可裁剪的图片');
+  }
+  const mime = String(file.type || '').toLowerCase();
+  if (mime && !mime.startsWith('image/')) {
+    throw new Error('只能裁剪图片文件');
+  }
+
+  const aspect = Number.isFinite(options.aspect) && options.aspect > 0 ? options.aspect : 1;
+  const maxSize = Math.max(64, Math.round(Number(options.maxSize) || CROP_MAX_SIZE));
+  // 字节上限**按调用方给的算**，不设下限：压缩循环本身有 24px 地板，不会死循环；
+  // 加一个「至少 8KB」的闸门反而会让传了 2KB 的调用方拿到 8KB 的文件（违反契约）。
+  const maxBytes = Math.max(1, Math.round(Number(options.maxBytes) || CROP_MAX_BYTES));
+  const title = String(options.title || '裁剪图片');
+  const round = Math.abs(aspect - 1) < 0.01;
+
+  const decoded = await decodeImage(file);
+  try {
+    const picked = await openCropper({ decoded, aspect, round, title });
+    if (!picked) return null;
+
+    const { blob, type } = await exportFile({
+      decoded,
+      crop: picked.crop,
+      maxSize,
+      maxBytes,
+    });
+    const name = `${baseName(file.name)}.${type === 'image/png' ? 'png' : 'jpg'}`;
+    return new File([blob], name, { type, lastModified: Date.now() });
+  } finally {
+    decoded.close?.();
+  }
+}

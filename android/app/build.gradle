@@ -1,0 +1,110 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 签名信息放在 keystore.properties（不入库），文件不存在时 release 仍可 assemble 但不会签名。
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+def backgroundSocketGraceMs = 30000L
+try {
+    backgroundSocketGraceMs = Long.parseLong(
+            (project.findProperty('backgroundSocketGraceMs') ?: '30000').toString())
+} catch (NumberFormatException ignored) {
+    throw new GradleException('backgroundSocketGraceMs must be an integer in milliseconds')
+}
+if (backgroundSocketGraceMs < 5000L || backgroundSocketGraceMs > 120000L) {
+    throw new GradleException('backgroundSocketGraceMs must be between 5000 and 120000')
+}
+
+android {
+    namespace 'com.qiniao.ephemeral'
+    compileSdk 34
+    buildToolsVersion '34.0.0'
+
+    defaultConfig {
+        applicationId "com.qiniao.ephemeral"
+        minSdk 24
+        targetSdk 34
+        versionCode 11
+        versionName "1.0.10"
+        buildConfigField 'long', 'BACKGROUND_SOCKET_GRACE_MS', "${backgroundSocketGraceMs}L"
+
+        // 只保留中文与英文，去掉依赖库里的其它语言资源，减小包体
+        resourceConfigurations += ['zh', 'en']
+    }
+
+    // 独立内嵌端：保留同一套站点、CF 节点优选隧道及原生能力，
+    // 仅隔离应用 ID/版本号，避免与源端发布配置相互覆盖。
+    flavorDimensions += 'distribution'
+    productFlavors {
+        source {
+            dimension 'distribution'
+        }
+        embedded {
+            dimension 'distribution'
+            applicationIdSuffix '.embedded'
+            versionCode 100
+            versionName '1.0.0'
+            buildConfigField 'String', 'DISTRIBUTION_CHANNEL', '\"embedded\"'
+        }
+        embeddedBundled {
+            dimension 'distribution'
+            applicationIdSuffix '.embedded'
+            versionCode 100
+            versionName '1.0.0'
+            buildConfigField 'String', 'DISTRIBUTION_CHANNEL', '\"embedded\"'
+        }
+    }
+
+    if (keystorePropsFile.exists()) {
+        signingConfigs {
+            release {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+            versionNameSuffix '-debug'
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (keystorePropsFile.exists()) {
+                signingConfig signingConfigs.release
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.0'
+    implementation 'androidx.work:work-runtime:2.9.1'
+    implementation 'com.google.firebase:firebase-messaging:24.1.0'
+    // document-start JS 注入：保证 WebSocket 钩子赶在站点建连之前（WebView 88+，低版本自动回退）
+    implementation 'androidx.webkit:webkit:1.9.0'
+}

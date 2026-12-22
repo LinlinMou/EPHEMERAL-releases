@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_green">#B7D47F</color>
+    <color name="brand_green_dim">#8FAF5D</color>
+    <color name="bg">#0A0B0C</color>
+    <color name="surface">#14161A</color>
+    <color name="surface_variant">#1C1F24</color>
+    <color name="text_primary">#ECEFE9</color>
+    <color name="text_secondary">#9AA39A</color>
+    <color name="divider">#262B31</color>
+    <color name="state_open">#B7D47F</color>
+    <color name="state_wait">#E8B15E</color>
+    <color name="state_bad">#E8695E</color>
+    <color name="state_idle">#6B7280</color>
+</resources>

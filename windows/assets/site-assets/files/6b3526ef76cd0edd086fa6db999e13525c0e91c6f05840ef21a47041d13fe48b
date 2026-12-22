@@ -1,0 +1,156 @@
+/**
+ * 拖拽上传：把文件拖到窗口里就能发（不用先点回形针）。
+ *
+ * ── 为什么要有它 ─────────────────────────────────────────────────────────────
+ * 之前页面**完全没有** drop 处理：把文件拖到窗口上，浏览器会自己去打开/下载那个文件，
+ * 于是整个 SPA 被导航走（聊天页面直接没了）。所以这里除了「拖进来发消息」，
+ * 还兼了一层兜底 —— 只要是在聊天页拖文件，就 `preventDefault`，绝不让浏览器抢走。
+ *
+ * ── 几个容易踩坑的点 ─────────────────────────────────────────────────────────
+ * 1) `dragover` 必须 `preventDefault()`，否则 `drop` 根本不会触发；
+ * 2) 拖的不是文件（选中文字、页面内元素）时**碰都不碰**，否则输入框里拖字都会被吃掉；
+ * 3) `dragenter` / `dragleave` 会在子元素之间反复触发，要用计数 + `relatedTarget`
+ *    双重判断，否则浮层会闪个不停、或者松手前就消失；
+ * 4) 浮层必须 `pointer-events: none`：它盖在窗口上，一旦能接事件，`drop` 就落在浮层上，
+ *    事件冒泡的目标全乱；
+ * 5) `[hidden]` 会被 `display: grid` 覆盖，CSS 里要显式写 `.dropzone[hidden]{display:none}`。
+ *
+ * 只做「判断 + 浮层 + 把 File[] 交出去」，具体怎么发（图片 / 语音询问 / MIDI 询问）由
+ * composer 复用同一条 `routeAttachment()` —— 拖拽和点回形针最终走的是同一套逻辑。
+ */
+
+import { el } from './dom.js';
+
+/** 拖拽数据里是否带文件（带文件才处理，纯文本/元素拖拽一律放过） */
+function hasFiles(event) {
+  const types = event.dataTransfer?.types;
+  if (!types) return false;
+  for (let i = 0; i < types.length; i += 1) {
+    if (String(types[i]).toLowerCase() === 'files') return true;
+  }
+  return false;
+}
+
+/** 拖拽是否已经离开窗口（子元素间移动时 relatedTarget 不为空、坐标仍在视口内） */
+function leftWindow(event) {
+  if (event.relatedTarget === null) return true;
+  const inside =
+    event.clientX > 0 &&
+    event.clientY > 0 &&
+    event.clientX < window.innerWidth &&
+    event.clientY < window.innerHeight;
+  return !inside;
+}
+
+/**
+ * @param {{
+ *   onFiles: (files: File[]) => void,
+ *   canAccept?: () => boolean,
+ *   onReject?: () => void,
+ *   hint?: string,
+ * }} options
+ * @returns {{ destroy: () => void, element: HTMLElement }}
+ */
+export function createDropZone({ onFiles, canAccept, onReject, hint } = {}) {
+  let depth = 0;
+  let mounted = false;
+
+  const overlay = el(
+    'div',
+    { class: 'dropzone', hidden: true, 'aria-hidden': 'true' },
+    el(
+      'div',
+      { class: 'dropzone__card' },
+      el('div', { class: 'dropzone__title', text: '松开即可发送' }),
+      el('div', {
+        class: 'dropzone__hint',
+        text: hint ?? '图片 · 文件 · 音频 / MIDI 都会先问你怎么发',
+      }),
+    ),
+  );
+
+  function show() {
+    if (!mounted) {
+      // #portal 是固定的浮层容器；没有就退回 body（与 dialog / toast 一致）
+      (document.getElementById('portal') ?? document.body).append(overlay);
+      mounted = true;
+    }
+    overlay.hidden = false;
+  }
+
+  function hide() {
+    depth = 0;
+    if (mounted) overlay.hidden = true;
+  }
+
+  function accept() {
+    return typeof canAccept === 'function' ? Boolean(canAccept()) : true;
+  }
+
+  function onDragEnter(event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    if (!accept()) return;
+    depth += 1;
+    show();
+  }
+
+  function onDragOver(event) {
+    if (!hasFiles(event)) return;
+    // 关键：不 preventDefault 就没有 drop 事件，浏览器还会尝试导航/打开这个文件。
+    // dropEffect 一律给 copy：即使当前不能发（只读会话 / 正在压缩），也要让 drop 触发，
+    // 这样才有机会给一句 toast，而不是「松手什么都没发生」。
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  }
+
+  function onDragLeave(event) {
+    if (!hasFiles(event)) return;
+    if (leftWindow(event)) {
+      hide();
+      return;
+    }
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) hide();
+  }
+
+  function onDrop(event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    hide();
+    if (!accept()) {
+      onReject?.();
+      return;
+    }
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) onFiles?.(files);
+  }
+
+  /** 拖到页面外松手（没有 drop 事件）时也要把浮层收掉 */
+  function onDragEnd() {
+    hide();
+  }
+
+  const listeners = [
+    ['dragenter', onDragEnter],
+    ['dragover', onDragOver],
+    ['dragleave', onDragLeave],
+    ['drop', onDrop],
+  ];
+  // capture: 抢在子元素之前判断，顺便挡掉「把文件拖到 textarea 里变成文件名文本」
+  for (const [type, handler] of listeners) document.addEventListener(type, handler, true);
+  window.addEventListener('dragend', onDragEnd, true);
+  window.addEventListener('blur', onDragEnd);
+
+  return {
+    element: overlay,
+    destroy() {
+      for (const [type, handler] of listeners) document.removeEventListener(type, handler, true);
+      window.removeEventListener('dragend', onDragEnd, true);
+      window.removeEventListener('blur', onDragEnd);
+      overlay.remove();
+      mounted = false;
+      depth = 0;
+    },
+  };
+}

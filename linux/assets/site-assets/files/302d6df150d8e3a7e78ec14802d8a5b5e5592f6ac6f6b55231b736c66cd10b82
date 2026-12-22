@@ -1,0 +1,660 @@
+/**
+ * SoundFont 2（.sf2）解析器 —— 给「用 GeneralUser GS 当音色库合成 MIDI」用。
+ *
+ * 为什么要自己写：浏览器里没有任何 SF2 解析/播放能力，`<audio>` 也只吃成品音频。
+ * 音色库是纯样本库（每个音色是真实乐器录音的 short 采样 + 循环点 + 包络），
+ * 解析出来之后才能做「按音符播放采样」的合成 —— 音色和专业音源接近，
+ * 代价是上百 MB 的文件 + 比内置轻量合成器慢得多的合成时间。
+ *
+ * 只实现「播放一个 MIDI 需要的最小集合」，不是完整的 SF2 播放器：
+ *   - RIFF/sfbk 容器、INFO（名称）、sdta/smpl（16 bit PCM）、pdta（phdr/pbag/pgen/inst/ibag/igen/shdr）；
+ *   - 生成器（generator）：键/力度范围、sampleModes（循环）、rootKey、调音、初始衰减、声像、
+ *     音量包络（delay/attack/hold/decay/sustain/release）、滤波截止（只记录，合成端按需使用）；
+ *   - 预设层面（pbag/pgen）的生成器按 SF2 规范**叠加**到乐器层面之上（范围取交集）。
+ *
+ * 不实现：调制器（pmod/imod，颤音/音高包络）、多乐器分层之外的复杂规则、立体声样本的右声道、
+ * 滤波器的实时扫描。少这些不会「放不出来」，只是没有颤音、没有声像移动。
+ *
+ * 数据布局：`samples` 里每项只描述位置，PCM 数据本身留在**同一块** Int16Array 里（零拷贝），
+ * 解析完的内存占用 ≈ 文件大小（32 MB），不要重复拷贝。
+ */
+
+/**
+ * 单文件上限：再大就别在浏览器里解析了。
+ * 现在用的是 GeneralUser GS（sf2，32.3 MB，裸 PCM16）；解析是零拷贝的
+ * （pcm 直接是同一块 ArrayBuffer 上的视图，内存占用 ≈ 文件大小）。
+ * sf3（Vorbis 压缩样本，FluidR3 的 14.6 MB 那种）那条路也支持，只是当前没启用。
+ */
+const MAX_BYTES = 256 * 1024 * 1024;
+const MEGABYTE = 1024 * 1024;
+
+/**
+ * SF2 生成器编号（只有这里列出来的会被读，其余一律忽略）。
+ * 参考 SoundFont 2.04 规范 8.1.2 生成器枚举表。
+ */
+const GEN = {
+  startAddrsOffset: 0,
+  endAddrsOffset: 1,
+  startloopAddrsOffset: 2,
+  endloopAddrsOffset: 3,
+  initialFilterFc: 8,
+  initialFilterQ: 9,
+  pan: 17,
+  delayVolEnv: 33,
+  attackVolEnv: 34,
+  holdVolEnv: 35,
+  decayVolEnv: 36,
+  sustainVolEnv: 37,
+  releaseVolEnv: 38,
+  keynumToVolEnvHold: 39,
+  keynumToVolEnvDecay: 40,
+  instrument: 41,
+  keyRange: 43,
+  velRange: 44,
+  initialAttenuation: 48,
+  coarseTune: 51,
+  fineTune: 52,
+  sampleId: 53,
+  sampleModes: 54,
+  scaleTuning: 56,
+  /**
+   * 57 = exclusiveClass（鼓组的「同组互斥」，闭镲要掐断开镲），58 = overridingRootKey。
+   *
+   * 这两个**不能互换**：v43~v46 一直把 57 当 overridingRootKey 读，读到的是鼓件的
+   * exclusiveClass（闭镲/踏镲写的是 1），于是鼓的根音变成 1 ——
+   *   - 闭镲、踏镲、半开镲直接 step > 8，被 synth 当成「超出适用范围」丢掉 → 镲永远没声；
+   *   - 其余鼓件退回「采样自带的根音 60」，也就是按 (键号 − 60) 变调播放：
+   *     底鼓（键 36）降两个八度、放慢 4 倍，一个 0.28 s 的底鼓变成 1.1 s 的低频轰鸣，
+   *     桶鼓放慢 3 倍、军鼓放慢 3.6 倍 —— 听感就是「高质渲染的衰减时长完全不对劲」。
+   * 鼓件本身都带着 58 = 键号（底鼓 36、闭镲 42、吊镲 49…），读了它才是原速原音高。
+   */
+  exclusiveClass: 57,
+  overridingRootKey: 58,
+  // 59 = endOper：范围生成器在「全局区」里出现时是给整个乐器的，不必单独处理
+};
+
+/** 语音包络的默认值（SF2 规范 8.1.2 表里的默认值，timecents） */
+const DEFAULT_ENV = {
+  delay: -12000,
+  attack: -12000,
+  hold: -12000,
+  decay: -12000,
+  sustain: 0,
+  release: -12000,
+};
+
+function ascii(bytes, offset, length) {
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    const code = bytes[offset + i] ?? 0;
+    if (code === 0) break;
+    out += String.fromCharCode(code);
+  }
+  return out;
+}
+
+function readU16(bytes, offset) {
+  return ((bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8)) & 0xffff;
+}
+
+function readI16(bytes, offset) {
+  const value = readU16(bytes, offset);
+  return value >= 0x8000 ? value - 0x10000 : value;
+}
+
+function readU32(bytes, offset) {
+  return (
+    ((bytes[offset] ?? 0) |
+      ((bytes[offset + 1] ?? 0) << 8) |
+      ((bytes[offset + 2] ?? 0) << 16) |
+      ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
+/** RIFF 子块列表：chunk 大小按规范要**字对齐**（奇数长度后面补一个 0） */
+function chunks(bytes, start, end) {
+  const out = [];
+  let pos = start;
+  while (pos + 8 <= end) {
+    const id = ascii(bytes, pos, 4);
+    const size = readU32(bytes, pos + 4);
+    const dataStart = pos + 8;
+    const dataEnd = Math.min(end, dataStart + size);
+    out.push({ id, start: dataStart, end: dataEnd });
+    if (dataEnd <= pos) break; // 防止坏文件死循环
+    pos = dataStart + size;
+    if (pos % 2 === 1) pos += 1;
+  }
+  return out;
+}
+
+function findChunk(list, id) {
+  return list.find((entry) => entry.id === id) ?? null;
+}
+
+/** timecents → 秒（-32768 表示「不启用」，按 0 处理） */
+function timecentsToSeconds(value) {
+  if (value === undefined || value === -32768) return 0;
+  const seconds = 2 ** (value / 1200);
+  // 包络时间动辄几万秒的音色是坏数据：夹到 30 秒，避免合成时白算
+  return Math.max(0, Math.min(seconds, 30));
+}
+
+/** centibels（0.1 dB）→ 线性幅度 */
+function centibelsToGain(centibels) {
+  return 10 ** (-centibels / 200);
+}
+
+/**
+ * 把一条区（zone）的生成器读成一个普通对象。
+ *
+ * 同名生成器出现多次时以**最后一条**为准（规范允许，也符合主流播放器行为）。
+ */
+function readZone(bytes, pgenStart, pgenEnd, from, to) {
+  const zone = {};
+  // 生成器记录是 4 字节一条；`to` 是下一条 bag 的 genNdx，可能等于「表尾哨兵」，所以要夹一下
+  const count = Math.max(0, Math.floor((pgenEnd - pgenStart) / 4));
+  const limit = Math.min(to, count);
+  for (let index = Math.max(0, from); index < limit; index += 1) {
+    const base = pgenStart + index * 4;
+    if (base + 4 > pgenEnd) break;
+    const oper = readU16(bytes, base);
+    const amount = readI16(bytes, base + 2);
+    const unsigned = amount & 0xffff;
+    switch (oper) {
+      case GEN.startAddrsOffset:
+        zone.startOffset = amount;
+        break;
+      case GEN.endAddrsOffset:
+        zone.endOffset = amount;
+        break;
+      case GEN.startloopAddrsOffset:
+        zone.loopStartOffset = amount;
+        break;
+      case GEN.endloopAddrsOffset:
+        zone.loopEndOffset = amount;
+        break;
+      case GEN.initialFilterFc:
+        zone.filterFc = amount;
+        break;
+      case GEN.initialFilterQ:
+        zone.filterQ = amount;
+        break;
+      case GEN.pan:
+        zone.pan = amount;
+        break;
+      case GEN.delayVolEnv:
+        zone.envDelay = amount;
+        break;
+      case GEN.attackVolEnv:
+        zone.envAttack = amount;
+        break;
+      case GEN.holdVolEnv:
+        zone.envHold = amount;
+        break;
+      case GEN.decayVolEnv:
+        zone.envDecay = amount;
+        break;
+      case GEN.sustainVolEnv:
+        // 单位是「0.1 dB」，也就是 centibel —— 直接当 cB 用，规范范围 0..1440（1440 = 静音）。
+        // 必须按**有符号**读再夹：文件里写 -50（0xFFCE）时按无符号会变成 65486 cB ≈ 静音，
+        // 那个音就直接听不见了。
+        zone.envSustain = Math.max(0, Math.min(1440, amount));
+        break;
+      case GEN.releaseVolEnv:
+        zone.envRelease = amount;
+        break;
+      case GEN.keynumToVolEnvHold:
+        zone.keyToHold = amount;
+        break;
+      case GEN.keynumToVolEnvDecay:
+        zone.keyToDecay = amount;
+        break;
+      case GEN.instrument:
+        zone.instrument = unsigned;
+        break;
+      case GEN.keyRange:
+        zone.keyLo = unsigned & 0xff;
+        zone.keyHi = (unsigned >> 8) & 0xff;
+        break;
+      case GEN.velRange:
+        zone.velLo = unsigned & 0xff;
+        zone.velHi = (unsigned >> 8) & 0xff;
+        break;
+      case GEN.initialAttenuation:
+        // 同上：单位 0.1 dB，规范范围 0..1440。按无符号读会把 -50 cB（0xFFCE）
+        // 解释成 65486 cB ≈ 静音 —— FluidR3 Mono GM 与 GeneralUser GS 的鼓组里都有这样的区，
+        // 结果是「某个鼓件永远没声」（v44 排查「杂乱无章」时发现的）。
+        zone.attenuation = Math.max(0, Math.min(1440, amount));
+        break;
+      case GEN.coarseTune:
+        zone.coarseTune = amount;
+        break;
+      case GEN.fineTune:
+        zone.fineTune = amount;
+        break;
+      case GEN.sampleId:
+        zone.sampleId = unsigned;
+        break;
+      case GEN.sampleModes: {
+        const mode = unsigned & 3;
+        zone.loopMode = mode;
+        break;
+      }
+      case GEN.exclusiveClass:
+        // 同组互斥（鼓组的闭镲掐断开镲）：0 = 不参与，其余数字是组号
+        zone.exclusiveClass = Math.max(0, amount);
+        break;
+      case GEN.scaleTuning:
+        zone.scaleTuning = amount;
+        break;
+      case GEN.overridingRootKey:
+        zone.rootKey = amount;
+        break;
+      default:
+        break;
+    }
+  }
+  return zone;
+}
+
+/**
+ * 解析一个 .sf2 文件。
+ *
+ * @param {ArrayBuffer|Uint8Array} input
+ * @returns {{
+ *   name: string, tools: string,
+ *   pcm: Int16Array,
+ *   samples: Array<{ start: number, end: number, loopStart: number, loopEnd: number,
+ *     sampleRate: number, rootKey: number, correction: number, stereo: boolean }>,
+ *   presets: Map<string, { name: string, bank: number, program: number,
+ *     regions: Array<{ keyLo: number, keyHi: number, velLo: number, velHi: number,
+ *       sample: number, rootKey: number, tuneCents: number, scaleTuning: number,
+ *       loop: boolean, attenuation: number, pan: number, filterFc: number,
+ *       env: { delay: number, attack: number, hold: number, decay: number,
+ *              sustainGain: number, release: number },
+ *       keyToDecay: number, keyToHold: number, exclusiveClass: number }> }>,
+ *   stats: { presetCount: number, regionCount: number, seconds: number }
+ * }}
+ */
+export function parseSoundFont(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.length < 12) throw new Error('音色库文件太小，不是 SoundFont');
+  if (bytes.length > MAX_BYTES) {
+    throw new Error(`音色库超过 ${Math.round(MAX_BYTES / MEGABYTE)} MB（这份 ${Math.round(bytes.length / MEGABYTE)} MB），浏览器解析不了`);
+  }
+  if (ascii(bytes, 0, 4) !== 'RIFF' || ascii(bytes, 8, 4) !== 'sfbk') {
+    throw new Error('不是 SoundFont 2 文件（缺少 RIFF/sfbk 头）');
+  }
+
+  const riffEnd = Math.min(bytes.length, 8 + readU32(bytes, 4));
+  const top = chunks(bytes, 12, riffEnd);
+
+  // INFO：只取名字，用于在日志/界面上说清楚「用的是哪个音色库」
+  let name = 'SoundFont';
+  let tools = '';
+  const infoList = findChunk(top, 'LIST');
+  for (const entry of top) {
+    if (entry.id !== 'LIST') continue;
+    const kind = ascii(bytes, entry.start, 4);
+    if (kind !== 'INFO') continue;
+    const info = chunks(bytes, entry.start + 4, entry.end);
+    const inam = findChunk(info, 'INAM');
+    if (inam) name = ascii(bytes, inam.start, inam.end - inam.start).trim() || name;
+    const isng = findChunk(info, 'isng');
+    if (isng) tools = ascii(bytes, isng.start, isng.end - isng.start).trim();
+  }
+  void infoList;
+
+  // sdta：sf2 是 16 bit PCM；sf3 是「每个采样一段 Ogg Vorbis」首尾相接拼起来的
+  let pcm = new Int16Array(0);
+  /** sf3 的压缩样本区（懒解码用；解析阶段不碰它） */
+  let sampleData = null;
+  let sf3 = false;
+  for (const entry of top) {
+    if (entry.id !== 'LIST') continue;
+    if (ascii(bytes, entry.start, 4) !== 'sdta') continue;
+    const sdta = chunks(bytes, entry.start + 4, entry.end);
+    const smpl = findChunk(sdta, 'smpl');
+    if (!smpl) continue;
+    // sf3 的判据：样本区第一段就是 Ogg 页（sf2 这里是裸 PCM16，不可能以 'OggS' 开头）
+    if (smpl.end - smpl.start >= 4 && ascii(bytes, smpl.start, 4) === 'OggS') {
+      sf3 = true;
+      sampleData = bytes.subarray(smpl.start, smpl.end);
+      continue;
+    }
+    const length = Math.floor((smpl.end - smpl.start) / 2);
+    const offset = bytes.byteOffset + smpl.start;
+    pcm = offset % 2 === 0 ? new Int16Array(bytes.buffer, offset, length) : copyToInt16(bytes, smpl);
+  }
+
+  // pdta：所有「表」都在这里
+  let phdr = null;
+  let pbag = null;
+  let pgen = null;
+  let inst = null;
+  let ibag = null;
+  let igen = null;
+  let shdr = null;
+  for (const entry of top) {
+    if (entry.id !== 'LIST') continue;
+    if (ascii(bytes, entry.start, 4) !== 'pdta') continue;
+    const pdta = chunks(bytes, entry.start + 4, entry.end);
+    phdr = findChunk(pdta, 'phdr');
+    pbag = findChunk(pdta, 'pbag');
+    pgen = findChunk(pdta, 'pgen');
+    inst = findChunk(pdta, 'inst');
+    ibag = findChunk(pdta, 'ibag');
+    igen = findChunk(pdta, 'igen');
+    shdr = findChunk(pdta, 'shdr');
+  }
+  if (!phdr || !pbag || !pgen || !inst || !ibag || !igen || !shdr) {
+    throw new Error('SoundFont 缺少 pdta 表（不是完整的 .sf2）');
+  }
+
+  /* ------------------------------ 采样目录 ------------------------------ */
+  const sampleCount = Math.max(0, Math.floor((shdr.end - shdr.start) / 46) - 1);
+  const samples = new Array(sampleCount);
+  for (let index = 0; index < sampleCount; index += 1) {
+    const base = shdr.start + index * 46;
+    const start = readU32(bytes, base + 20);
+    const end = readU32(bytes, base + 24);
+    const loopStart = readU32(bytes, base + 28);
+    const loopEnd = readU32(bytes, base + 32);
+    const sampleRate = readU32(bytes, base + 36);
+    const type = readU16(bytes, base + 44);
+    if (sf3) {
+      /**
+       * sf3 的坐标是两套：
+       *   - shdr 的 start/end 是**压缩字节偏移**（指向 sampleData 里那一段 Ogg）；
+       *   - loopStart/loopEnd 是**解码后 PCM 的帧号**（同 sf2，MuseScore 编码时原样保留，
+       *     实测 loopEnd 等于「解码帧数 − 8」左右）。
+       * 所以这里先把字节范围存成 byteStart/byteEnd，帧位置等解码后再填
+       * （见 soundfont-decode.js 的 decodeSamples）。
+       */
+      samples[index] = {
+        name: ascii(bytes, base, 20),
+        byteStart: Math.min(start, sampleData.length),
+        byteEnd: Math.min(Math.max(end, start + 1), sampleData.length),
+        loopStartFrames: loopStart,
+        loopEndFrames: loopEnd,
+        // 解码后才有意义（帧号，指向 soundfont.pcm）
+        start: 0,
+        end: 0,
+        loopStart: 0,
+        loopEnd: 0,
+        decoded: false,
+        sampleRate: sampleRate > 0 ? sampleRate : 44100,
+        rootKey: bytes[base + 40] ?? 60,
+        correction: (bytes[base + 41] ?? 0) << 24 >> 24,
+        stereo: (type & 1) === 0,
+        type,
+      };
+      continue;
+    }
+    samples[index] = {
+      name: ascii(bytes, base, 20),
+      start: Math.min(start, pcm.length),
+      end: Math.min(Math.max(end, start + 1), pcm.length),
+      loopStart: Math.min(loopStart, pcm.length),
+      loopEnd: Math.min(loopEnd, pcm.length),
+      sampleRate: sampleRate > 0 ? sampleRate : 44100,
+      rootKey: bytes[base + 40] ?? 60,
+      correction: (bytes[base + 41] ?? 0) << 24 >> 24,
+      // 1 = mono, 2 = right, 4 = left, 8 = linked …；只有「单声道」才按单声道播，
+      // 立体声样本只取其中一半（这里是左声道/未链接的原始数据）
+      stereo: (type & 1) === 0,
+      type,
+    };
+  }
+
+  /* ------------------------------ 乐器 ------------------------------ */
+  /**
+   * 第 index 条 bag 覆盖的生成器下标区间 [from, to)。
+   *
+   * 注意记录布局：`pbag`/`ibag` 的每条记录是 4 字节（genNdx, modNdx），
+   * 所以「下一条」是 +4 字节；表尾还有一条哨兵记录（等于生成器总数）。
+   */
+  const genIndexOf = (bagTable, bagIndex) => [
+    readU16(bytes, bagTable.start + bagIndex * 4),
+    readU16(bytes, bagTable.start + (bagIndex + 1) * 4),
+  ];
+
+  /** 把 [from, to) 的 bag 逐个读成生成器对象（每条 bag 一个对象） */
+  const readBags = (bagTable, genTable, from, to) => {
+    const list = [];
+    for (let bag = from; bag < to; bag += 1) {
+      const [genStart, genEnd] = genIndexOf(bagTable, bag);
+      list.push(readZone(bytes, genTable.start, genTable.end, genStart, genEnd));
+    }
+    return list;
+  };
+
+  // 表的记录数与表尾哨兵：坏文件里 bagNdx 可能是垃圾值，全部夹在表长以内
+  const bagCount = Math.max(0, Math.floor((pbag.end - pbag.start) / 4) - 1);
+  const instBagCount = Math.max(0, Math.floor((ibag.end - ibag.start) / 4) - 1);
+
+  const instrumentCount = Math.max(0, Math.floor((inst.end - inst.start) / 22) - 1);
+  /**
+   * 先读所有 inst 记录，再**按 bagNdx 排序**算每条记录的 bag 区间。
+   *
+   * 不能假设「下一条记录的 bagNdx 就是我的结束」：sf2 规范没要求记录按 bagNdx 排序，
+   * MuseScore 的 FluidR3 sf3 就是按名字排的（第一个预设 bag=0，第二个 bag=1…），
+   * 照字面取「下一条」会得到大量 bagEnd <= bagStart，195 个预设只剩 121 个能解析。
+   */
+  const instHeaders = [];
+  for (let index = 0; index < instrumentCount; index += 1) {
+    const headerBase = inst.start + index * 22;
+    instHeaders.push({
+      index,
+      name: ascii(bytes, headerBase, 20),
+      bagStart: Math.min(readU16(bytes, headerBase + 20), instBagCount),
+    });
+  }
+  const instOrder = [...instHeaders].sort((a, b) => a.bagStart - b.bagStart);
+  const instEndOf = new Map();
+  for (let i = 0; i < instOrder.length; i += 1) {
+    instEndOf.set(instOrder[i].index, i + 1 < instOrder.length ? instOrder[i + 1].bagStart : instBagCount);
+  }
+
+  const instruments = new Array(instrumentCount);
+  for (const header of instHeaders) {
+    const bagStart = header.bagStart;
+    const bagEnd = instEndOf.get(header.index) ?? bagStart;
+    const zones = [];
+    if (bagEnd > bagStart) {
+      const list = readBags(ibag, igen, bagStart, bagEnd);
+      // 规范的「第一条是全局区」在有些音色库里被省掉了（MuseScore 的 sf3 就删了空全局区）：
+      // 第一条本身就带 sampleId 时，它是一条普通区，不是全局区。
+      const global = list.length > 0 && list[0].sampleId === undefined ? list.shift() : {};
+      for (const local of list) {
+        if (local.sampleId === undefined || !samples[local.sampleId]) continue;
+        zones.push({ ...global, ...local });
+      }
+    }
+    instruments[header.index] = { name: header.name, zones };
+  }
+
+  /* ------------------------------ 预设 ------------------------------ */
+  const presetCount = Math.max(0, Math.floor((phdr.end - phdr.start) / 38) - 1);
+  const presets = new Map();
+  let regionCount = 0;
+  const presetHeaders = [];
+  for (let index = 0; index < presetCount; index += 1) {
+    const headerBase = phdr.start + index * 38;
+    presetHeaders.push({
+      index,
+      headerBase,
+      name: ascii(bytes, headerBase, 20),
+      program: readU16(bytes, headerBase + 20),
+      bank: readU16(bytes, headerBase + 22),
+      bagStart: Math.min(readU16(bytes, headerBase + 24), bagCount),
+    });
+  }
+  // 同上：预设记录的 bagNdx 也不保证按记录顺序递增
+  const presetOrder = [...presetHeaders].sort((a, b) => a.bagStart - b.bagStart);
+  const presetEndOf = new Map();
+  for (let i = 0; i < presetOrder.length; i += 1) {
+    presetEndOf.set(presetOrder[i].index, i + 1 < presetOrder.length ? presetOrder[i + 1].bagStart : bagCount);
+  }
+
+  for (const header of presetHeaders) {
+    const { bank, program } = header;
+    const bagStart = header.bagStart;
+    const bagEnd = presetEndOf.get(header.index) ?? bagStart;
+    const presetName = header.name;
+    if (bagEnd <= bagStart) continue;
+
+    const bagList = readBags(pbag, pgen, bagStart, bagEnd);
+    // 同乐器：第一条没有 instrument 才是全局区（MuseScore 的 sf3 会省掉空全局区）
+    const global = bagList.length > 0 && bagList[0].instrument === undefined ? bagList.shift() : {};
+    const regions = [];
+
+    for (const local of bagList) {
+      const zone = { ...global, ...local };
+      if (zone.instrument === undefined) continue;
+      const instrument = instruments[zone.instrument];
+      if (!instrument) continue;
+
+      for (const layer of instrument.zones) {
+        const sample = samples[layer.sampleId];
+        if (!sample) continue;
+
+        // 范围：预设层与乐器层取交集（任一为「不限」就取另一边）
+        const keyLo = Math.max(zone.keyLo ?? 0, layer.keyLo ?? 0);
+        const keyHi = Math.min(zone.keyHi ?? 127, layer.keyHi ?? 127);
+        if (keyLo > keyHi) continue;
+        const velLo = Math.max(zone.velLo ?? 0, layer.velLo ?? 0);
+        const velHi = Math.min(zone.velHi ?? 127, layer.velHi ?? 127);
+        if (velLo > velHi) continue;
+
+        // 包络：乐器层是绝对值，预设层是**偏移**（SF2 规范里预设层生成器叠加）
+        const env = {
+          delay: timecentsToSeconds(shiftTimecents(layer.envDelay, zone.envDelay)),
+          attack: timecentsToSeconds(shiftTimecents(layer.envAttack, zone.envAttack)),
+          hold: timecentsToSeconds(shiftTimecents(layer.envHold, zone.envHold)),
+          decay: timecentsToSeconds(shiftTimecents(layer.envDecay, zone.envDecay)),
+          sustainGain: centibelsToGain(Math.max(0, (layer.envSustain ?? 0) + (zone.envSustain ?? 0))),
+          release: timecentsToSeconds(shiftTimecents(layer.envRelease, zone.envRelease)),
+        };
+
+        const tuneCents =
+          (layer.coarseTune ?? 0) * 100 +
+          (layer.fineTune ?? 0) +
+          (zone.coarseTune ?? 0) * 100 +
+          (zone.fineTune ?? 0);
+
+        regions.push({
+          keyLo,
+          keyHi,
+          velLo,
+          velHi,
+          sample: layer.sampleId,
+          rootKey: layer.rootKey ?? sample.rootKey,
+          tuneCents,
+          scaleTuning: layer.scaleTuning ?? zone.scaleTuning ?? 100,
+          loop: ((layer.loopMode ?? zone.loopMode ?? 0) & 3) === 1 || ((layer.loopMode ?? zone.loopMode ?? 0) & 3) === 3,
+          attenuation: Math.max(0, (layer.attenuation ?? 0) + (zone.attenuation ?? 0)),
+          pan: Math.max(-500, Math.min(500, (layer.pan ?? 0) + (zone.pan ?? 0))),
+          filterFc: (layer.filterFc ?? 13500) + (zone.filterFc ?? 0),
+          env,
+          keyToDecay: layer.keyToDecay ?? 0,
+          keyToHold: layer.keyToHold ?? 0,
+          // 鼓组的互斥组号（闭镲掐断开镲）；0/缺省 = 不参与互斥
+          exclusiveClass: Math.max(0, layer.exclusiveClass ?? zone.exclusiveClass ?? 0),
+          // 采样裁剪偏移（部分音色靠它去掉起音前的静音）
+          startOffset: (layer.startOffset ?? 0) + (zone.startOffset ?? 0),
+          endOffset: (layer.endOffset ?? 0) + (zone.endOffset ?? 0),
+          loopStartOffset: (layer.loopStartOffset ?? 0) + (zone.loopStartOffset ?? 0),
+          loopEndOffset: (layer.loopEndOffset ?? 0) + (zone.loopEndOffset ?? 0),
+        });
+        regionCount += 1;
+      }
+    }
+
+    if (regions.length === 0) continue;
+    presets.set(`${bank}:${program}`, { name: presetName, bank, program, regions });
+  }
+
+  if (presets.size === 0) throw new Error('音色库里没有可用的预设（文件可能损坏）');
+
+  let seconds = 0;
+  for (const sample of samples) {
+    // sf3 解码前没有帧数：0 秒是诚实的（真正时长在解码后才可算）
+    seconds += Math.max(0, (sample.end - sample.start) / sample.sampleRate);
+  }
+
+  return {
+    name,
+    tools,
+    pcm,
+    samples,
+    presets,
+    sf3,
+    sampleData,
+    stats: { presetCount: presets.size, regionCount, seconds: Math.round(seconds) },
+  };
+}
+
+/**
+ * 时间类生成器：乐器层是**绝对** timecents，预设层是**偏移**（timecents 差值，0 = 不变）。
+ *
+ * 这里踩过一个坑：预设层如果按「绝对 timecents + 默认值(-12000)」处理，108 dB 的
+ * 千倍误差会让钢琴的 attack 从 5 ms 变成 5.7 秒（听起来像倒放）。规范里预设层是加性的，
+ * 缺省就是 0，不能减默认值。
+ */
+function shiftTimecents(base, offset) {
+  return (base ?? DEFAULT_ENV.attack) + (offset ?? 0);
+}
+
+/** 非对齐的 smpl 块（极少见）：拷贝一份，保证 Int16Array 视图合法 */
+function copyToInt16(bytes, chunk) {
+  const length = Math.floor((chunk.end - chunk.start) / 2);
+  const copy = new Uint8Array(length * 2);
+  copy.set(bytes.subarray(chunk.start, chunk.start + length * 2));
+  return new Int16Array(copy.buffer);
+}
+
+/**
+ * 按 (bank, program) 找预设，取第一个匹配键/力度的区。
+ *
+ * 鼓组：GM 规定 10 通道用 bank 128（GeneralUser GS 里是 128:0 标准鼓组，另有 128:1~12）。
+ * 旋律声部的 bank 来自 bank select（CC0），缺省 0。
+ *
+ * 回退顺序分两种，不能混：
+ *   - 打击乐 bank（≥120）：同 bank 里**任意**一个鼓组都比静音有用（编曲文件常写
+ *     program 8/16/24 之类的鼓组号，GeneralUser 的 128 号 bank 只有 0~12）；
+ *   - 旋律 bank：先用 GM 的 0:program，再考虑同 bank 的第一个预设。
+ *     v48 之前一律「同 bank 第一个预设」，一个写了 CC0=8 却没 program 对应项的音符
+ *     会被错配到 bank 8 的第一个音色（钢琴变成电钢琴），比退回 0:program 更离谱。
+ *
+ * @returns {Array<object>} 命中的区（通常是 1 个；分层音色可能有多个）
+ */
+export function regionsFor(soundfont, { bank, program, key, velocity }) {
+  const percussion = bank >= 120;
+  const preset = percussion
+    ? soundfont.presets.get(`${bank}:${program}`) ??
+      findFirstPreset(soundfont, bank) ??
+      soundfont.presets.get(`128:${program}`) ??
+      soundfont.presets.get('128:0')
+    : soundfont.presets.get(`${bank}:${program}`) ??
+      soundfont.presets.get(`0:${program}`) ??
+      findFirstPreset(soundfont, bank) ??
+      soundfont.presets.get('0:0');
+  if (!preset) return [];
+  const matched = [];
+  for (const region of preset.regions) {
+    if (key < region.keyLo || key > region.keyHi) continue;
+    if (velocity < region.velLo || velocity > region.velHi) continue;
+    matched.push(region);
+  }
+  return matched;
+}
+
+function findFirstPreset(soundfont, bank) {
+  for (const preset of soundfont.presets.values()) {
+    if (preset.bank === bank) return preset;
+  }
+  return null;
+}

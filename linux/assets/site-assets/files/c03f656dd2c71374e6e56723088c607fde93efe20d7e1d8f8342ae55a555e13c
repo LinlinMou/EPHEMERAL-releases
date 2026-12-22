@@ -1,0 +1,1648 @@
+/**
+ * 桥接 / 接入页（/bridge/{botId}）的前端逻辑。
+ *
+ * 这个页面只做一件事：把「桥接和你的 Bot 框架之间」的那一段配置好——
+ *
+ *   ① 一键配置（默认）：选方向 → 填地址/端口 →（可选）Token → 点一下启动；
+ *   ② 详细配置：逐项控制（完整 ws:// 地址、是否允许公网、监听地址、清除 Token…）。
+ *
+ * 两个方向（桥接在本站这一侧永远是客户端，区别只在对端那一侧）：
+ *   - 反向（reverse，适合 AstrBot 的反向 WS 服务端）：桥接作为**客户端**连出去；
+ *   - 正向（forward，适合 MaiBot 这类正向 WS 客户端）：桥接**监听**端口，
+ *     对端用 IP + 端口连进来。
+ *
+ * 本站 OneBot 网关的地址与 access_token **一律不经过前端**：桥接启动时后端自己
+ * 生成一次性临时 Token 去连本站，页面既不显示也拿不到（这就是"由服务器保管"）。
+ *
+ * 控制通道协议（都不是 OneBot 帧）：
+ *   页面 → 后端  auth / ping / visibility / start / restart / stop / state
+ *   后端 → 页面  hello / ready / state / tick / log / pong / started / stopped / error
+ */
+import { ApiError, humanError } from './api.js';
+import { deviceInstallKey } from './device.js';
+import { icon } from './icons.js';
+import { initTheme, toggleTheme } from './theme.js';
+
+const SESSION_KEY = 'ephemeral.session.v1';
+
+const LEAVE_PROMPT = '桥接正在运行，关闭将中断服务，确定离开吗？';
+const WARN_RUNNING = '⚠️ 桥接运行中，请勿关闭或刷新此页面，否则桥接将中断！';
+const WARN_HIDDEN = '⚠️ 页面已切到后台，浏览器可能限制心跳；请尽快回到本页，否则桥接会被判定失联并停止。';
+const WARN_OFFLINE = '控制通道已断开，正在重连…';
+
+/**
+ * 控制通道关闭码（与 src/bridge/control.ts 的 CLOSE_* 一一对应）。
+ *
+ * - 4401（认证超时/登录失效）、4404（Bot 不存在/不属于你）：重连解决不了问题，直接停；
+ * - 4406（被新页面接管）：本页再重连只会和另一个页面互相驱逐，停止重连并提示刷新；
+ * - 4407（容量满，全站/本账号）：隔一段时间名额释放后再试，不要 1s 抖动；
+ * - 4408（页面心跳超时/服务端重启）、4409（另一个页面占着控制通道）：保持原有自动重连。
+ */
+const CLOSE_AUTH = 4401;
+const CLOSE_BOT_NOT_FOUND = 4404;
+const CLOSE_TAKEN_OVER = 4406;
+const CLOSE_CAPACITY = 4407;
+const CLOSE_HEARTBEAT_TIMEOUT = 4408;
+const CLOSE_ALREADY_OPEN = 4409;
+
+/** 容量满时的重连间隔：不要 1s 抖动，给全站名额一点释放时间 */
+const CAPACITY_RETRY_MS = 15000;
+
+/**
+ * 自动重启（页面重连后接着跑）的次数上限。
+ *
+ * 只有「同一标签页里最多 3 次」才能挡住「心跳超时 → 控制通道重连 → 自动又启动」的死循环：
+ * 单次重连成功并不能说明链路稳定。手动启动/重启/停止会清零（用户明确表示要再试一次）。
+ */
+const MAX_AUTO_RESTARTS = 3;
+
+/** 反向地址填的是服务器自己的回环地址、而页面并不在那台服务器上时显示（新加坡/远程部署踩过） */
+const LOOPBACK_UPSTREAM_WARN =
+  '127.0.0.1 是服务器自己的回环地址，不是浏览器的电脑。AstrBot 在另一台机器时，请填服务器能访问到的地址（公网/域名+端口，或内网 IP；AstrBot 在 NAT 后需端口映射/隧道）。';
+
+/** 正向「仅本机」且没设对端 Token：同机任何程序都能顶替对端连进来 */
+const LOOPBACK_PEER_TOKEN_WARN =
+  '本机模式目前允许不设 Token；同机其他程序可连入，多用户/共享主机请务必设置对端 Token。';
+
+/**
+ * 表单默认值（只在「库里/端口记忆都没有值」时用来预填，绝不回写已保存的配置）。
+ *
+ * 为什么两个默认值都是 8780：新部署一律让人一上手就看到同一个号码，
+ * 少一次「我该填多少」的疑问。**已保存的旧配置（比如 6199）按库里的值工作**，
+ * 页面不会悄悄改写它 —— 迁移是用户显式改一次表单的事，不是我们的暗改。
+ */
+const DEFAULT_LISTEN_PORT = 8780;
+const DEFAULT_PEER_PORT = 8780;
+
+const $ = (id) => document.getElementById(id);
+
+function parseBotId() {
+  const parts = window.location.pathname.split('/').filter(Boolean);
+  return parts.length >= 2 && parts[0] === 'bridge' ? decodeURIComponent(parts[1]) : '';
+}
+
+const botId = parseBotId();
+const portKey = `bridge_port_${botId}`;
+const resumeKey = `bridge_resume_${botId}`;
+const wasRunningKey = `bridge_was_running_${botId}`;
+const autoRestartKey = `bridge_auto_restart_${botId}`;
+
+const ui = {
+  warnBar: $('warnBar'),
+  warnText: $('warnBar').querySelector('.warnbar__text'),
+  warnExtra: $('warnExtra'),
+  botMeta: $('botMeta'),
+  connPill: $('connPill'),
+
+  configMode: $('configMode'),
+  dirReverse: $('dirReverse'),
+  dirForward: $('dirForward'),
+
+  quickPane: $('quickPane'),
+  quickReversePane: $('quickReversePane'),
+  quickLoopbackWarn: $('quickLoopbackWarn'),
+  quickForwardPane: $('quickForwardPane'),
+  quickLoopbackTokenWarn: $('quickLoopbackTokenWarn'),
+  quickPeerHost: $('quickPeerHost'),
+  quickPeerPort: $('quickPeerPort'),
+  exposeLocal: $('exposeLocal'),
+  exposeAll: $('exposeAll'),
+  exposeHint: $('exposeHint'),
+  quickListenPort: $('quickListenPort'),
+  quickTokenLabel: $('quickTokenLabel'),
+  quickToken: $('quickToken'),
+  quickTokenHint: $('quickTokenHint'),
+  targetHint: $('targetHint'),
+  quickHint: $('quickHint'),
+  quickStart: $('btnQuickStart'),
+  quickRestart: $('btnQuickRestart'),
+  quickStop: $('btnQuickStop'),
+
+  detailPane: $('detailPane'),
+  detailReversePane: $('detailReversePane'),
+  detailLoopbackWarn: $('detailLoopbackWarn'),
+  wssPortHint: $('wssPortHint'),
+  detailForwardPane: $('detailForwardPane'),
+  detailLoopbackTokenWarn: $('detailLoopbackTokenWarn'),
+  url: $('upstreamUrl'),
+  allowExternal: $('allowExternal'),
+  externalHint: $('externalHint'),
+  detailExposeLocal: $('detailExposeLocal'),
+  detailExposeAll: $('detailExposeAll'),
+  detailListenPort: $('detailListenPort'),
+  detailTokenLabel: $('detailTokenLabel'),
+  detailToken: $('detailToken'),
+  start: $('btnStart'),
+  restart: $('btnRestart'),
+  stop: $('btnStop'),
+  clearToken: $('btnClearToken'),
+  quickClearToken: $('btnQuickClearToken'),
+  saveHint: $('saveHint'),
+
+  statePeerLabel: $('statePeerLabel'),
+  statePeer: $('statePeer'),
+  stateLocal: $('stateLocal'),
+  stateFromLabel: $('stateFromLabel'),
+  stateFrom: $('stateFrom'),
+  stateToLabel: $('stateToLabel'),
+  stateTo: $('stateTo'),
+  stateDrop: $('stateDrop'),
+  stateTargetLabel: $('stateTargetLabel'),
+  stateTarget: $('stateTarget'),
+  retryHint: $('retryHint'),
+
+  logs: $('logs'),
+  clearLog: $('btnClearLog'),
+  toast: $('toast'),
+};
+
+const state = {
+  token: null,
+  socket: null,
+  socketOpen: false,
+  authed: false,
+  heartbeatTimer: null,
+  reconnectTimer: null,
+  reconnectDelay: 1000,
+  authTimer: null,
+  seq: 0,
+  ready: null,
+  snapshot: null,
+  graceDeadline: 0,
+  bridgeEnabled: true,
+  fatal: '',
+  lastError: '',
+  saveTimer: null,
+  /** 收到 4401/4404/4406 后置 true：这些关闭码重连也没用，本页停止自动重连 */
+  channelHalted: false,
+  /** 控制通道的「常驻提示」：容量满 / 被接管 / 登录失效时显示在顶部警示条 */
+  channelNotice: null,
+  /** 'quick' = 一键配置（默认），'detail' = 详细配置 */
+  pane: 'quick',
+  /** 后端下发的配置视图（永不含任何 Token 明文） */
+  view: {
+    bot_id: '',
+    mode: 'reverse',
+    upstream_url: '',
+    upstream_port: null,
+    upstream_scope: null,
+    upstream_token_configured: false,
+    upstream_token_hint: null,
+    allow_external: false,
+    listen_host: 'loopback',
+    listen_port: null,
+    peer_token_configured: false,
+    peer_token_hint: null,
+    lan_addresses: [],
+    last_port: null,
+    enabled: true,
+  },
+};
+
+/* ------------------------------- 小工具 -------------------------------- */
+
+function readSessionToken() {
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.token !== 'string' || !parsed.token) return null;
+    if (parsed.expiresAt && parsed.expiresAt <= Date.now()) return null;
+    return parsed.token;
+  } catch {
+    return null;
+  }
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function clock(ts) {
+  const d = new Date(ts);
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function numberOrNull(value) {
+  const raw = String(value ?? '').trim();
+  if (raw === '') return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isInteger(n) && n >= 0 && n <= 65535 ? n : null;
+}
+
+let toastTimer = null;
+function toast(text) {
+  ui.toast.textContent = text;
+  ui.toast.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    ui.toast.hidden = true;
+  }, 3600);
+}
+
+function wsOrigin() {
+  return window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+}
+
+function isRunning() {
+  const lifecycle = state.snapshot?.lifecycle;
+  return lifecycle === 'running' || lifecycle === 'starting';
+}
+
+function graceActive() {
+  return state.graceDeadline > Date.now();
+}
+
+function graceSeconds() {
+  return Math.max(0, Math.ceil((state.graceDeadline - Date.now()) / 1000));
+}
+
+function setSaveHint(text, tone = '') {
+  ui.saveHint.textContent = text;
+  ui.saveHint.dataset.tone = tone;
+}
+
+function setQuickHint(text, tone = '') {
+  ui.quickHint.textContent = text;
+  ui.quickHint.dataset.tone = tone;
+}
+
+function setHint(text, tone = '') {
+  // 两条提示都写：用户可能刚切换过配置方式，避免旧提示留在隐藏面板里
+  setSaveHint(text, tone);
+  setQuickHint(text, tone);
+}
+
+/**
+ * 桥接自己的错误码 → 中文提示。
+ *
+ * `humanError` 在 api.js（不属于桥接模块），只为通用错误码准备了中文；
+ * 桥接专有的错误码需要把「哪个端口冲突」「下一步怎么办」写清楚，
+ * 而且后端有些码的中文文案就是英文 message，所以在这里补一层，未知错误仍然回落到 `humanError`。
+ */
+function bridgeErrorText(err) {
+  const code = err && typeof err.code === 'string' ? err.code : '';
+  if (code === 'bridge_port_in_use') {
+    const port = err.details && err.details.port ? String(err.details.port) : '';
+    return port
+      ? `监听端口 ${port} 已被另一条桥接占用（可能是别人的 Bot）：换一个端口，或先让对方停掉那条桥接。`
+      : '这个监听端口已被另一条桥接占用：换一个端口，或先让对方停掉那条桥接。';
+  }
+  if (code === 'bridge_upstream_conflict') {
+    const port = err.details && err.details.port ? String(err.details.port) : '';
+    return port
+      ? `本机端口 ${port} 正被另一条桥接占用，或被别人的 AstrBot 使用：请换一个端口，或先停掉对方再试。`
+      : '本机该端口正被另一条桥接占用，或被别人的 AstrBot 使用：请换端口或先停掉对方。';
+  }
+  if (code === 'bridge_session_closed') {
+    return '桥接会话已失效，请刷新页面后重试。';
+  }
+  if (code === 'restart_failed') {
+    return '重启失败：上一条桥接仍在运行（旧配置继续生效）。请稍候再试，或先点「停止」再重新启动。';
+  }
+  if (code === 'not_ready') {
+    return '控制通道还没就绪，请稍候再试。';
+  }
+  if (code === 'unauthorized') {
+    return '登录态已失效，请重新登录栖鸟后再打开本页。';
+  }
+  if (code === 'internal_error') {
+    return '服务端处理桥接请求时出错了，请稍后重试；反复出现请把上面的日志发给管理员。';
+  }
+  return humanError(err);
+}
+
+/* ------------------------------- HTTP API ------------------------------ */
+
+async function api(method, path, body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(`/api${path}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(state.token ? { authorization: `Bearer ${state.token}` } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    });
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    if (!response.ok) {
+      throw new ApiError({
+        status: response.status,
+        code: data && data.error,
+        message: (data && (data.message || data.error)) || `HTTP ${response.status}`,
+        details: data && data.details,
+      });
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ---------------------------- 地址的小工具 ------------------------------ */
+
+/** 从完整 ws:// 地址里拆出 host / port（只用于回填一键配置的输入框） */
+function splitUpstream(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return { host: '', port: '' };
+  try {
+    const url = new URL(value);
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    return { host, port: url.port || '' };
+  } catch {
+    return { host: '', port: '' };
+  }
+}
+
+/**
+ * 解析反向地址（ws:// / wss://），并算出「实际会用的端口」。
+ *
+ * WHATWG URL 会把 ws:80 / wss:443 归一化成空串，所以「没写端口」不等于「不能用」：
+ * 反代/云主机最标准的 `wss://域名/ws` 就该按 443 连。后端（store.validateUpstreamUrl）
+ * 用同一套规则，两边保持一致。
+ */
+function upstreamInfo(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return null;
+    if (!url.hostname) return null;
+    return {
+      url,
+      protocol: url.protocol,
+      explicitPort: url.port || '',
+      port: url.port || (url.protocol === 'wss:' ? '443' : '80'),
+      host: url.hostname.replace(/^\[|\]$/g, ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 页面自己是不是从「本机」打开的：只有在这种情况下，127.0.0.1 才等于 AstrBot 所在机器 */
+function pageLooksLocal() {
+  const host = String(window.location.hostname || '')
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.startsWith('127.');
+}
+
+/** 地址是否是「服务器自己的回环地址」（0.0.0.0 也是：它只能被服务器自己解释） */
+function isLoopbackTarget(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value) return false;
+  const info = upstreamInfo(value);
+  const host = (info ? info.host : value).toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0' || host.startsWith('127.');
+}
+
+/**
+ * 一键配置的「地址 + 端口」→ 完整 ws:// 地址。
+ * 用户直接粘整条 ws:// 地址时原样接受（路径/查询都保留）。
+ */
+function composeUpstreamUrl(rawHost, port) {
+  const value = String(rawHost ?? '').trim();
+  if (!value) return '';
+  if (/^wss?:\/\//i.test(value)) return value;
+  if (!port) return '';
+  const host = value.replace(/^\/+|\/+$/g, '');
+  return `ws://${host}:${port}/ws`;
+}
+
+/** 本机 / 局域网判定：仅用于决定是否弹「公网地址」二次确认（后端还会再校验一次） */
+function isLocalHost(hostInput) {
+  const raw = String(hostInput ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  let host = raw;
+  if (/^wss?:\/\//i.test(host)) {
+    try {
+      host = new URL(host).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  host = host.replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0') return true;
+  if (host.startsWith('127.')) return true;
+  if (host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.internal') || host.endsWith('.localhost')) {
+    return true;
+  }
+  const parts = host.split('.').map((item) => Number.parseInt(item, 10));
+  if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = parts;
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* ------------------------------- 配置加载 ------------------------------ */
+
+/** 当前选择的方向 */
+function currentDirection() {
+  return ui.dirForward.checked ? 'forward' : 'reverse';
+}
+
+function applyView(view, options = {}) {
+  if (view && typeof view === 'object') {
+    Object.assign(state.view, view);
+  }
+  const v = state.view;
+  const mode = v.mode === 'forward' ? 'forward' : 'reverse';
+
+  ui.dirForward.checked = mode === 'forward';
+  ui.dirReverse.checked = mode === 'reverse';
+  ui.botMeta.textContent = `Bot ${v.bot_id || botId}`;
+
+  ui.allowExternal.checked = v.allow_external === true;
+
+  const parsed = splitUpstream(v.upstream_url);
+  const savedInfo = upstreamInfo(v.upstream_url);
+  const remembered = v.last_port || readRememberedPort();
+
+  // 只在首屏 / 明确要求时回填输入框：不要让后台刷新覆盖用户正在编辑的内容
+  if (options.fill === true) {
+    // `wss://域名/ws` 这种「默认 443、不写端口」的地址没法用「主机 + 端口」表示；
+    // 一键配置的地址框允许直接粘整条地址，所以原样带过去，避免被改写成 ws://域名:8780/ws。
+    const keepFullUrl = savedInfo !== null && savedInfo.protocol === 'wss:' && !savedInfo.explicitPort;
+    ui.quickPeerHost.value = keepFullUrl ? v.upstream_url : parsed.host;
+    // 端口优先级：库里保存的地址端口 > 本机记忆 > 默认值（默认值只是预填，不落库）
+    ui.quickPeerPort.value = parsed.port || (remembered ? String(remembered) : String(DEFAULT_PEER_PORT));
+    ui.quickListenPort.value = v.listen_port ? String(v.listen_port) : String(remembered || DEFAULT_LISTEN_PORT);
+    ui.exposeAll.checked = v.listen_host === 'all';
+    ui.exposeLocal.checked = v.listen_host !== 'all';
+    ui.detailListenPort.value = v.listen_port ? String(v.listen_port) : String(remembered || DEFAULT_LISTEN_PORT);
+    ui.detailExposeAll.checked = v.listen_host === 'all';
+    ui.detailExposeLocal.checked = v.listen_host !== 'all';
+    ui.url.value = v.upstream_url || '';
+  }
+
+  // 输入框占位：把「上次用过的端口」当提示
+  if (remembered) {
+    ui.quickPeerPort.placeholder = String(remembered);
+    ui.quickListenPort.placeholder = String(remembered);
+    ui.detailListenPort.placeholder = String(remembered);
+    ui.quickPeerHost.placeholder =
+      mode === 'forward' ? '127.0.0.1' : `ws://127.0.0.1:${remembered}/ws`;
+  }
+
+  renderDirection();
+  renderTokenState();
+  renderTarget();
+}
+
+function renderDirection() {
+  const direction = currentDirection();
+  const isForward = direction === 'forward';
+
+  ui.quickReversePane.hidden = isForward;
+  ui.quickForwardPane.hidden = !isForward;
+  ui.detailReversePane.hidden = isForward;
+  ui.detailForwardPane.hidden = !isForward;
+
+  ui.statePeerLabel.textContent = isForward ? '对端链路（桥接监听）' : 'AstrBot 链路';
+  ui.statePeerLabel.title = isForward
+    ? '桥接监听端口，等对端（MaiBot）连进来'
+    : '桥接作为客户端连 AstrBot';
+  ui.stateFromLabel.textContent = isForward ? '对端 → 栖鸟（动作）' : 'AstrBot → 栖鸟（动作）';
+  ui.stateToLabel.textContent = isForward ? '栖鸟 → 对端（事件）' : '栖鸟 → AstrBot（事件）';
+  ui.stateTargetLabel.textContent = isForward ? '监听地址' : '对端地址';
+
+  ui.quickTokenLabel.textContent = isForward ? '对端 Token（可选）' : 'AstrBot 侧 Token（可选）';
+  ui.detailTokenLabel.textContent = isForward ? '对端 Token（没有就留空）' : 'AstrBot 侧 Token（没有就留空）';
+
+  const exposeAll = isForward ? ui.exposeAll.checked : false;
+  ui.exposeHint.textContent = exposeAll
+    ? '全段：局域网/公网都能连到，必须设置 Token（否则任何人都能控制这个 Bot）。'
+    : '仅本机：只有同一台机器上的 MaiBot 能连；跨机器/容器请选全段并设置 Token。';
+}
+
+function renderTokenState() {
+  const v = state.view;
+  const isForward = currentDirection() === 'forward';
+
+  if (isForward) {
+    ui.quickTokenHint.textContent = v.peer_token_configured
+      ? `已保存对端 Token：${v.peer_token_hint || '••••'}；留空即保持不变，要清空点下面的「清除已保存 Token」。`
+      : '还没设置对端 Token。选「仅本机」可以不设；选「全段」必须先设置。';
+    ui.detailToken.placeholder = v.peer_token_configured ? '留空表示保持不变' : '留空表示不校验对端 Token';
+  } else {
+    ui.quickTokenHint.textContent = v.upstream_token_configured
+      ? `已保存：${v.upstream_token_hint || '••••'}；留空即保持不变，要清空点下面的「清除已保存 Token」。`
+      : '尚未保存 AstrBot 侧 Token（AstrBot 没设 Token 的话留空即可）。';
+    ui.detailToken.placeholder = '留空表示保持不变';
+  }
+
+  const configured = isForward ? v.peer_token_configured : v.upstream_token_configured;
+  // 两个面板各有一个清除按钮，状态必须一起更新（用户可能停在任意一个面板）
+  ui.clearToken.disabled = !configured || !state.authed || !state.bridgeEnabled;
+  if (ui.quickClearToken) ui.quickClearToken.disabled = ui.clearToken.disabled;
+}
+
+/** 「对端该填什么」的提示（正向必须让用户知道要抄哪个地址） */
+function renderTarget() {
+  renderReverseWarnings();
+
+  const v = state.view;
+  const isForward = currentDirection() === 'forward';
+  const running = isRunning();
+  const snapshot = state.snapshot;
+
+  if (!isForward) {
+    const rawHost = ui.quickPeerHost.value.trim();
+    const info = upstreamInfo(rawHost);
+    if (state.pane === 'detail') {
+      ui.targetHint.textContent = v.upstream_url
+        ? `桥接会连过去：${v.upstream_url}`
+        : '填好完整地址后点「启动」。';
+    } else if (info) {
+      // 地址框里直接粘了整条地址（比如 wss://域名/ws）：原样展示，别拼成 ws://wss://…
+      ui.targetHint.textContent = `桥接会连过去：${rawHost}（路径要用别的，切到详细配置改完整地址）`;
+    } else {
+      const host = rawHost || splitUpstream(v.upstream_url).host;
+      const port = numberOrNull(ui.quickPeerPort.value) || v.upstream_port;
+      ui.targetHint.textContent =
+        host && port
+          ? `桥接会连过去：ws://${host}:${port}/ws（路径要用别的，切到详细配置改完整地址）`
+          : 'AstrBot 那侧要先开「反向 WS 服务端」，再把它的地址与端口填在上面。';
+    }
+    return;
+  }
+
+  const portInput = state.pane === 'detail' ? ui.detailListenPort : ui.quickListenPort;
+  const exposeInput = state.pane === 'detail' ? ui.detailExposeAll : ui.exposeAll;
+  const port = (running && snapshot?.listen_port) || numberOrNull(portInput.value) || v.listen_port;
+  if (!port) {
+    ui.targetHint.textContent = '填好端口后，对端（MaiBot）就能用「IP + 端口」连进来。';
+    return;
+  }
+  const exposeAll = (running && snapshot?.listen_host === 'all') || exposeInput.checked;
+  if (exposeAll) {
+    const lan = Array.isArray(v.lan_addresses) ? v.lan_addresses.filter((item) => typeof item === 'string') : [];
+    const examples = lan.slice(0, 3).map((ip) => `ws://${ip}:${port}`);
+    // lan_addresses 是**服务器网卡推断**出来的，远程/公网部署下多半连不到，文案必须说清楚；
+    // 空数组时不要编一个「本机 IP」候选出来骗用户。
+    ui.targetHint.textContent = examples.length
+      ? `对端填：${examples.join(' 或 ')}（也可用本机 ws://127.0.0.1:${port}）。以下地址由服务器网卡推断，仅当对端与服务器同一局域网时可用；跨公网请用公网地址/域名 + 端口。`
+      : `对端填：ws://<服务器公网地址或域名>:${port}（暂无服务器网卡推断的候选地址；跨公网请用公网地址/域名 + 端口）。`;
+  } else {
+    ui.targetHint.textContent = `对端填：ws://127.0.0.1:${port}`;
+  }
+}
+
+/**
+ * 反向地址 / 正向 Token 的两个「会连错」警示，以及 wss 默认端口提示。
+ *
+ * 用户把栖鸟迁到新加坡后踩的坑：AstrBot 留在家里，反向地址却还写着 `127.0.0.1`——
+ * 那是**服务器自己的**回环地址，桥接只会连到服务器本机（1006 的常见来源）。
+ * 只有当页面本身也不是从本机打开时才会出现这个警告（本地开发照旧填 127.0.0.1）。
+ */
+function renderReverseWarnings() {
+  const reverse = currentDirection() === 'reverse';
+  const remotePage = !pageLooksLocal();
+
+  // 一键配置：地址框可能是主机名/IP，也可能是整条 ws:// 地址
+  const quickRaw = ui.quickPeerHost.value.trim() || state.view.upstream_url || '';
+  if (ui.quickLoopbackWarn) {
+    ui.quickLoopbackWarn.textContent = LOOPBACK_UPSTREAM_WARN;
+    ui.quickLoopbackWarn.hidden = !(reverse && remotePage && isLoopbackTarget(quickRaw));
+  }
+
+  // 详细配置：完整地址
+  const detailRaw = ui.url.value.trim() || state.view.upstream_url || '';
+  if (ui.detailLoopbackWarn) {
+    ui.detailLoopbackWarn.textContent = LOOPBACK_UPSTREAM_WARN;
+    ui.detailLoopbackWarn.hidden = !(reverse && remotePage && isLoopbackTarget(detailRaw));
+  }
+
+  // wss 不写端口 = 443（反代/云主机的标准形态）；ws 不写端口 = 80
+  if (ui.wssPortHint) {
+    const info = upstreamInfo(detailRaw);
+    if (info && !info.explicitPort) {
+      ui.wssPortHint.hidden = false;
+      ui.wssPortHint.textContent =
+        info.protocol === 'wss:'
+          ? '没有写端口：wss 默认按 443 连接（反代/云主机通常就是 wss://域名/ws）。'
+          : '没有写端口：ws 默认按 80 连接。';
+    } else {
+      ui.wssPortHint.hidden = true;
+      ui.wssPortHint.textContent = '';
+    }
+  }
+
+  // 正向：仅本机 + 没设对端 Token（两个面板各有一份草稿，任一填了就算已填）
+  const forward = !reverse;
+  const draftToken = Boolean(ui.quickToken.value.trim() || ui.detailToken.value.trim());
+  const hasToken = draftToken || state.view.peer_token_configured === true;
+  const loopback =
+    state.pane === 'detail' ? ui.detailExposeLocal.checked : ui.exposeLocal.checked;
+  const showTokenWarn = forward && loopback && !hasToken;
+  for (const element of [ui.quickLoopbackTokenWarn, ui.detailLoopbackTokenWarn]) {
+    if (!element) continue;
+    element.textContent = LOOPBACK_PEER_TOKEN_WARN;
+    element.hidden = !showTokenWarn;
+  }
+}
+
+async function loadConfig() {
+  if (!botId) {
+    setHint('URL 里缺少 botId', 'bad');
+    return;
+  }
+  try {
+    const data = await api('GET', `/bots/${encodeURIComponent(botId)}/bridge`);
+    const view = (data && data.bridge) || {};
+    state.bridgeEnabled = view.enabled !== false;
+    applyView(view, { fill: true });
+    if (!state.bridgeEnabled) {
+      setHint('部署者已关闭桥接模块（ONEBOT_BRIDGE_ENABLED=false）。', 'bad');
+    }
+    if (view.runtime) setSnapshot(view.runtime);
+  } catch (err) {
+    if (err.status === 404) {
+      state.fatal = 'Bot 不存在，或不属于当前登录账号。';
+    } else if (err.status === 401) {
+      state.fatal = '登录态已失效，请重新登录栖鸟后再打开本页。';
+    } else {
+      state.fatal = `读取桥接配置失败：${bridgeErrorText(err)}`;
+    }
+    setHint(state.fatal, 'bad');
+  }
+}
+
+function rememberPort(port) {
+  const value = Number(port);
+  if (!Number.isInteger(value) || value <= 0) return;
+  try {
+    window.localStorage.setItem(portKey, String(value));
+  } catch {
+    /* 隐私模式下写不进去，退化为本次会话内有效 */
+  }
+}
+
+function readRememberedPort() {
+  try {
+    const value = Number(window.localStorage.getItem(portKey));
+    return Number.isInteger(value) && value > 0 && value <= 65535 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/* ------------------------------- 控制通道 ------------------------------ */
+
+function connect() {
+  if (!state.token) return;
+  // 被接管 / 登录失效 / Bot 不存在之后不再重连：那个码不会因为重连而改变
+  if (state.channelHalted) return;
+  if (state.socket && (state.socket.readyState === 0 || state.socket.readyState === 1)) return;
+
+  setConn('connecting');
+  // install key 只用于服务端按设备限流分桶；它不是登录凭据（认证仍走首帧 JWT）
+  const installKey = deviceInstallKey();
+  const deviceQuery = installKey ? `?d=${encodeURIComponent(installKey)}` : '';
+  const url = `${wsOrigin()}${window.location.host}/bridge/control/${encodeURIComponent(botId)}${deviceQuery}`;
+
+  let socket;
+  try {
+    socket = new WebSocket(url);
+  } catch {
+    scheduleReconnect();
+    return;
+  }
+  state.socket = socket;
+
+  socket.addEventListener('open', () => {
+    state.socketOpen = true;
+    // JWT 走首帧，不放 URL：不会出现在访问日志 / 浏览器历史 / Referer 里
+    send({ t: 'auth', token: state.token, resume: readSessionValue(resumeKey) || undefined });
+    if (state.authTimer) clearTimeout(state.authTimer);
+    state.authTimer = setTimeout(() => {
+      if (state.authed) return;
+      try {
+        socket.close();
+      } catch {
+        /* ignore */
+      }
+    }, 8000);
+  });
+
+  socket.addEventListener('message', (event) => {
+    if (typeof event.data !== 'string') return;
+    let frame;
+    try {
+      frame = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    onFrame(frame);
+  });
+
+  socket.addEventListener('close', (event) => {
+    state.socketOpen = false;
+    state.authed = false;
+    stopHeartbeat();
+    if (state.authTimer) {
+      clearTimeout(state.authTimer);
+      state.authTimer = null;
+    }
+    state.socket = null;
+
+    if (isRunning()) {
+      const graceMs = Number(state.ready?.grace_ms) || 20000;
+      state.graceDeadline = Date.now() + graceMs;
+    }
+
+    handleCloseCode(event.code);
+  });
+
+  socket.addEventListener('error', () => {
+    // 具体原因由 close 事件处理
+  });
+}
+
+/**
+ * 控制通道关闭码 → 页面行为。
+ *
+ * 4401/4404/4406 重连也没用：继续重连只会在两个标签页之间互相驱逐、白吃升级限流，
+ * 所以本页直接停下来并给出下一步（重新登录 / 关闭另一页后刷新）。
+ * 4407 是名额问题，隔 15s 再试，不要 1s 抖动；4408/4409 保持原有语义（指数退避重连）。
+ */
+function handleCloseCode(rawCode) {
+  const code = Number(rawCode);
+
+  if (code === CLOSE_TAKEN_OVER) {
+    state.channelHalted = true;
+    setConn('blocked', '控制通道：已在另一个页面打开');
+    state.channelNotice = {
+      text: '这个 Bot 的桥接页已在另一个标签页/窗口打开',
+      extra: '本页已停止自动重连（两个页面同时重连只会互相抢）。请关闭另一个页面后刷新本页。',
+    };
+    setHint('这个 Bot 的桥接页已在另一个标签页或窗口打开；请关闭另一页后刷新本页。', 'bad');
+    render();
+    return;
+  }
+
+  if (code === CLOSE_AUTH) {
+    state.channelHalted = true;
+    setConn('error', '控制通道：登录已失效');
+    state.channelNotice = {
+      text: '控制通道登录已失效',
+      extra: '本页已停止自动重连。请重新登录栖鸟，再回到本页（刷新一次即可重连）。',
+    };
+    setHint('登录态已失效，请重新登录栖鸟后再打开本页。', 'bad');
+    render();
+    return;
+  }
+
+  if (code === CLOSE_BOT_NOT_FOUND) {
+    state.channelHalted = true;
+    setConn('error', '控制通道：Bot 不存在');
+    state.channelNotice = {
+      text: 'Bot 不存在，或不属于当前登录账号',
+      extra: '本页已停止自动重连。请确认 Bot 是否已被删除，或换用拥有这个 Bot 的账号。',
+    };
+    setHint('Bot 不存在，或不属于当前登录账号；请返回 Bot 列表确认。', 'bad');
+    render();
+    return;
+  }
+
+  if (code === CLOSE_CAPACITY) {
+    setConn('blocked', '控制通道：桥接数已达上限');
+    state.channelNotice = {
+      text: '当前桥接数已达上限',
+      extra: `全站/本账号的桥接会话数已达上限，${Math.round(CAPACITY_RETRY_MS / 1000)} 秒后自动重试；也可以关掉不用的桥接页，或稍后再打开本页。`,
+    };
+    render();
+    scheduleReconnect(CAPACITY_RETRY_MS);
+    return;
+  }
+
+  // 4408（页面心跳超时/服务端重启）、4409（另一个页面占着控制通道）：保持原有自动重连
+  if (code === CLOSE_HEARTBEAT_TIMEOUT) {
+    setConn('offline', '控制通道：心跳超时，正在重连…');
+  } else if (code === CLOSE_ALREADY_OPEN) {
+    setConn('blocked', '控制通道：已被另一个页面占用（自动重试）');
+  } else {
+    setConn('offline', '控制通道：已断开');
+  }
+  render();
+  scheduleReconnect();
+}
+
+function scheduleReconnect(waitMs) {
+  if (state.reconnectTimer) return;
+  let wait;
+  if (Number.isFinite(waitMs) && waitMs > 0) {
+    // 固定间隔（如容量满的 15s）：不参与指数退避，也不把 reconnectDelay 撑大
+    wait = waitMs;
+  } else {
+    wait = state.reconnectDelay;
+    state.reconnectDelay = Math.min(state.reconnectDelay * 2, 5000);
+  }
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    connect();
+  }, wait);
+}
+
+function send(payload) {
+  try {
+    if (!state.socket || state.socket.readyState !== 1) return false;
+    state.socket.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startHeartbeat(intervalMs) {
+  stopHeartbeat();
+  const every = Number.isFinite(intervalMs) && intervalMs >= 1000 ? intervalMs : 5000;
+  state.heartbeatTimer = setInterval(() => {
+    state.seq += 1;
+    if (!send({ t: 'ping', n: state.seq })) stopHeartbeat();
+  }, every);
+}
+
+function stopHeartbeat() {
+  if (state.heartbeatTimer) {
+    clearInterval(state.heartbeatTimer);
+    state.heartbeatTimer = null;
+  }
+}
+
+/* ------------------------------- 帧处理 -------------------------------- */
+
+function onFrame(frame) {
+  switch (frame.t) {
+    case 'hello':
+      return;
+    case 'ready':
+      onReady(frame);
+      return;
+    case 'state':
+      if (frame.state) setSnapshot(frame.state);
+      return;
+    case 'tick':
+      if (frame.state) setSnapshot(frame.state);
+      return;
+    case 'log':
+      if (frame.entry) appendLog(frame.entry);
+      return;
+    case 'pong':
+      return;
+    case 'started':
+      onStarted(frame);
+      return;
+    case 'stopped':
+      onStopped(frame);
+      return;
+    case 'visibility':
+      return;
+    case 'error':
+      state.lastError = bridgeErrorText(
+        new ApiError({ code: frame.code, message: frame.message, details: frame.details }),
+      );
+      setHint(`桥接报错：${state.lastError}`, 'bad');
+      toast(state.lastError);
+      return;
+    default:
+      return;
+  }
+}
+
+function onReady(frame) {
+  state.authed = true;
+  state.ready = frame;
+  state.reconnectDelay = 1000;
+  state.graceDeadline = 0;
+  // 上一次的临时提示（容量满 / 被接管）只属于「断开那一刻」，重连成功就清掉
+  state.channelNotice = null;
+  if (state.authTimer) {
+    clearTimeout(state.authTimer);
+    state.authTimer = null;
+  }
+  setConn('online', '控制通道：已连接');
+
+  if (typeof frame.resume_token === 'string') writeSessionValue(resumeKey, frame.resume_token);
+  if (frame.bridge_enabled === false) {
+    state.bridgeEnabled = false;
+    setHint('部署者已关闭桥接模块（ONEBOT_BRIDGE_ENABLED=false）。', 'bad');
+  }
+
+  ui.logs.textContent = '';
+  const logs = Array.isArray(frame.logs) ? frame.logs.slice(-120) : [];
+  for (const entry of logs) appendLog(entry, { silent: true });
+
+  if (frame.runtime) setSnapshot(frame.runtime);
+  send({ t: 'visibility', hidden: document.hidden });
+  startHeartbeat(frame.heartbeat_interval_ms);
+  render();
+
+  // 服务端重启 / 页面重连后，如果这个标签页之前确实在跑桥接，就自动接着跑。
+  // 但最多自动重启 MAX_AUTO_RESTARTS 次：否则「心跳超时 → 重连 → 自动启动」会无限循环，
+  // 把一次瞬时故障放大成持续抖动（生产日志里成串的 85 轮就是这么来的）。
+  const wasRunning = readSessionValue(wasRunningKey) === '1';
+  if (wasRunning && !isRunning() && hasEnoughConfig()) {
+    const attempts = readAutoRestartCount();
+    if (attempts >= MAX_AUTO_RESTARTS) {
+      writeSessionValue(wasRunningKey, '0');
+      setHint(
+        `桥接已经自动重启 ${MAX_AUTO_RESTARTS} 次仍未稳定，本次不再自动重启；请检查地址/端口与页面是否被浏览器冻结，再手动点「启动」。`,
+        'bad',
+      );
+    } else {
+      writeSessionValue(autoRestartKey, String(attempts + 1));
+      requestStart({ silent: true });
+    }
+  }
+}
+
+function onStarted(frame) {
+  if (frame.state) setSnapshot(frame.state);
+  // Token 已经落库（加密）：清掉输入框里的明文，页面不再持有它
+  ui.quickToken.value = '';
+  ui.detailToken.value = '';
+  const mode = frame.state?.mode || currentDirection();
+  setHint(
+    mode === 'forward'
+      ? '桥接已启动：端口正在监听，等对端（MaiBot）连进来。'
+      : '桥接已启动：已作为客户端连上对端，并接入本站网关。',
+    'ok',
+  );
+  toast('桥接已启动');
+  void refreshView();
+}
+
+function onStopped(frame) {
+  if (frame.state) setSnapshot(frame.state);
+  state.graceDeadline = 0;
+  writeSessionValue(wasRunningKey, '0');
+  setHint('桥接已停止：两端连接已断开，监听端口已关闭。', '');
+  void refreshView();
+}
+
+/**
+ * 只刷「配置视图」：启动/停止后 Token 的"是否已保存"、最近端口等会变，
+ * 但绝不动用户正在编辑的输入框（`applyView` 不带 fill）。
+ */
+async function refreshView() {
+  if (!state.token || state.fatal) return;
+  try {
+    const data = await api('GET', `/bots/${encodeURIComponent(botId)}/bridge`);
+    if (data && data.bridge) applyView(data.bridge);
+  } catch {
+    // 刷新失败不影响主流程（下一次操作会再取）
+  }
+}
+
+/* ------------------------------- 渲染 ---------------------------------- */
+
+function setSnapshot(snapshot) {
+  state.snapshot = snapshot;
+  if (isRunning()) {
+    writeSessionValue(wasRunningKey, '1');
+    if (snapshot.mode === 'forward' && snapshot.listen_port) rememberPort(snapshot.listen_port);
+  }
+  render();
+}
+
+function setConn(kind, text) {
+  ui.connPill.textContent = text;
+  ui.connPill.dataset.state = kind;
+}
+
+function linkLabel(linkState, connected, labels) {
+  if (connected) return labels.open;
+  switch (linkState) {
+    case 'connecting':
+      return labels.connecting;
+    case 'retrying':
+      return labels.retrying;
+    case 'open':
+      return labels.open;
+    default:
+      return labels.idle;
+  }
+}
+
+function render() {
+  const snapshot = state.snapshot;
+  const running = isRunning();
+  const isForward = (snapshot?.mode || currentDirection()) === 'forward';
+
+  if (!snapshot) {
+    ui.statePeer.textContent = '未启动';
+    ui.stateLocal.textContent = '未启动';
+    ui.stateTarget.textContent = '—';
+    ui.stateFrom.textContent = '0 帧 / 0 B';
+    ui.stateTo.textContent = '0 帧 / 0 B';
+    ui.stateDrop.textContent = '0 / 0 / 0';
+  } else {
+    ui.statePeer.textContent = isForward
+      ? linkLabel(snapshot.peer_state, snapshot.peer_connected, {
+          open: snapshot.peer_remote ? `已连入（${snapshot.peer_remote}）` : '已连入',
+          connecting: '连接中…',
+          retrying: '重连中',
+          idle: snapshot.listening ? '等待对端连接' : running ? '端口未就绪' : '未启动',
+        })
+      : linkLabel(snapshot.peer_state, snapshot.peer_connected, {
+          open: '已连接',
+          connecting: '连接中…',
+          retrying: '重连中',
+          idle: running ? '未连接' : '未启动',
+        });
+    ui.stateLocal.textContent = linkLabel(snapshot.local_state, snapshot.local_connected, {
+      open: '已接入',
+      connecting: '接入中…',
+      retrying: '重连中…',
+      idle: running ? '未接入' : '未启动',
+    });
+    ui.stateTarget.textContent = snapshot.peer_target || '—';
+
+    const counters = snapshot.counters || {};
+    ui.stateFrom.textContent = `${counters.fromPeerFrames || 0} 帧 / ${formatBytes(counters.fromPeerBytes)}`;
+    ui.stateTo.textContent = `${counters.toPeerFrames || 0} 帧 / ${formatBytes(counters.toPeerBytes)}`;
+    ui.stateDrop.textContent = `${counters.binaryDropped || 0} / ${counters.droppedNoPeer || 0} / ${counters.errors || 0}`;
+
+    if (snapshot.peer_state === 'retrying') {
+      const seconds = Math.max(0, Math.ceil((snapshot.peer_retry_in_ms || 0) / 1000));
+      ui.retryHint.hidden = false;
+      ui.retryHint.textContent = `对端连接断开，${seconds} 秒后重试（指数退避，最长 30 秒）；本站网关那条链路不受影响。`;
+    } else if (isForward && snapshot.listening && !snapshot.peer_connected && running) {
+      ui.retryHint.hidden = false;
+      ui.retryHint.textContent = `正在监听 ${snapshot.peer_target || ''}，等对端连进来；对端断开后端口仍然开着，不需要重启。`;
+    } else {
+      ui.retryHint.hidden = true;
+      ui.retryHint.textContent = '';
+    }
+  }
+
+  // 一键配置：运行中不能再启动，只能重启/停止
+  ui.quickStart.disabled = !state.bridgeEnabled || running || !state.authed;
+  ui.quickRestart.disabled = !state.bridgeEnabled || !running || !state.authed;
+  ui.quickStop.disabled = !state.bridgeEnabled || !running || !state.authed;
+
+  ui.start.disabled = !state.bridgeEnabled || running || !state.authed;
+  ui.restart.disabled = !state.bridgeEnabled || !running || !state.authed;
+  ui.stop.disabled = !state.bridgeEnabled || !running || !state.authed;
+
+  renderTarget();
+  renderTokenState();
+  renderWarn();
+}
+
+function renderWarn() {
+  const running = isRunning();
+  const offline = !state.authed;
+
+  // 控制通道的「常驻提示」优先：容量满 / 被新页面接管 / 登录失效时，用户需要先处理这件事
+  if (state.channelNotice) {
+    ui.warnBar.hidden = false;
+    ui.warnBar.dataset.state = 'danger';
+    ui.warnText.textContent = state.channelNotice.text;
+    ui.warnExtra.textContent = state.channelNotice.extra || '';
+    return;
+  }
+
+  if (offline && running && graceActive()) {
+    ui.warnBar.hidden = false;
+    ui.warnBar.dataset.state = 'danger';
+    ui.warnText.textContent = WARN_OFFLINE;
+    ui.warnExtra.textContent = `第 ${graceSeconds()} 秒后若仍未恢复，后端将自动停止桥接并关闭监听端口。`;
+    return;
+  }
+  if (running) {
+    ui.warnBar.hidden = false;
+    ui.warnBar.dataset.state = document.hidden ? 'hidden' : 'running';
+    ui.warnText.textContent = document.hidden ? WARN_HIDDEN : WARN_RUNNING;
+    const peer = state.snapshot?.peer_connected
+      ? state.snapshot?.mode === 'forward'
+        ? '对端已连入'
+        : 'AstrBot 已连接'
+      : state.snapshot?.mode === 'forward'
+        ? '等待对端连接'
+        : 'AstrBot 未连接';
+    ui.warnExtra.textContent = `${peer} · 本站 ${state.snapshot?.local_connected ? '已接入' : '未接入'}`;
+    return;
+  }
+  if (offline && graceActive()) {
+    ui.warnBar.hidden = false;
+    ui.warnBar.dataset.state = 'danger';
+    ui.warnText.textContent = WARN_OFFLINE;
+    ui.warnExtra.textContent = `第 ${graceSeconds()} 秒后重试。`;
+    return;
+  }
+  ui.warnBar.hidden = true;
+  ui.warnExtra.textContent = '';
+}
+
+function appendLog(entry, options = {}) {
+  if (!entry || typeof entry.msg !== 'string') return;
+  const item = document.createElement('li');
+  item.className = `logs__row logs__row--${entry.level || 'info'}`;
+  const time = document.createElement('span');
+  time.className = 'logs__t';
+  time.textContent = clock(entry.t || Date.now());
+  const text = document.createElement('span');
+  text.className = 'logs__m';
+  text.textContent = entry.msg;
+  item.append(time, text);
+  ui.logs.append(item);
+  while (ui.logs.childElementCount > 300) ui.logs.firstElementChild.remove();
+  if (!options.silent) ui.logs.scrollTop = ui.logs.scrollHeight;
+}
+
+/* ------------------------------- 配置读写 ------------------------------- */
+
+function readQuickConfig() {
+  const mode = currentDirection();
+  const token = ui.quickToken.value.trim();
+  if (mode === 'forward') {
+    return {
+      mode: 'forward',
+      listen_host: ui.exposeAll.checked ? 'all' : 'loopback',
+      listen_port: numberOrNull(ui.quickListenPort.value),
+      ...(token ? { peer_token: token } : {}),
+    };
+  }
+  return {
+    mode: 'reverse',
+    upstream_url: composeUpstreamUrl(ui.quickPeerHost.value, numberOrNull(ui.quickPeerPort.value)),
+    // 公网地址在 confirmRiskyConfig 里二次确认过；这里如实带上，否则后端会按私网守卫拒掉
+    allow_external: state.view.allow_external === true || !isLocalHost(ui.quickPeerHost.value),
+    ...(token ? { upstream_token: token } : {}),
+  };
+}
+
+function readDetailConfig() {
+  const mode = currentDirection();
+  const token = ui.detailToken.value.trim();
+  if (mode === 'forward') {
+    return {
+      mode: 'forward',
+      listen_host: ui.detailExposeAll.checked ? 'all' : 'loopback',
+      listen_port: numberOrNull(ui.detailListenPort.value),
+      ...(token ? { peer_token: token } : {}),
+    };
+  }
+  return {
+    mode: 'reverse',
+    upstream_url: ui.url.value.trim(),
+    allow_external: ui.allowExternal.checked,
+    ...(token ? { upstream_token: token } : {}),
+  };
+}
+
+function readConfig() {
+  return state.pane === 'detail' ? readDetailConfig() : readQuickConfig();
+}
+
+function hasEnoughConfig() {
+  const config = readConfig();
+  if (config.mode === 'forward') return Boolean(config.listen_port) || config.listen_port === 0;
+  return Boolean(config.upstream_url);
+}
+
+/** 一键配置的启动前检查：公网地址 / 全段暴露都要二次确认（后端还会再校验一次） */
+function confirmRiskyConfig(config) {
+  if (config.mode === 'reverse') {
+    if (state.view.allow_external === true) return true;
+    const host = ui.quickPeerHost.value;
+    if (isLocalHost(host)) return true;
+    return window.confirm(
+      '对端地址看起来是公网 / 域名。\n\n确定让桥接连过去吗？只有把 AstrBot 放在反代或云主机后面时才需要这样。',
+    );
+  }
+  if (config.listen_host === 'all') {
+    return window.confirm(
+      '把端口暴露给整个网络（0.0.0.0）？\n\n局域网/公网中能访问到这个端口的人都能连上，因此必须设置对端 Token；停止桥接或关闭页面时端口会自动关闭。',
+    );
+  }
+  return true;
+}
+
+function describeConfigProblem(config) {
+  if (config.mode === 'forward') {
+    const port = config.listen_port;
+    if (port === null || (port !== 0 && (port < 1 || port > 65535))) return '请填写一个有效端口（1–65535）';
+    const tokenDraft = (state.pane === 'detail' ? ui.detailToken : ui.quickToken).value.trim();
+    const hasToken = Boolean(tokenDraft) || state.view.peer_token_configured === true;
+    if (config.listen_host === 'all' && !hasToken) {
+      return '选「全段」必须先设置对端 Token，否则任何人都能控制这个 Bot。';
+    }
+    return '';
+  }
+  if (!config.upstream_url) {
+    return state.pane === 'detail'
+      ? '请填写完整的 ws:// 或 wss:// 地址'
+      : '请填写对端地址与端口（AstrBot 的反向 WS 服务端）';
+  }
+  // 端口不再是必填：ws 默认 80、wss 默认 443。`wss://域名/ws` 就是反代/云主机最标准的写法，
+  // 以前这里用「地址里必须带端口」把它拦掉了（F-D3）。这里只校验协议与主机名。
+  const info = upstreamInfo(config.upstream_url);
+  if (!info) {
+    try {
+      const probe = new URL(config.upstream_url);
+      if (probe.protocol !== 'ws:' && probe.protocol !== 'wss:') return '地址必须以 ws:// 或 wss:// 开头';
+    } catch {
+      return '地址格式不正确，例如 ws://127.0.0.1:8780/ws 或 wss://域名/ws';
+    }
+    return '地址里缺少主机名，例如 wss://astrbot.example.com/ws';
+  }
+  return '';
+}
+
+function requestStart(options = {}) {
+  if (!state.authed) {
+    if (!options.silent) toast('控制通道还没就绪，请稍候再试');
+    return;
+  }
+  const config = readConfig();
+  const problem = describeConfigProblem(config);
+  if (problem) {
+    setHint(problem, 'bad');
+    if (!options.silent) toast(problem);
+    return;
+  }
+  if (!options.silent && !confirmRiskyConfig(config)) return;
+
+  const payload = { t: options.restart ? 'restart' : 'start', config };
+  if (!send(payload)) {
+    if (!options.silent) toast('控制通道已断开，正在重连…');
+    return;
+  }
+  writeSessionValue(wasRunningKey, '1');
+  // 用户手动启动 = 明确表示「再试一次」，把自动重启的计数清零
+  if (!options.silent) resetAutoRestartCount();
+  if (!options.silent) {
+    setHint('正在启动桥接…', '');
+  }
+}
+
+function requestRestart() {
+  if (!state.authed) {
+    toast('控制通道还没就绪，请稍候再试');
+    return;
+  }
+  const config = readConfig();
+  const problem = describeConfigProblem(config);
+  if (problem) {
+    setHint(problem, 'bad');
+    toast(problem);
+    return;
+  }
+  if (!window.confirm('重启会断开当前两端连接（正向会先关端口再重新监听）。确定重启吗？')) return;
+  if (!confirmRiskyConfig(config)) return;
+  send({ t: 'restart', config });
+  resetAutoRestartCount();
+  setHint('正在重启桥接…', '');
+}
+
+function requestStop() {
+  if (!state.authed) return;
+  if (!window.confirm('停止后两端连接都会断开，正向模式的监听端口也会关闭。确定停止吗？')) return;
+  send({ t: 'stop' });
+  writeSessionValue(wasRunningKey, '0');
+  resetAutoRestartCount();
+  state.graceDeadline = 0;
+  setHint('正在停止桥接…', '');
+}
+
+async function clearSavedToken() {
+  const isForward = currentDirection() === 'forward';
+  const what = isForward ? '对端 Token' : 'AstrBot 侧 Token';
+  // 只读展示：让用户知道清的是哪一侧（另一侧的 Token 不会被动到）
+  const otherConfigured = isForward
+    ? state.view.upstream_token_configured === true
+    : state.view.peer_token_configured === true;
+  if (!window.confirm(`清除已保存的 ${what}？如果对端仍然需要 Token，桥接会连不上。`)) return;
+  try {
+    // 请求体只带「要清的那一个字段」：缺省字段 = 保持不变（三态语义）
+    const body = isForward ? { peer_token: null } : { upstream_token: null };
+    const data = await api('PUT', `/bots/${encodeURIComponent(botId)}/bridge`, body);
+    const view = data && data.bridge ? data.bridge : null;
+    if (view) {
+      // 只回填两个 Token 的「是否已保存」，不走 applyView：
+      // applyView 会把方向单选按库里的 mode 重设，清除动作不该回滚用户刚选的方向。
+      state.view.upstream_token_configured = view.upstream_token_configured === true;
+      state.view.upstream_token_hint = view.upstream_token_hint ?? null;
+      state.view.peer_token_configured = view.peer_token_configured === true;
+      state.view.peer_token_hint = view.peer_token_hint ?? null;
+    }
+    // 输入框里的草稿也一起清掉，否则用户会以为「刚填的那个还在」
+    ui.quickToken.value = '';
+    ui.detailToken.value = '';
+    renderTokenState();
+    renderTarget();
+    setHint(
+      otherConfigured
+        ? `已清除 ${what}；另一侧的 Token 没有改动。`
+        : `已清除 ${what}，现在显示为「未设置」。`,
+      'ok',
+    );
+    toast(`${what}已清除`);
+  } catch (err) {
+    setHint(`清除失败：${bridgeErrorText(err)}`, 'bad');
+  }
+}
+
+/* --------------------------- 配置方式 / 方向切换 -------------------------- */
+
+function setPane(pane) {
+  state.pane = pane === 'detail' ? 'detail' : 'quick';
+  ui.quickPane.hidden = state.pane !== 'quick';
+  ui.detailPane.hidden = state.pane !== 'detail';
+  for (const button of ui.configMode.querySelectorAll('.segment__btn')) {
+    const active = button.dataset.mode === state.pane;
+    button.dataset.active = active ? '1' : '0';
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+  }
+  syncPanes();
+  setHint('');
+}
+
+/** 两种配置方式共用同一份值：切换时把当前值带到另一个面板，避免用户重填 */
+function syncPanes() {
+  const isForward = currentDirection() === 'forward';
+  if (isForward) {
+    const port = ui.quickListenPort.value || ui.detailListenPort.value;
+    ui.quickListenPort.value = port;
+    ui.detailListenPort.value = port;
+    const all = ui.exposeAll.checked || ui.detailExposeAll.checked;
+    ui.exposeAll.checked = all;
+    ui.exposeLocal.checked = !all;
+    ui.detailExposeAll.checked = all;
+    ui.detailExposeLocal.checked = !all;
+  } else {
+    const host = ui.quickPeerHost.value || splitUpstream(ui.url.value).host;
+    const port = ui.quickPeerPort.value || splitUpstream(ui.url.value).port;
+    ui.quickPeerHost.value = host;
+    ui.quickPeerPort.value = port;
+    ui.url.value = composeUpstreamUrl(host, numberOrNull(port)) || ui.url.value;
+  }
+  const token = ui.quickToken.value || ui.detailToken.value;
+  ui.quickToken.value = token;
+  ui.detailToken.value = token;
+
+  renderTarget();
+  renderTokenState();
+}
+
+function onDirectionChange() {
+  // 切方向时不保留另一个方向正在编辑的 Token（免得把 AstrBot 的 Token 发给 MaiBot）
+  ui.quickToken.value = '';
+  ui.detailToken.value = '';
+  syncPanes();
+  renderDirection();
+  renderTarget();
+  renderTokenState();
+  setHint('');
+}
+
+/* ------------------------------ 自动保存 -------------------------------- */
+
+/** 详细配置的自动保存：改完 500ms 落库（桥接运行中改的配置要「重启」才生效） */
+function scheduleSave() {
+  if (state.pane !== 'detail') return;
+  if (!state.authed || !state.bridgeEnabled) return;
+
+  const config = readDetailConfig();
+  if (config.mode === 'reverse') {
+    if (!config.upstream_url) return;
+    try {
+      const url = new URL(config.upstream_url);
+      if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return;
+    } catch {
+      return;
+    }
+  } else if (config.listen_port === null) {
+    return;
+  }
+
+  if (state.saveTimer) clearTimeout(state.saveTimer);
+  state.saveTimer = setTimeout(() => {
+    state.saveTimer = null;
+    api('PUT', `/bots/${encodeURIComponent(botId)}/bridge`, config)
+      .then((data) => {
+        if (data && data.bridge) applyView(data.bridge);
+        const token = ui.detailToken.value.trim();
+        if (token) ui.detailToken.value = '';
+        setSaveHint(isRunning() ? '配置已保存；当前桥接仍在用旧配置，点「重启」生效。' : '配置已保存。', 'ok');
+      })
+      .catch((err) => setSaveHint(`保存失败：${bridgeErrorText(err)}`, 'bad'));
+  }, 500);
+}
+
+/* ------------------------------ 生命周期 -------------------------------- */
+
+function readSessionValue(key) {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionValue(key, value) {
+  try {
+    window.sessionStorage.setItem(key, value);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 自动重启计数（sessionStorage：同一标签页内累计，刷新页面也会保留——
+ * 这正是我们要的：刷新本身不该把「已经自动重启过 3 次」洗白）。
+ */
+function readAutoRestartCount() {
+  const raw = readSessionValue(autoRestartKey);
+  const parsed = Number.parseInt(String(raw ?? ''), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function resetAutoRestartCount() {
+  writeSessionValue(autoRestartKey, '0');
+}
+
+/**
+ * 桥接运行中拦下关闭/刷新（浏览器原生确认框）。
+ * 用 addEventListener 而不是 window.onbeforeunload = ...，避免覆盖别处的处理器。
+ */
+function onBeforeUnload(event) {
+  if (!isRunning()) return undefined;
+  event.preventDefault();
+  event.returnValue = LEAVE_PROMPT;
+  return LEAVE_PROMPT;
+}
+
+function bindEvents() {
+  window.addEventListener('beforeunload', onBeforeUnload);
+
+  ui.configMode.addEventListener('click', (event) => {
+    const button = event.target instanceof Element ? event.target.closest('.segment__btn') : null;
+    if (!button) return;
+    setPane(button.dataset.mode);
+  });
+
+  ui.dirReverse.addEventListener('change', onDirectionChange);
+  ui.dirForward.addEventListener('change', onDirectionChange);
+
+  ui.quickStart.addEventListener('click', () => requestStart());
+  ui.quickRestart.addEventListener('click', requestRestart);
+  ui.quickStop.addEventListener('click', requestStop);
+
+  ui.start.addEventListener('click', () => requestStart());
+  ui.restart.addEventListener('click', requestRestart);
+  ui.stop.addEventListener('click', requestStop);
+  ui.clearToken.addEventListener('click', () => {
+    void clearSavedToken();
+  });
+  if (ui.quickClearToken) {
+    ui.quickClearToken.addEventListener('click', () => {
+      void clearSavedToken();
+    });
+  }
+  ui.clearLog.addEventListener('click', () => {
+    ui.logs.textContent = '';
+  });
+
+  // 一键配置：输入变化只刷新提示，不落库（点「一键配置并启动」时才保存+启动）
+  for (const input of [ui.quickPeerHost, ui.quickPeerPort, ui.quickListenPort]) {
+    input.addEventListener('input', () => {
+      renderTarget();
+      setQuickHint('');
+    });
+    input.addEventListener('blur', () => {
+      // 端口记忆：把用户填的端口存起来，下次当占位提示
+      const port = numberOrNull(input === ui.quickListenPort ? input.value : ui.quickPeerPort.value);
+      if (port) rememberPort(port);
+    });
+  }
+  for (const radio of [ui.exposeLocal, ui.exposeAll]) {
+    radio.addEventListener('change', () => {
+      renderDirection();
+      renderTarget();
+      setQuickHint('');
+    });
+  }
+  ui.quickToken.addEventListener('input', () => {
+    renderReverseWarnings();
+    setQuickHint('');
+  });
+
+  // 详细配置：改完自动保存
+  ui.url.addEventListener('input', () => {
+    // 回环地址警告 / wss 默认端口提示都要跟着输入实时变
+    renderReverseWarnings();
+    scheduleSave();
+  });
+  ui.url.addEventListener('blur', () => {
+    if (!state.saveTimer) return;
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    scheduleSave();
+  });
+  ui.detailListenPort.addEventListener('input', scheduleSave);
+  ui.detailToken.addEventListener('input', renderReverseWarnings);
+  ui.detailToken.addEventListener('blur', scheduleSave);
+
+  ui.allowExternal.addEventListener('change', () => {
+    if (ui.allowExternal.checked) {
+      const ok = window.confirm(
+        '允许连接外部地址？\n\n勾选后桥接可以连接公网/域名上的 AstrBot；仅在你确实把 AstrBot 放在反代或云主机后面时才需要。',
+      );
+      if (!ok) {
+        ui.allowExternal.checked = false;
+        return;
+      }
+    }
+    scheduleSave();
+  });
+
+  for (const radio of [ui.detailExposeLocal, ui.detailExposeAll]) {
+    radio.addEventListener('change', () => {
+      renderDirection();
+      renderTarget();
+      scheduleSave();
+    });
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!state.authed) {
+      renderWarn();
+      return;
+    }
+    send({ t: 'visibility', hidden: document.hidden });
+    state.seq += 1;
+    send({ t: 'ping', n: state.seq });
+    renderWarn();
+  });
+
+  setInterval(() => {
+    if (!graceActive() && !isRunning()) return;
+    render();
+  }, 1000);
+
+  window.addEventListener('online', () => {
+    if (!state.socketOpen) {
+      state.reconnectDelay = 500;
+      connect();
+    }
+  });
+}
+
+function boot() {
+  initTheme();
+  const themeBtn = document.getElementById('bridgeThemeBtn');
+  if (themeBtn) {
+    const syncThemeBtn = () => {
+      const dark = document.documentElement.getAttribute('data-theme') !== 'light';
+      themeBtn.replaceChildren(icon(dark ? 'sun' : 'moon', { size: 17 }));
+      themeBtn.title = dark ? '切换到浅色' : '切换到深色';
+    };
+    syncThemeBtn();
+    themeBtn.addEventListener('click', (event) => {
+      toggleTheme(event);
+      syncThemeBtn();
+    });
+  }
+  state.token = readSessionToken();
+  if (!botId) {
+    setHint('URL 不正确：应为 /bridge/{botId}', 'bad');
+    return;
+  }
+  if (!state.token) {
+    setHint('尚未登录：请先在栖鸟登录，再回到这个页面。', 'bad');
+    setConn('error', '控制通道：未登录');
+    ui.botMeta.textContent = `Bot ${botId}`;
+    return;
+  }
+  setPane('quick');
+  bindEvents();
+  void loadConfig().then(() => {
+    if (state.fatal) {
+      setConn('error', '控制通道：未建立');
+      return;
+    }
+    connect();
+  });
+}
+
+boot();

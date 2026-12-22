@@ -1,0 +1,92 @@
+/**
+ * 运行时常量。
+ *
+ * 前后端同源部署：HTTP 走 /api，WS 走 /ws（见后端 src/config.ts 的 WS_PATH 默认值）。
+ * 这里没有任何 http://localhost:xxxx 的硬编码，内网穿透换域名后无需改前端。
+ */
+
+/**
+ * 应用版本号：**不要在这里手写**。
+ *
+ * 唯一来源是仓库根目录 `package.json` 的 `version`：服务端读出来后注入 SPA 壳子的
+ * `<meta name="app-version">`（src/version.ts + http/assets.ts），这里只负责读。
+ * 以前写死 `0.1.0`，迭代到 v64 都没人记得改，设置页「关于」就成了永远不动的假版本号。
+ * 读不到（例如直接 file:// 打开壳子）才回退 `0.0.0-dev`，方便一眼看出不是正式部署。
+ */
+function appVersion() {
+  if (typeof document === 'undefined') return '0.0.0-dev';
+  const meta = document.querySelector('meta[name="app-version"]');
+  const value = meta?.getAttribute('content')?.trim();
+  return value || '0.0.0-dev';
+}
+
+export const APP = {
+  name: '栖鸟',
+  latin: 'EPHEMERAL',
+  version: appVersion(),
+  /** 协议版本：与后端 ws/protocol.ts 的帧集合对应 */
+  protocol: 1,
+};
+
+export const STORAGE_KEYS = {
+  session: 'ephemeral.session.v1',
+  theme: 'ephemeral.theme.v1',
+  drawer: 'ephemeral.drawer.v1',
+};
+
+export const DB_NAME = 'ephemeral.chat.v1';
+/**
+ * 本地库版本：
+ *   1  peers / messages / outbox / kv
+ *   2  + mediaMeta / mediaBlobs（图片·语音·文件的本地缓存，见 media.js）
+ *   3  会话键拆分（v58）：peers 换成 keyPath='ck' 的 peers2，群会话键 = `group:<群号>`，
+ *      人的键仍是裸 UID；messages/outbox/mediaMeta 的 peerId 同步重写。
+ *      见 conversation.js 与 db.js#migrateToV3。
+ *   4  v75：+ contactPrefs（备注/群备注/免打扰/置顶）、hiddenMessages（本地删除墓碑，7 天）。
+ *   5  v81：+ mediaThumbs（图片气泡缩略图，与媒体缓存分开存；不进清单/总量）。
+ * 升级走 onupgradeneeded 的 `if (!contains)` 分支；v3 额外做一次数据搬迁。
+ */
+export const DB_VERSION = 5;
+
+/** 与后端保持一致的硬限制（超出会被服务端拒绝，前端先拦一道） */
+export const LIMITS = {
+  /** BOT_MAX_PER_USER 的默认值；实际以 GET /api/bots 返回的 limit 为准 */
+  botMax: 10,
+  /** 官方 Bot 的 system_prompt 上限（后端 validateSystemPrompt 同值） */
+  promptChars: 4000,
+  customText: 32,
+  emoji: 24,
+  bodyBytes: 32 * 1024,
+  ackBatch: 100,
+  maxLocalMessages: 4000,
+  peerName: 32,
+  /** MEDIA_MAX_BYTES 默认值（后端也不允许超过 100MB） */
+  mediaBytes: 100 * 1024 * 1024,
+  /** 单条语音上限（recorder.js 会到点自动停止） */
+  voiceMs: 60_000,
+};
+
+export const TIMING = {
+  reconnectBase: 500,
+  reconnectMax: 15000,
+  heartbeatEvery: 20000,
+  pongTimeout: 9000,
+  authTimeout: 9000,
+  ackDebounce: 220,
+  toast: 3800,
+};
+
+export function apiUrl(path) {
+  return `/api${path}`;
+}
+
+export function wsUrl() {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws`;
+}
+
+/** 当前用户 id 的前缀展示（uuid 只露头尾，避免截图泄露完整 id） */
+export function shortId(id) {
+  if (typeof id !== 'string') return '';
+  return id.length <= 12 ? id : `${id.slice(0, 6)}…${id.slice(-4)}`;
+}

@@ -1,0 +1,36 @@
+/**
+ * 站点 SPA 的入口（只被 public/site.html 引用一次）。
+ *
+ * 顺序有讲究：
+ *   1) initTheme()：把首帧经典脚本写入的 data-theme 与 meta theme-color 对齐，
+ *      并挂上「跨标签页 / 与 /chat 双向同步」「跟随系统」两个监听；
+ *   2) initNav()：导航的年份、主题按钮、折叠菜单、登录态；
+ *   3) startRouter()：挂载当前路径对应视图，接管站内软跳转。
+ *
+ * 这里不 import 任何聊天栈模块 —— 站点 SPA 与聊天 SPA 是两个独立应用。
+ */
+
+import { initNav } from './nav.js';
+import { startRouter } from './router.js';
+import { initTheme } from './theme.js';
+
+/**
+ * 软跳转存活标记。
+ *
+ * 验收脚本（scripts/ui-site.mjs）用它区分「站内软跳转」与「整页刷新」：
+ * 整页刷新会把 window 上的自定义属性清空，软跳转不会。它不参与任何业务逻辑，
+ * 但删掉会让「点导航不能整页刷新」这条回归失去判据。
+ */
+window.__siteSoftNavMarker = window.__siteSoftNavMarker || 'site-spa';
+
+function boot() {
+  initTheme();
+  initNav();
+  void startRouter();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', boot, { once: true });
+} else {
+  boot();
+}

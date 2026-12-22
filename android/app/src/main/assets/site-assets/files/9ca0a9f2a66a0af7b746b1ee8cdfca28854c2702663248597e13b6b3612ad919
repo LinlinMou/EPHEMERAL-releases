@@ -1,0 +1,744 @@
+/**
+ * 群成员面板（桌面是右侧浮层，≤860px 变成抽屉，≤640px 变成底部面板）。
+ *
+ * 内容：
+ *   - 群名 + 成员数 + 我的身份；
+ *   - 人类成员 / Bot 成员两段，Bot 带 Bot 徽标，成员显示群名片、角色、禁言截止时间、头衔；
+ *   - 按权限显示操作：禁言、设为/取消管理员（仅群主）、踢出、改群名片、设头衔（仅群主）、移出 Bot；
+ *   - 底部可以把自己的 OneBot 拉进群（GET /api/bots 里 kind === 'onebot' 的那些）。
+ *
+ * 权限判定只用于「少显示几个按钮」：服务端 groups/service.ts 会再校验一次，
+ * 前端不做任何本地提权。所有用户内容都走 textContent / 属性赋值。
+ */
+
+import { api, avatarUrl, getToken, humanError } from '../api.js';
+import { groupConvKey } from '../conversation.js';
+import { copyText, el } from '../dom.js';
+import { icon } from '../icons.js';
+import { shortId } from '../config.js';
+import { toast } from '../toast.js';
+import { avatar } from './avatar.js';
+import { attachPoke } from '../poke.js';
+import {
+  openBanDialog,
+  openCardDialog,
+  openGroupAccessDialog,
+  openInviteDialog,
+  openTitleDialog,
+  tryAddGroupBot,
+} from './group-dialogs.js';
+import {
+  canEditMemberCard,
+  canEditMemberTitle,
+  isAdminRole,
+  isMuted,
+  memberCard,
+  memberCountText,
+  memberName,
+  membersOf,
+  outranks,
+  roleLabel,
+  sortMembers,
+  fmtMuteRemain,
+  fmtMuteUntil,
+} from '../groups.js';
+import {
+  banGroupMember,
+  kickGroupMember,
+  refreshGroupMembers,
+  removeGroupBot,
+  sendPoke,
+  setGroupAdmin,
+} from '../actions.js';
+import { store } from '../store.js';
+
+/**
+ * @param {{ peerId: string, onClose?: () => void }} options
+ */
+export function createGroupPanel(options) {
+  const peerId = options.peerId;
+
+  const scrim = el('div', {
+    class: 'gpanel__scrim',
+    'aria-hidden': 'true',
+    onClick: () => close(),
+  });
+
+  const headSub = el('p', { class: 'gpanel__sub' });
+  const headTitle = el('h2', { class: 'gpanel__title', text: '群成员' });
+  const listEl = el('div', { class: 'gpanel__list scroll' });
+  const botSlot = el('div', { class: 'gpanel__bot' });
+
+  const refreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '刷新成员列表',
+      'aria-label': '刷新成员列表',
+      onClick: () => {
+        void loadMembers();
+      },
+    },
+    icon('refresh-cw', { size: 15 }),
+  );
+
+  const inviteBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '邀请成员',
+      'aria-label': '邀请成员',
+      onClick: () => openInviteDialog({ groupId: peerId, groupName: peerOf()?.name }),
+    },
+    icon('user-plus', { size: 16 }),
+  );
+
+  const accessBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '群管理（审核 / 规则 / 拉黑）',
+      'aria-label': '群管理',
+      onClick: () => openGroupAccessDialog({ peer: peerOf() }),
+    },
+    icon('shield', { size: 16 }),
+  );
+
+  const closeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '关闭成员列表',
+      'aria-label': '关闭成员列表',
+      onClick: () => close(),
+    },
+    icon('x', { size: 16 }),
+  );
+
+  const panel = el(
+    'aside',
+    { class: 'gpanel', role: 'dialog', 'aria-label': '群成员', 'aria-modal': 'false' },
+    el(
+      'header',
+      { class: 'gpanel__head' },
+      el('div', { class: 'gpanel__head-text' }, headTitle, headSub),
+      el('div', { class: 'gpanel__head-actions' }, inviteBtn, accessBtn, refreshBtn, closeBtn),
+    ),
+    listEl,
+    botSlot,
+  );
+
+  const wrap = el('div', { class: 'gpanel-wrap' }, scrim, panel);
+
+  let expandedId = null;
+  let bots = [];
+  let botsLoaded = false;
+  let destroyed = false;
+  /**
+   * 成员列表的加载状态（v28）。
+   *
+   * 以前这里只是 `void refreshGroupMembers(peerId)`：动作层在线走 WS 帧、离线走 HTTP，
+   * **两条路的失败都只 `console.warn`**（actions.js#refreshGroupMembers）。于是
+   * WS 帧丢了 / 服务端报错时，面板永远停在「成员列表还没有拉到」，消息里的发送者名
+   * 也只能退化成「用户 <id>」—— 用户看到的就是「名字拉不到」。
+   *
+   * 现在的行为：
+   *   idle → loading → ok（WS 帧，会落库）
+   *                  → http（WS 2.5s 没回来，自己用 GET /api/groups/:id/members 兜一份，
+   *                         只更新内存 + 提示「这是兜底数据」）
+   *                  → failed（两条路都失败：把 humanError 的原因显示出来 + 重试按钮）
+   */
+  const MEMBER_WS_WAIT_MS = 2500;
+  const memberState = { status: 'idle', error: null };
+
+  function peerOf() {
+    // peerId 是服务端口径的群号；内存 map 的键是会话键 group:<群号>
+    return store.state.peers.get(groupConvKey(peerId)) ?? null;
+  }
+
+  function groupOf() {
+    return peerOf()?.group ?? null;
+  }
+
+  function selfId() {
+    return store.state.session?.user?.id ?? null;
+  }
+
+  function close() {
+    if (destroyed) return;
+    destroy();
+    options.onClose?.();
+  }
+
+  /* ------------------------------ 成员列表加载 ----------------------------- */
+
+  /** 等到 peer.members 落库（actions.applyGroupMembers 会 emit 'group'）或超时 */
+  function waitForMembers(timeoutMs) {
+    return new Promise((resolve) => {
+      const deadline = Date.now() + timeoutMs;
+      const tick = () => {
+        if (destroyed) {
+          resolve(false);
+          return;
+        }
+        const members = peerOf()?.members;
+        if (Array.isArray(members) && members.length > 0) {
+          resolve(true);
+          return;
+        }
+        if (Date.now() >= deadline) {
+          resolve(false);
+          return;
+        }
+        window.setTimeout(tick, 100);
+      };
+      tick();
+    });
+  }
+
+  /**
+   * 拉一次成员列表（WS 优先，HTTP 兜底，失败可见）。
+   * @param {{ silent?: boolean }} [options] silent=true 时不动 loading 态（自动刷新用）
+   */
+  async function loadMembers({ silent = false } = {}) {
+    const peer = peerOf();
+    if (destroyed || !peer || peer.left) return;
+    if (!silent) {
+      memberState.status = 'loading';
+      memberState.error = null;
+      renderList();
+    }
+
+    // 1) 实时通道：结果会走 group.members 帧并由 actions 落库（这里只等结果）
+    refreshGroupMembers(peerId);
+    if (await waitForMembers(MEMBER_WS_WAIT_MS)) {
+      memberState.status = 'ok';
+      memberState.error = null;
+      renderList();
+      return;
+    }
+
+    // 2) 兜底：直接走 HTTP。只更新到内存 + 重新渲染，不再落库（落库归 actions）。
+    const token = getToken();
+    if (!token) {
+      memberState.status = 'failed';
+      memberState.error = '登录已过期，请重新登录';
+      renderList();
+      return;
+    }
+    try {
+      const data = await api.listGroupMembers(token, peerId);
+      const members = Array.isArray(data?.members) ? data.members : [];
+      if (members.length === 0) {
+        memberState.status = 'failed';
+        memberState.error = '服务端返回的成员列表是空的';
+        renderList();
+        return;
+      }
+      memberState.status = 'http';
+      memberState.error = null;
+      // 就地补一次内存里的成员（不落库）：群消息的发送者名、@ 候选都读 peer.members，
+      // 兜底数据也要让它们能用，否则「名字拉不到」会一直显示 uid。
+      peer.members = members;
+      if (peer.group) peer.group.member_count = members.length;
+      renderList();
+      store.emit('group', { groupId: peerId, members: true, http: true });
+    } catch (err) {
+      memberState.status = 'failed';
+      memberState.error = humanError(err);
+      renderList();
+    }
+  }
+
+  /* ------------------------------- Bot 下拉 -------------------------------- */
+
+  async function loadBots() {
+    const token = getToken();
+    if (!token) return;
+    try {
+      const data = await api.listBots(token);
+      bots = Array.isArray(data?.bots) ? data.bots : [];
+    } catch (err) {
+      bots = [];
+      console.warn('[group] load bots failed', err);
+    }
+    botsLoaded = true;
+    renderBots();
+  }
+
+  function renderBots() {
+    botSlot.replaceChildren();
+    const peer = peerOf();
+    const members = Array.isArray(peer?.members) ? peer.members : [];
+    // 已经不在群里：成员都拉不到，更谈不上拉 Bot
+    if (peer?.left) {
+      botSlot.hidden = true;
+      return;
+    }
+    botSlot.hidden = false;
+    const inGroup = new Set(members.filter((item) => item.kind === 'bot').map((item) => item.user_id));
+    // v24：官方 Bot 也能进群（服务端推理，@ / 引用唤醒由 Bot 主人配置）
+    const candidates = bots.filter((bot) => !inGroup.has(bot.id));
+
+    if (!botsLoaded) {
+      botSlot.append(el('p', { class: 'gpanel__bot-hint', text: '正在读取你的 Bot 列表…' }));
+      return;
+    }
+    if (bots.length === 0) {
+      botSlot.append(
+        el('p', {
+          class: 'gpanel__bot-hint',
+          text: '你还没有 Bot。到「Bot 管理」页创建一个，就能把它拉进群。',
+        }),
+      );
+      return;
+    }
+    if (candidates.length === 0) {
+      botSlot.append(
+        el('p', { class: 'gpanel__bot-hint', text: '你的 Bot 都已经在这个群里了。' }),
+      );
+      return;
+    }
+
+    const select = el('select', { class: 'input gpanel__select', 'aria-label': '选择要拉进群的 Bot' });
+    select.append(el('option', { value: '', text: '选择一个 Bot…' }));
+    for (const bot of candidates) {
+      select.append(
+        el('option', {
+          value: bot.id,
+          text: `${bot.name}${bot.kind === 'official' ? '（官方）' : ''}`,
+        }),
+      );
+    }
+
+    const addBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm btn--primary',
+        onClick: async () => {
+          const botId = select.value;
+          if (!botId) {
+            toast('先选一个 Bot', { tone: 'warn' });
+            return;
+          }
+          addBtn.disabled = true;
+          await tryAddGroupBot(peerId, botId);
+          addBtn.disabled = false;
+        },
+      },
+      icon('plus', { size: 13 }),
+      '拉进群',
+    );
+
+    botSlot.append(
+      el('span', { class: 'gpanel__bot-label', text: '拉一个 Bot 进群' }),
+      el('div', { class: 'gpanel__bot-row' }, select, addBtn),
+    );
+  }
+
+  /* -------------------------------- 成员行 -------------------------------- */
+
+  function memberMeta(member) {
+    const parts = [];
+    if (member.title) parts.push(`头衔：${member.title}`);
+    if (isMuted(member.muted_until)) {
+      parts.push(`禁言至 ${fmtMuteUntil(member.muted_until)}（${fmtMuteRemain(member.muted_until)}）`);
+    }
+    // 有群名片时其实已经显示了名片（memberName 优先 card），这里补一句真实用户名，
+    // 免得管理员面对一屏「名片」找不到账号对应的人
+    const card = memberCard(member);
+    if (card && member.nickname && card !== member.nickname) {
+      parts.push(`昵称 ${member.nickname}`);
+    }
+    return parts.join(' · ');
+  }
+
+  function actionButton(label, glyph, onClick, { danger = false } = {}) {
+    return el(
+      'button',
+      {
+        type: 'button',
+        class: `gm__action${danger ? ' gm__action--danger' : ''}`,
+        onClick,
+      },
+      icon(glyph, { size: 12 }),
+      label,
+    );
+  }
+
+  function buildActions(member) {
+    const group = groupOf();
+    if (!group) return null;
+    const myRole = group.my_role ?? 'member';
+    const meId = selfId();
+    const isSelf = member.user_id === meId;
+    const actions = el('div', { class: 'gm__actions' });
+
+    // 复制 ID（邀请别人、排查问题时都要用到；完整 id 只在 title 与剪贴板里出现）
+    actions.append(
+      actionButton('复制 ID', 'copy', async () => {
+        const ok = await copyText(member.user_id);
+        toast(ok ? '成员 ID 已复制' : '复制失败，请手动选择', { tone: ok ? 'ok' : 'danger' });
+      }),
+    );
+
+    // 禁言：群主/管理员，对同级与上级无效；不能禁言群主
+    const canBan =
+      isAdminRole(myRole) &&
+      member.role !== 'owner' &&
+      (isSelf || outranks(myRole, member.role));
+    if (canBan) {
+      // 注意：append 不会过滤 null，所以这里显式过滤（否则会多出一个 "null" 文本节点）
+      actions.append(
+        ...[
+          actionButton(
+            isMuted(member.muted_until) ? '调整禁言' : '禁言',
+            'volume-x',
+            () => openBanDialog({ groupId: peerId, member }),
+          ),
+          isMuted(member.muted_until)
+            ? actionButton('解除禁言', 'check', () =>
+                run(() => banGroupMember(peerId, member.user_id, 0), '已解除禁言'),
+              )
+            : null,
+        ].filter(Boolean),
+      );
+    }
+
+    // 管理员：只有群主能设（头衔见下面单独一块）
+    if (myRole === 'owner' && member.role !== 'owner') {
+      actions.append(
+        actionButton(
+          member.role === 'admin' ? '取消管理员' : '设为管理员',
+          'shield',
+          () => run(() => setGroupAdmin(peerId, member.user_id, member.role !== 'admin'), '已更新管理员'),
+        ),
+      );
+    }
+
+    /**
+     * 专属头衔（v75）：
+     *   - 群主可以设自己的；管理员不能设自己的（服务端只给群主开放「设自己」）；
+     *   - 群主 / 管理员可以设他人的，但都**不能设群主的**；
+     *   - Bot 没有头衔。
+     * 权限判定统一收在 groups.js#canEditMemberTitle，成员面板与群设置共用同一口径。
+     */
+    if (canEditMemberTitle(member, myRole, meId)) {
+      actions.append(
+        actionButton(
+          isSelf ? '设我的头衔' : '设头衔',
+          'crown',
+          () => openTitleDialog({ groupId: peerId, member }),
+        ),
+      );
+    }
+
+    /**
+     * 群名片：**任何人**都能改自己的那条；群主 / 管理员可以改他人的；
+     * 管理员不能改群主；Bot 没有群名片（展示名就是 Bot 名称，服务端也会拒绝）。
+     */
+    if (canEditMemberCard(member, myRole, meId)) {
+      actions.append(
+        actionButton(
+          isSelf ? '我在本群的昵称' : '群名片',
+          'pencil',
+          () => openCardDialog({ groupId: peerId, member }),
+        ),
+      );
+    }
+
+    // 踢人 / 移出 Bot
+    if (member.kind === 'bot') {
+      const canRemoveBot = isAdminRole(myRole) || member.owner_id === meId;
+      if (canRemoveBot) {
+        actions.append(
+          actionButton('移出 Bot', 'log-out', () => run(() => removeGroupBot(peerId, member.user_id), '已移出 Bot'), {
+            danger: true,
+          }),
+        );
+      }
+    } else if (!isSelf && isAdminRole(myRole) && outranks(myRole, member.role)) {
+      actions.append(
+        actionButton('移出群', 'log-out', () => run(() => kickGroupMember(peerId, member.user_id), '已移出群聊'), {
+          danger: true,
+        }),
+      );
+    }
+
+    if (actions.children.length === 0) return null;
+    return actions;
+  }
+
+  async function run(task, okText) {
+    try {
+      await task();
+      if (okText) toast(okText, { tone: 'ok' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '操作失败' });
+    }
+  }
+
+  function buildRow(member) {
+    const group = groupOf();
+    const myRole = group?.my_role ?? 'member';
+    const isSelf = member.user_id === selfId();
+    const muted = isMuted(member.muted_until);
+    const expanded = expandedId === member.user_id;
+
+    const badges = el('span', { class: 'gm__badges' });
+    if (member.role === 'owner') {
+      badges.append(el('span', { class: 'badge badge--accent' }, icon('crown', { size: 9 }), '群主'));
+    } else if (member.role === 'admin') {
+      badges.append(el('span', { class: 'badge' }, icon('shield', { size: 9 }), '管理员'));
+    }
+    if (member.kind === 'bot' && member.badge_hidden !== true) {
+      badges.append(el('span', { class: 'badge' }, icon('bot', { size: 9 }), 'Bot'));
+    }
+    if (isSelf) badges.append(el('span', { class: 'badge' }, '我'));
+    if (muted) {
+      badges.append(el('span', { class: 'badge badge--danger' }, icon('volume-x', { size: 9 }), '禁言中'));
+    }
+
+    const meta = memberMeta(member);
+
+    const row = el('div', {
+      class: `gm${expanded ? ' is-expanded' : ''}${isSelf ? ' gm--self' : ''}`,
+      dataset: { userId: member.user_id, kind: member.kind },
+    });
+
+    const toggle = el(
+      'button',
+      {
+        type: 'button',
+        class: 'gm__toggle',
+        title: expanded ? '收起' : '管理这个成员',
+        'aria-label': expanded ? '收起成员操作' : '管理这个成员',
+        'aria-expanded': expanded ? 'true' : 'false',
+        onClick: () => {
+          expandedId = expanded ? null : member.user_id;
+          renderList();
+        },
+      },
+      icon(expanded ? 'chevron-down' : 'more-horizontal', { size: 15 }),
+    );
+
+    const memberAvatar = avatar({
+          name: memberName(member),
+          seed: member.user_id,
+          kind: member.kind === 'bot' ? 'bot' : 'user',
+          size: 'sm',
+          ...(member.kind === 'bot' ? { showBadge: member.badge_hidden !== true } : {}),
+          ...(member.avatar_updated_at
+            ? {
+                src: avatarUrl(
+                  member.kind === 'bot' ? 'bot' : 'user',
+                  member.user_id,
+                  member.avatar_updated_at,
+                ),
+              }
+            : {}),
+        });
+    memberAvatar.dataset.pokeId = member.user_id;
+    attachPoke(memberAvatar, {
+      targetId: member.user_id,
+      groupId: peerId,
+      name: memberName(member),
+      selfId: selfId(),
+      onPoke: sendPoke,
+    });
+
+    row.append(
+      el(
+        'div',
+        { class: 'gm__head' },
+        memberAvatar,
+        el(
+          'div',
+          { class: 'gm__main' },
+          el('div', { class: 'gm__name' }, el('span', { class: 'truncate', text: memberName(member) }), badges),
+          meta ? el('div', { class: 'gm__meta', text: meta }) : null,
+          el('div', { class: 'gm__id mono', text: shortId(member.user_id), title: member.user_id }),
+        ),
+        isAdminRole(myRole) || isSelf ? toggle : null,
+      ),
+    );
+
+    const actions = buildActions(member);
+    if (actions) row.append(actions);
+    return row;
+  }
+
+  function section(title, count, members, emptyText) {
+    const wrapEl = el(
+      'section',
+      { class: 'gpanel__section' },
+      el(
+        'div',
+        { class: 'gpanel__section-head' },
+        el('span', { class: 'gpanel__section-title', text: title }),
+        el('span', { class: 'gpanel__section-count', text: String(count) }),
+      ),
+    );
+    if (members.length === 0) {
+      wrapEl.append(el('p', { class: 'gpanel__empty', text: emptyText }));
+    } else {
+      for (const member of members) wrapEl.append(buildRow(member));
+    }
+    return wrapEl;
+  }
+
+  function renderList() {
+    const peer = peerOf();
+    if (!peer) {
+      listEl.replaceChildren(el('p', { class: 'gpanel__empty', text: '会话不在本地' }));
+      return;
+    }
+    const group = groupOf();
+    headTitle.textContent = peer.name;
+    headSub.textContent = group
+      ? `${memberCountText(peer)} · 我是${roleLabel(group.my_role)}${group.muted_all ? ' · 全员禁言中' : ''}`
+      : memberCountText(peer);
+
+    if (peer.left) {
+      inviteBtn.hidden = true;
+      refreshBtn.hidden = true;
+      listEl.replaceChildren(
+        el('p', {
+          class: 'gpanel__empty',
+          text: '你已不在这个群，成员列表不可用。本地聊天记录仍保留在这台设备上。',
+        }),
+      );
+      return;
+    }
+    inviteBtn.hidden = false;
+    refreshBtn.hidden = false;
+
+    const members = membersOf(peer);
+    if (members.length === 0) {
+      listEl.replaceChildren(emptyBlock());
+      return;
+    }
+
+    const humans = sortMembers(members.filter((member) => member.kind !== 'bot'));
+    const botsInGroup = sortMembers(members.filter((member) => member.kind === 'bot'));
+    listEl.replaceChildren(
+      ...(memberState.status === 'http' ? [fallbackNotice()] : []),
+      section('人类成员', humans.length, humans, '群里还没有其它人。'),
+      section('Bot 成员', botsInGroup.length, botsInGroup, '还没有 Bot 成员。'),
+    );
+  }
+
+  /**
+   * 成员列表为空/加载中的占位。
+   *
+   * v28：**不许**只说一句「还没有拉到」就完事 —— 拉取失败时必须给出原因与可执行的下一步，
+   * 否则用户只会看到一片空白（或者更糟：消息里的名字全是「用户 <id>」）。
+   */
+  function emptyBlock() {
+    if (memberState.status === 'loading') {
+      return el('p', { class: 'gpanel__empty', text: '正在读取成员列表…' });
+    }
+    if (memberState.status === 'failed') {
+      return el(
+        'div',
+        { class: 'gpanel__empty', style: { display: 'grid', gap: '8px' } },
+        el('p', { text: `成员列表读取失败：${memberState.error ?? '未知原因'}` }),
+        el('p', {
+          text: '网络断开、连接正在恢复，或账号刚被移出群时会出现这种提示。点「重试」会先走实时通道，再退回到 HTTP 接口。',
+        }),
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--sm', onClick: () => void loadMembers() },
+          icon('refresh-cw', { size: 13 }),
+          '重试',
+        ),
+      );
+    }
+    return el(
+      'div',
+      { class: 'gpanel__empty', style: { display: 'grid', gap: '8px' } },
+      el('p', { text: '成员列表还没有拉到（可能是刚进群或连接刚恢复）。' }),
+      el(
+        'button',
+        { type: 'button', class: 'btn btn--sm', onClick: () => void loadMembers() },
+        icon('refresh-cw', { size: 13 }),
+        '立即刷新',
+      ),
+    );
+  }
+
+  /** HTTP 兜底提示：数据可能稍旧，但比空白 / 一串账号 id 好 */
+  function fallbackNotice() {
+    return el('p', {
+      class: 'gpanel__empty',
+      text: '实时通道没有响应，这份成员列表来自 HTTP 接口的兜底数据（可能稍旧，点右上角刷新可重试）。',
+    });
+  }
+
+  function render() {
+    renderList();
+    renderBots();
+  }
+
+  /* ------------------------------- 生命周期 -------------------------------- */
+
+  function onKeydown(event) {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      close();
+    }
+  }
+
+  // 桌面端没有遮罩：点面板外面就收起（抽屉模式有遮罩，交给遮罩处理）
+  function onDocPointerDown(event) {
+    if (window.innerWidth <= 860) return;
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (panel.contains(target)) return;
+    close();
+  }
+
+  const unsubscribers = [];
+  unsubscribers.push(
+    store.subscribe((topic, detail) => {
+      if (destroyed) return;
+      if (topic === 'group' && (!detail?.groupId || detail.groupId === peerId)) {
+        // 实时通道（或 actions 落库）已经把成员写回来了：HTTP 兜底的提示可以撤掉
+        if (memberState.status === 'http' && detail?.http !== true) memberState.status = 'ok';
+        render();
+      }
+      if (topic === 'peers') renderList();
+    }),
+  );
+
+  document.addEventListener('keydown', onKeydown, true);
+  // 延后一拍再挂「点外面关闭」，避免打开面板的那次点击立刻把它关掉
+  const outsideTimer = window.setTimeout(() => {
+    if (!destroyed) document.addEventListener('pointerdown', onDocPointerDown, true);
+  }, 0);
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    window.clearTimeout(outsideTimer);
+    document.removeEventListener('keydown', onKeydown, true);
+    document.removeEventListener('pointerdown', onDocPointerDown, true);
+    for (const off of unsubscribers) off();
+    wrap.remove();
+  }
+
+  render();
+  void loadBots();
+  void loadMembers();
+
+  return {
+    element: wrap,
+    destroy,
+    close,
+  };
+}

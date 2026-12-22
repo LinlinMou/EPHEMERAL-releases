@@ -1,0 +1,372 @@
+/**
+ * 通用对话框：添加好友 / 清空记录 / 退出确认。
+ * 支持 Esc、点击遮罩关闭、初始焦点、确认时的忙碌态与错误回显。
+ */
+
+import { api, getToken, humanError } from '../api.js';
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+
+let activeClose = null;
+
+export function isDialogOpen() {
+  return Boolean(document.querySelector('.dialog'));
+}
+
+/** 关闭当前对话框（登出 / 切换账号时统一清理 #portal 上的浮层） */
+export function closeDialog() {
+  activeClose?.({ invokeCancel: true });
+}
+
+/**
+ * @param {{
+ *   title: string,
+ *   desc?: string,
+ *   body?: Node | Node[],
+ *   confirmText?: string,
+ *   cancelText?: string,
+ *   danger?: boolean,
+ *   actions?: Array<{ label: string, primary?: boolean, danger?: boolean, onClick?: () => void }>,
+ *   onSubmit?: () => Promise<void | boolean> | void | boolean,
+ *   onSubmit 成功后是否关闭对话框（默认 true）。「刷新」类按钮要传 false。
+ *   closeOnSubmit?: boolean,
+ * }} options
+ * @returns {{ close: () => void, panel: HTMLElement }}
+ */
+export function openDialog(options) {
+  // 同一时间只允许一个对话框，避免 Esc 行为歧义
+  activeClose?.();
+
+  // #portal 被裁剪 / 缺失时兜底到 body：否则“确定/取消”根本挂不上去
+  const portal = document.getElementById('portal') ?? document.body;
+  const errorBox = el('div', { class: 'auth__error', hidden: true, role: 'alert' });
+
+  const choiceActions = Array.isArray(options.actions) && options.actions.length > 0 ? options.actions : null;
+  const stacked = Boolean(choiceActions?.some((action) => action.desc));
+
+  const cancelBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost',
+      onClick: () => {
+        options.onCancel?.();
+        close({ invokeCancel: false });
+      },
+    },
+    options.cancelText ?? '取消',
+  );
+
+  const confirmBtn = el(
+    'button',
+    {
+      type: 'submit',
+      class: `btn ${options.danger ? 'btn--danger' : 'btn--primary'}`,
+    },
+    options.confirmText ?? '确定',
+  );
+
+  const form = el(
+    'form',
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        // 「选择型」对话框没有 submit 语义：回车不应该替用户做选择
+        if (choiceActions || !options.onSubmit) {
+          if (!choiceActions) close();
+          return;
+        }
+        errorBox.hidden = true;
+        confirmBtn.classList.add('is-busy');
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        try {
+          const result = await options.onSubmit();
+          /**
+           * 「刷新」类动作不能关窗：以前这里无条件 close()，于是设置页点
+           * 「群邀请 → 刷新」会把整个邀请面板关掉、还顺手退回设置页。
+           * 两种表达方式都支持：onSubmit 返回 false，或声明 closeOnSubmit: false。
+           */
+          if (result === false || options.closeOnSubmit === false) {
+            confirmBtn.classList.remove('is-busy');
+            confirmBtn.disabled = false;
+            cancelBtn.disabled = false;
+            return;
+          }
+          close();
+        } catch (err) {
+          errorBox.hidden = false;
+          // 服务端文案是英文（面向通用协议客户端），这里必须过一遍 humanError 翻译；
+          // 本地校验抛的是中文 Error，humanError 对普通 Error 原样返回，不会被改坏。
+          errorBox.textContent = humanError(err);
+          confirmBtn.classList.remove('is-busy');
+          confirmBtn.disabled = false;
+          cancelBtn.disabled = false;
+        }
+      },
+    },
+    el(
+      'div',
+      { class: 'dialog__body' },
+      ...(Array.isArray(options.body) ? options.body : options.body ? [options.body] : []),
+      errorBox,
+    ),
+    el(
+      'div',
+      { class: `dialog__foot${stacked ? ' dialog__foot--stack' : ''}` },
+      // 竖排（带说明的选项）时「取消」放最后：选项是主角，取消退到最下面的次要位置
+      ...(stacked ? [] : [cancelBtn]),
+      ...(choiceActions
+        ? choiceActions.map((action) =>
+            el(
+              'button',
+              {
+                type: 'button',
+                class: `btn ${action.danger ? 'btn--danger' : action.primary ? 'btn--primary' : 'btn--ghost'}${
+                  action.desc ? ' btn--stack' : ''
+                }`,
+                onClick: () => {
+                  close();
+                  action.onClick?.();
+                },
+              },
+              // 说明文字是第二行（可以是字符串，也可以是外部随时更新的节点：
+              // 「MIDI 合成方案」里的「首次需下载 xx MB」要等缓存查询回来才知道，得能就地改）
+              action.desc
+                ? [
+                    el('span', { class: 'btn__label', text: action.label }),
+                    typeof action.desc === 'string'
+                      ? el('span', { class: 'btn__sub', text: action.desc })
+                      : el('span', { class: 'btn__sub' }, action.desc),
+                  ]
+                : action.label,
+            ),
+          )
+        : [confirmBtn]),
+      ...(stacked ? [cancelBtn] : []),
+    ),
+  );
+
+  const panel = el(
+    'div',
+    { class: 'dialog__panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': options.title },
+    el('h2', { class: 'dialog__title', text: options.title }),
+    options.desc ? el('p', { class: 'dialog__desc', text: options.desc }) : null,
+    form,
+  );
+
+  const dialog = el(
+    'div',
+    { class: 'dialog' },
+    el('div', { class: 'dialog__backdrop', onClick: () => close({ invokeCancel: true }) }),
+    panel,
+  );
+
+  let closing = false;
+  /**
+   * @param {{ invokeCancel?: boolean }} [closeOptions]
+   *   invokeCancel 为真时补调 options.onCancel：Esc / 点遮罩 / 统一清理 与点「取消」语义一致
+   *   （identity-dialog 就靠 onCancel 记录「使用随机 ID」，三处不一致会让它反复弹）。
+   */
+  function close({ invokeCancel = false } = {}) {
+    if (closing) return;
+    closing = true;
+    document.removeEventListener('keydown', onKeydown, true);
+    if (invokeCancel) options.onCancel?.();
+    dialog.dataset.exiting = 'true';
+    window.setTimeout(() => {
+      dialog.remove();
+      if (activeClose === close) activeClose = null;
+    }, 200);
+  }
+
+  function onKeydown(event) {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      close({ invokeCancel: true });
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    // 焦点陷阱：aria-modal=true 却让 Tab 跑到弹窗背后，键盘/读屏用户会丢失位置
+    const focusable = Array.from(
+      panel.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((node) => node.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    } else if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  }
+
+  portal.append(dialog);
+  activeClose = close;
+  document.addEventListener('keydown', onKeydown, true);
+
+  requestAnimationFrame(() => {
+    // 「选择型」对话框没有 input/confirm：把焦点给第一个选项，键盘用户才能直接回车选择；
+    // 否则焦点会留在背后的输入框里，回车会把草稿发出去。
+    if (choiceActions) {
+      const first = panel.querySelector('.dialog__foot .btn:not([disabled])');
+      first?.focus?.();
+      return;
+    }
+    const firstInput = panel.querySelector('input, textarea, select');
+    (firstInput ?? confirmBtn).focus?.();
+  });
+
+  return { close, panel };
+}
+
+/**
+ * 「添加好友」对话框（v13）。
+ *
+ * 取代了旧的「新建会话」：**不允许用 ID 直接和人（或别人的 Bot）建会话**，
+ * 必须先发好友申请，对方（或 Bot 主人）同意之后会话才会出现。
+ * 输入既接受账号 ID，也接受邮箱（服务端只做精确匹配，不做枚举）。
+ *
+ * @param {{
+ *   initialTarget?: string,
+ *   onSubmit?: (result: any) => Promise<void> | void,
+ * }} [options]
+ */
+export function openAddFriendDialog({ initialTarget = '', onSubmit } = {}) {
+  const targetInput = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    name: 'peer-target',
+    placeholder: '账号 ID（5–20 位数字）或邮箱',
+    autocomplete: 'off',
+    spellcheck: false,
+    maxlength: 64,
+    'aria-label': '要添加的账号 ID 或邮箱',
+  });
+  if (initialTarget) targetInput.value = initialTarget;
+
+  const messageInput = el('input', {
+    class: 'input',
+    type: 'text',
+    name: 'peer-message',
+    placeholder: '验证消息（可选，对方能看到，≤100 字）',
+    autocomplete: 'off',
+    maxlength: 100,
+    'aria-label': '验证消息',
+  });
+
+  const hint = el('p', {
+    class: 'dialog__hint',
+    text: '对方开启「自动通过好友申请」时会立刻成为好友；Bot 由主人在 Bot 设置里决定是「自动通过」还是「主人批准」。会话只在成为好友后出现。',
+  });
+
+  return openDialog({
+    title: '添加好友',
+    desc: '私聊必须先成为好友。填对方的账号 ID 或邮箱，发一条好友申请。',
+    body: [
+      el(
+        'div',
+        { class: 'field' },
+        el('span', { class: 'field__label', text: '账号 ID / 邮箱' }),
+        targetInput,
+      ),
+      el('div', { class: 'field' }, el('span', { class: 'field__label', text: '验证消息' }), messageInput),
+      hint,
+    ],
+    confirmText: '发送申请',
+    onSubmit: async () => {
+      const raw = targetInput.value.trim();
+      if (!raw) throw new Error('先填写对方的账号 ID 或邮箱');
+
+      const token = getToken();
+      if (!token) throw new Error('登录已过期，请重新登录');
+
+      const payload = raw.includes('@') ? { email: raw } : { userId: raw };
+      const note = messageInput.value.trim();
+      if (note) payload.message = note;
+
+      let result;
+      try {
+        result = await api.sendFriendRequest(token, payload);
+      } catch (err) {
+        throw new Error(humanError(err));
+      }
+
+      if (result?.auto_accepted === true) {
+        toast(
+          result?.friend?.kind === 'bot'
+            ? `已添加 Bot「${result.friend?.name ?? raw}」，会话已出现在列表里`
+            : '对方开启了自动通过，你们已经是好友',
+          { tone: 'ok', title: '已添加' },
+        );
+      } else {
+        toast('好友申请已发送，对方同意后会话才会出现', { tone: 'ok' });
+      }
+      // 让好友面板/角标刷新（shell 与 friend-panel 都在听这个事件）
+      window.dispatchEvent(
+        new CustomEvent('eim:friend-updated', {
+          detail: { action: result?.auto_accepted ? 'added' : 'requested', friend: result?.friend ?? null },
+        }),
+      );
+      await onSubmit?.(result);
+    },
+  });
+}
+
+/** 兼容旧名字：内部仍有人按「新建会话」调用，行为已经改成「添加好友」 */
+export const openAddPeerDialog = openAddFriendDialog;
+
+/** 危险操作确认（清空本地记录 / 删除会话） */
+export function openConfirmDialog({ title, desc, confirmText, danger = true, onConfirm }) {
+  return openDialog({
+    title,
+    desc,
+    confirmText: confirmText ?? '确认',
+    danger,
+    onSubmit: onConfirm,
+  });
+}
+
+/**
+ * 「二选一 / 多选一」对话框（不提交表单，点哪个就是哪个）。
+ *
+ * 用于「这个音频文件怎么发：语音条（压缩）还是原文件」这类询问 ——
+ * 服务端没有任何决策，纯粹是本地交互，所以不走 onSubmit 那套。
+ *
+ * @param {{
+ *   title: string,
+ *   desc?: string,
+ *   hint?: string,
+ *   cancelText?: string,
+ *   options: Array<{ label: string, primary?: boolean, danger?: boolean, onClick?: () => void }>,
+ * }} params
+ */
+export function openChoiceDialog({ title, desc, hint, cancelText = '取消', options = [] }) {
+  return openDialog({
+    title,
+    desc,
+    ...(hint ? { body: el('p', { class: 'dialog__hint', text: hint }) } : {}),
+    cancelText,
+    actions: options,
+  });
+}
+
+/** 空状态里复用的小图标按钮 */
+export function iconButton(name, label, onClick, extraClass = '') {
+  return el(
+    'button',
+    {
+      type: 'button',
+      class: `btn btn--ghost btn--icon ${extraClass}`.trim(),
+      title: label,
+      'aria-label': label,
+      onClick,
+    },
+    icon(name, { size: 17 }),
+  );
+}

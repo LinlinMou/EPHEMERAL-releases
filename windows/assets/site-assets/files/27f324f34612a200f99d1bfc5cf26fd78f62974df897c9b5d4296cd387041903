@@ -1,0 +1,2113 @@
+/* =============================================================================
+   布局层：三栏骨架（图标栏 / 会话列表 / 聊天），响应式抽屉，登录页分屏
+   ========================================================================== */
+
+.app {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--rail-w) var(--sidebar-w) minmax(0, 1fr);
+  /* 显式一行 minmax(0, 1fr)：隐式 auto 行会被会话列表的内容高度撑开，
+     整个 app 就比视口高，聚焦输入框时浏览器会滚动 .app，把头部顶出屏幕。
+     （会话很多时才会暴露，属于既有布局缺陷，与群聊无关但会一起修掉。） */
+  grid-template-rows: minmax(0, 1fr);
+  /* v83：手机软键盘弹起时 visualViewport 会变矮（iOS 的布局视口不变），
+     main.js 把「键盘占的高度」写进 --kb-inset，壳子跟着缩一截，
+     输入框才不会被键盘盖住、消息列表才有地方跟着上移。
+     Android 走 viewport 的 interactive-widget=resizes-content（布局视口自己变矮），
+     这时 --kb-inset 恒为 0，不会重复减一次；桌面/老浏览器变量缺省，等于 100dvh。 */
+  height: calc(100dvh - var(--kb-inset, 0px));
+  overflow: hidden;
+}
+
+/* 软切换视图时，只让主区域重绘，侧栏保持不动（不闪、不丢滚动位置） */
+.app[data-booting="true"] {
+  opacity: 0;
+}
+
+/* ---------------------------------- 图标栏 --------------------------------- */
+.rail {
+  position: relative;
+  z-index: var(--z-rail);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 0;
+  padding: var(--sp-4) 0 calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+  background: var(--bg-soft);
+  border-right: 1px solid var(--line-soft);
+}
+
+.rail__brand {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: var(--sp-2);
+  border-radius: var(--r-md);
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  transition: transform var(--dur-3) var(--ease-spring), background-color var(--dur-2) var(--ease-out);
+}
+
+.rail__brand:hover {
+  transform: rotate(-6deg) scale(1.04);
+}
+
+.rail__nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.rail__spacer {
+  flex: 1;
+}
+
+.rail__bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-3);
+}
+
+.rail__btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--r-sm);
+  color: var(--text-mute);
+  transition: color var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out),
+    transform var(--dur-2) var(--ease-spring);
+}
+
+.rail__btn:hover {
+  color: var(--text);
+  background: var(--surface-2);
+  transform: translateY(-1px);
+}
+
+.rail__btn:active {
+  transform: scale(0.94);
+}
+
+.rail__btn.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* 当前项左侧的苔绿标记，替代常见的整块高亮 */
+.rail__btn.is-active::before {
+  content: "";
+  position: absolute;
+  left: -18px;
+  top: 50%;
+  width: 3px;
+  height: 18px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transform: translateY(-50%);
+}
+
+/* 好友申请数角标（v12）：数字由 friend-panel 写入 [data-friend-badge] */
+.rail__badge {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  background: var(--danger, #d64545);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--surface);
+  pointer-events: none;
+}
+
+.rail__badge[hidden] {
+  display: none;
+}
+
+.rail__me {
+  position: relative;
+  padding: 0;
+  border-radius: 50%;
+  transition: transform var(--dur-3) var(--ease-spring);
+}
+
+.rail__me:hover {
+  transform: scale(1.05);
+}
+
+.rail__me:active {
+  transform: scale(0.95);
+}
+
+.rail__me[aria-expanded="true"] {
+  transform: scale(1.06);
+}
+
+.rail__me .presence-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  box-shadow: 0 0 0 2.5px var(--bg-soft);
+}
+
+/* --------------------------------- 会话列表 -------------------------------- */
+.sidebar {
+  position: relative;
+  z-index: var(--z-sidebar);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+
+.sidebar__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  height: var(--header-h);
+  padding: 0 var(--sp-4) 0 var(--sp-5);
+  flex: none;
+}
+
+.sidebar__title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  letter-spacing: 0.02em;
+}
+
+.sidebar__count {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.sidebar__actions {
+  display: flex;
+  gap: 2px;
+}
+
+/* 手机/平板抽屉模式才出现的关闭按钮（用 .btn 提高优先级，压过 .btn 的 display） */
+.btn.sidebar__close {
+  display: none;
+  margin-left: -6px;
+}
+
+.sidebar__search {
+  padding: 0 var(--sp-4) var(--sp-3);
+  flex: none;
+}
+
+.sessions {
+  flex: 1;
+  min-height: 0;
+  padding: 0 var(--sp-2) var(--sp-4);
+}
+
+.sidebar__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--line-soft);
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.02em;
+  flex: none;
+}
+
+/* ----------------------------------- 聊天 ---------------------------------- */
+.chat {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+
+/* 路由切换只替换这一块 */
+.main-view {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 占满 main-view 的剩余高度（聊天页） */
+.chat {
+  flex: 1;
+}
+
+.btn.chat__menu {
+  display: none;
+}
+
+/* 窄屏「更多」按钮：桌面端由 .chat__action--optional 逐个显示，这里只在 ≤640 出现 */
+.chat__action-more {
+  display: none;
+}
+
+.chat__header {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: var(--header-h);
+  padding: 0 var(--sp-4) 0 var(--sp-5);
+  flex: none;
+  border-bottom: 1px solid var(--line-soft);
+  background: color-mix(in oklab, var(--bg) 78%, transparent);
+  backdrop-filter: blur(14px) saturate(1.1);
+}
+
+.chat__peer {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.chat__peer-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.chat__peer-name {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  /* 名字本身可以被截断，但徽标不能被压：见下面的 .chat__peer-name .badge */
+  min-width: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+/**
+ * v27 修复（用户反馈：官方群「官方」二字在移动端被换行成「官 / 方」）。
+ *
+ * `.badge` 是 inline-flex 的 flex 子项，默认 flex-shrink:1 + 允许折行；
+ * 手机窄屏下群名（.truncate）抢空间时，徽标被压到只剩一个字宽，中文就竖排了。
+ * 徽标是短标签：固定不收缩 + 禁止换行，宽度不够时让群名截断。
+ */
+.chat__peer-name .badge {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.chat__peer-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* 头部是「头像 + 名字/状态 + 操作按钮」的 flex 行：
+     少了 min-width:0，用户自定义状态一长就会把名字/状态撑出容器，
+     压住右侧操作按钮。 */
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+}
+
+.chat__peer-state .dot {
+  width: 7px;
+  height: 7px;
+  box-shadow: none;
+}
+
+.chat__peer-state-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.chat__custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px 1px 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  max-width: 260px;
+  /* 自定义状态是用户输入，必须能截断：否则会折行把 56px 的头部撑高 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.chat__body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat__scroll {
+  flex: 1;
+  min-height: 0;
+  padding: var(--sp-5) var(--sp-6) var(--sp-2);
+}
+
+.chat__stream {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  max-width: var(--chat-max);
+  margin: 0 auto;
+  padding-bottom: var(--sp-4);
+}
+
+.chat__day {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin: var(--sp-5) 0 var(--sp-3);
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.chat__day::before,
+.chat__day::after {
+  content: "";
+  height: 1px;
+  flex: 1;
+  background: linear-gradient(90deg, transparent, var(--line), transparent);
+}
+
+.chat__empty {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--sp-3);
+  height: 100%;
+  padding: var(--sp-7);
+  text-align: center;
+}
+
+.chat__empty h2 {
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+}
+
+.chat__empty p {
+  max-width: 380px;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  line-height: 1.7;
+}
+
+.chat__empty-mark {
+  display: grid;
+  place-items: center;
+  width: 66px;
+  height: 66px;
+  margin-bottom: var(--sp-2);
+  border-radius: var(--r-xl);
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  box-shadow: 0 20px 50px -30px var(--accent);
+}
+
+/* 未知路由空状态里的「你访问的路径」：等宽字 + 虚线框，一眼看出是地址问题 */
+.chat__empty-path {
+  max-width: 100%;
+  padding: 6px 12px;
+  border-radius: var(--r-sm);
+  border: 1px dashed var(--line);
+  color: var(--text-mute);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.chat__empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  justify-content: center;
+  margin-top: var(--sp-2);
+}
+
+/* 连接状态悬浮提示条（重连中 / 已离线） */
+.net-bar {
+  position: absolute;
+  top: calc(var(--header-h) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 7px var(--sp-3) 7px var(--sp-2);
+  border-radius: var(--r-pill);
+  background: var(--surface-translucent);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-2);
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  backdrop-filter: blur(12px);
+  /* 文案较长时不要左右对称溢出视口（居中 + 无宽度上限的经典问题） */
+  max-width: calc(100% - var(--sp-6));
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.net-bar[data-tone="warn"] {
+  color: var(--warn);
+  border-color: color-mix(in oklab, var(--warn) 34%, var(--line));
+}
+
+.net-bar[data-tone="danger"] {
+  color: var(--danger);
+  border-color: color-mix(in oklab, var(--danger) 34%, var(--line));
+}
+
+/* ---------------------------------- 输入区 --------------------------------- */
+.composer {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  padding: var(--sp-2) var(--sp-6) calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(180deg, transparent, var(--bg) 38%);
+}
+
+.composer__box {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+  max-width: var(--chat-max);
+  margin: 0 auto;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-1);
+  transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out),
+    background-color var(--dur-2) var(--ease-out);
+}
+
+.composer__box:focus-within {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-1);
+}
+
+/* --------------------------- @ 提及面板 --------------------------- */
+/*
+ * 输入 `@` 后在输入框上方弹出成员列表（群聊专项）。
+ * 位置以 .composer 为定位上下文，宽度对齐输入框，超出时自己滚动。
+ */
+.composer__mentions {
+  position: absolute;
+  left: var(--sp-6);
+  right: var(--sp-6);
+  bottom: calc(100% - var(--sp-2));
+  z-index: 3;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.composer__mention-list {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  max-width: var(--chat-max);
+  max-height: 232px;
+  padding: 6px;
+  overflow-y: auto;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-2, var(--shadow-1));
+  animation: composer-mentions-in var(--dur-2) var(--ease-out);
+}
+
+@keyframes composer-mentions-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.composer__mention {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer__mention[data-active="true"],
+.composer__mention:hover {
+  background: var(--accent-soft);
+}
+
+.composer__mention[data-kind="bot"] .composer__mention-name::after {
+  content: "BOT";
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 18%, transparent);
+  vertical-align: 1px;
+}
+
+.composer__mention[data-kind="all"] .composer__mention-name {
+  color: var(--warn, #b4690e);
+}
+
+.composer__mention-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer__mention-meta {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.composer__command-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px 3px;
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.composer__command-heading .avatar {
+  flex: none;
+}
+
+.composer__command {
+  align-items: flex-start;
+}
+
+.composer__command .composer__mention-meta {
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer__input {
+  flex: 1;
+  min-height: 36px;
+  max-height: 168px;
+  padding: 8px 0;
+  border: 0;
+  background: transparent;
+  resize: none;
+  font-size: var(--text-md);
+  line-height: 1.55;
+  color: var(--text);
+  overflow-y: auto;
+}
+
+.composer__input::placeholder {
+  color: var(--text-mute);
+}
+
+.composer__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  max-width: var(--chat-max);
+  margin: 7px auto 0;
+  padding: 0 4px;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.composer__hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.composer__count[data-over="true"] {
+  color: var(--danger);
+}
+
+/* --------------------------------- 登录页 ---------------------------------- */
+.auth {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.auth__art {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: var(--sp-8) var(--sp-8);
+  background:
+    radial-gradient(70% 60% at 18% 8%, var(--glow-a), transparent 62%),
+    radial-gradient(60% 50% at 88% 92%, var(--glow-b), transparent 66%),
+    var(--bg-soft);
+  border-right: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.auth__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  color: var(--text);
+}
+
+.auth__brand-mark {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--r-md);
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+
+.auth__brand-name {
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  letter-spacing: 0.04em;
+}
+
+.auth__brand-sub {
+  font-size: var(--text-2xs);
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+
+.auth__headline {
+  max-width: 15em;
+  font-family: var(--font-display);
+  font-size: clamp(30px, 4.4vw, var(--text-4xl));
+  font-weight: 500;
+  line-height: 1.16;
+  letter-spacing: -0.015em;
+}
+
+.auth__headline em {
+  font-style: normal;
+  color: var(--accent);
+}
+
+.auth__points {
+  display: grid;
+  gap: var(--sp-3);
+  margin-top: var(--sp-6);
+  padding: 0;
+  list-style: none;
+  max-width: 34em;
+}
+
+.auth__points li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+}
+
+.auth__points svg {
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.auth__foot {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  letter-spacing: 0.04em;
+}
+
+.auth__panel {
+  display: grid;
+  place-items: center;
+  padding: var(--sp-6);
+  overflow-y: auto;
+}
+
+.auth__card {
+  width: min(400px, 100%);
+  padding: var(--sp-6);
+  border-radius: var(--r-xl);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-2);
+}
+
+.auth__card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-4);
+}
+
+.auth__title {
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+}
+
+.auth__desc {
+  margin-top: var(--sp-1);
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+}
+
+.auth__tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  margin: var(--sp-5) 0 var(--sp-4);
+  padding: 3px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+
+.auth__tab {
+  position: relative;
+  z-index: 1;
+  padding: 8px 0;
+  border-radius: calc(var(--r-md) - 3px);
+  font-size: var(--text-sm);
+  color: var(--text-mute);
+  transition: color var(--dur-2) var(--ease-out);
+}
+
+.auth__tab[aria-selected="true"] {
+  color: var(--text);
+}
+
+.auth__thumb {
+  position: absolute;
+  z-index: 0;
+  top: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  height: calc(100% - 6px);
+  border-radius: calc(var(--r-md) - 3px);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-1);
+  transition: transform var(--dur-3) var(--ease-spring);
+}
+
+.auth__tabs[data-mode="register"] .auth__thumb {
+  transform: translateX(100%);
+}
+
+.auth__form {
+  display: grid;
+  gap: var(--sp-3);
+}
+
+.auth__terms {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  line-height: 1.55;
+  cursor: pointer;
+}
+
+.auth__terms a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.auth__terms a:hover {
+  color: var(--accent-strong, var(--accent));
+}
+
+.auth__terms a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.auth__error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in oklab, var(--danger) 26%, transparent);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.auth__legal {
+  margin-top: var(--sp-4);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  line-height: 1.65;
+}
+
+/* --------------------------------- 设置页 ---------------------------------- */
+.settings {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-7) var(--sp-6) var(--sp-8);
+}
+
+.settings__inner {
+  max-width: 720px;
+  margin: 0 auto;
+  display: grid;
+  /* 显式 minmax(0, 1fr)：隐式 auto 列的「最大」是 max-content，
+     只要有一行内容（例如展开后的长文件名、长 URL）撑出 max-content，
+     整列就按那个宽度排版，设置页在窄屏上就会横向溢出、右侧被裁掉。
+     这里把列宽锁死在容器宽度内，超出的内容由各自的 overflow 规则处理。 */
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-5);
+}
+
+.settings__head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  padding-bottom: var(--sp-4);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.settings__head h1 {
+  font-family: var(--font-display);
+  font-size: var(--text-3xl);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.settings__head p {
+  margin-top: 2px;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+}
+
+.settings__section {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-4) var(--sp-4) var(--sp-4);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  /* 网格项默认 min-width:auto：内部一长行就会把卡片撑出容器 */
+  min-width: 0;
+}
+
+.settings__label {
+  font-size: var(--text-2xs);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+
+.settings__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  padding: var(--sp-2) 0;
+  min-width: 0;
+}
+
+.settings__row + .settings__row {
+  border-top: 1px solid var(--line-soft);
+}
+
+.settings__row-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings__row-title {
+  font-size: var(--text-sm);
+}
+
+.settings__row-desc {
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  line-height: 1.6;
+  /* 说明文字里可能夹着长路径 / 长 ID（无空格），允许在任意位置断行 */
+  overflow-wrap: anywhere;
+}
+
+/* 设置页「聊天记录」一行的条数占位：读 IndexedDB 期间先显示一条微光，
+   读完再替换成真数字（原来是静态「统计中…」，在慢设备上看起来像卡住了） */
+.settings__count-sk {
+  display: inline-block;
+  width: 168px;
+  max-width: 100%;
+  height: 12px;
+  vertical-align: middle;
+}
+
+/* 设置页自己的头像：点一下选图，叠一个小「更换」提示 */
+.settings__avatar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.settings__avatar-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.settings__avatar-hint {
+  position: absolute;
+  inset: auto 0 -2px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: #f2f5ea;
+  text-align: center;
+  padding: 2px 0;
+  border-radius: 0 0 50% 50%;
+  background: rgba(10, 12, 10, 0.48);
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.settings__avatar-btn:hover .settings__avatar-hint,
+.settings__avatar-btn:focus-visible .settings__avatar-hint {
+  opacity: 1;
+}
+
+.settings__avatar-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.settings__value {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  padding: 3px 7px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* =============================================================================
+   设置页分层（v75）
+
+   /settings 概览 + /settings/:section（账号 / 安全 / 通用 / 聊天 / 存储 / 备份 / 关于）。
+   导航与卡片都是流式布局，320px 起可用、不出现横向滚动：
+   - 顶部导航 flex-wrap，放不下就换行，不靠横向滚动藏入口；
+   - 概览卡片 auto-fill 自适应列，320px 下是两列；
+   - 所有可伸缩的网格/flex 项都补 min-width: 0，长文案不会把列撑出容器
+     （教训见 docs/frontend.md §11.1）。
+   ========================================================================== */
+
+.settings__head-text {
+  min-width: 0;
+}
+
+.settings__back {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 0;
+  margin-bottom: 4px;
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  border-radius: var(--r-xs);
+}
+
+.settings__back:hover {
+  color: var(--text);
+}
+
+.settings__back:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 复用 chevron-right，旋转成「返回」箭头 */
+.settings__back-icon {
+  transform: rotate(180deg);
+}
+
+.settings__nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings__nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 7px 11px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  line-height: 1.3;
+  text-decoration: none;
+  transition: color var(--dur-2) var(--ease-out), border-color var(--dur-2) var(--ease-out),
+    background-color var(--dur-2) var(--ease-out);
+}
+
+.settings__nav-link:hover {
+  color: var(--text-dim);
+  border-color: var(--line-strong);
+}
+
+.settings__nav-link[aria-current="page"] {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.settings__nav-link:focus-visible,
+.settings__card:focus-visible,
+.settings__subnav-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.settings__nav-icon {
+  display: inline-flex;
+  flex: none;
+}
+
+.settings__nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings__cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings__card {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 11px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: inherit;
+  text-decoration: none;
+  transition: border-color var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out),
+    transform var(--dur-2) var(--ease-out);
+}
+
+.settings__card:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-3);
+}
+
+.settings__card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.settings__card-title svg {
+  color: var(--accent);
+}
+
+.settings__card-desc {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.settings__subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings__subnav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  text-decoration: none;
+}
+
+.settings__subnav-link:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
+/* 本地缓存上限：下拉 + 自定义数字框 + 应用按钮，窄屏自动换行 */
+.settings__limit-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.settings__limit-select {
+  width: auto;
+  min-width: 132px;
+  max-width: 100%;
+}
+
+.settings__limit-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings__limit-custom[hidden] {
+  display: none !important;
+}
+
+.settings__limit-custom-label,
+.settings__limit-unit {
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  white-space: nowrap;
+}
+
+.settings__limit-input {
+  width: 92px;
+  min-width: 0;
+}
+
+.settings__poke-host {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* --------------------------------- 响应式 ---------------------------------- */
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-sidebar) - 1);
+  background: var(--scrim);
+  backdrop-filter: blur(2px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-3) var(--ease-out);
+}
+
+@media (max-width: 1080px) {
+  :root {
+    --sidebar-w: 288px;
+  }
+}
+
+@media (max-width: 860px) {
+  .app {
+    grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: var(--rail-w);
+    width: min(340px, calc(100vw - var(--rail-w) - 32px));
+    transform: translateX(calc(-100% - var(--rail-w)));
+    transition: transform var(--dur-4) var(--ease-out), box-shadow var(--dur-4) var(--ease-out);
+    box-shadow: none;
+  }
+
+  .app[data-drawer="open"] .sidebar {
+    transform: translateX(0);
+    box-shadow: var(--shadow-2);
+  }
+
+  .app[data-drawer="open"] .scrim {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .rail__nav {
+    gap: var(--sp-2);
+  }
+
+  .btn.sidebar__close {
+    display: grid;
+  }
+
+  .btn.chat__menu {
+    display: grid;
+  }
+
+  .chat__scroll {
+    padding: var(--sp-4) var(--sp-3) var(--sp-1);
+  }
+
+  .composer {
+    padding: var(--sp-2) var(--sp-3) calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .auth {
+    grid-template-columns: 1fr;
+  }
+
+  .auth__art {
+    display: none;
+  }
+
+  .auth__panel {
+    padding: var(--sp-4);
+  }
+
+  .auth__card {
+    padding: var(--sp-5);
+  }
+
+  .settings {
+    padding: var(--sp-5) var(--sp-4) var(--sp-7);
+  }
+}
+
+/* 侧栏在窄横屏中仍占宽，设置控件需提前换行，避免说明被挤压。 */
+@media (min-width: 641px) and (max-width: 860px) {
+  .settings .settings__row {
+    flex-wrap: wrap;
+  }
+
+  .settings .settings__row-main {
+    flex: 1 1 220px;
+  }
+
+  .settings .settings__row > :not(.settings__row-main) {
+    max-width: 100%;
+  }
+
+  .settings .settings__row .theme-choice {
+    width: 100%;
+  }
+
+  .settings .settings__row .theme-choice__opt {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+  }
+
+  .settings .settings__row .accent-control {
+    max-width: 100%;
+    align-items: flex-start;
+  }
+
+  .settings .settings__row .accent-swatches {
+    justify-content: flex-start;
+  }
+}
+
+/* =============================================================================
+   桌面加宽：超过 1440px 时给列表和消息流更多呼吸空间
+   ========================================================================== */
+@media (min-width: 1440px) {
+  :root {
+    --sidebar-w: 348px;
+    --chat-max: 880px;
+  }
+}
+
+/* =============================================================================
+   手机模式（≤640px）：显示方式整体改变
+     - 左侧竖排图标栏 → 底部悬浮 dock（聊天 / 设置 / 主题 / 我的状态）
+     - 会话列表 → 整屏抽屉，选择后自动收起
+     - 状态面板与确认框 → 底部动作面板
+     - 隐藏快捷键提示，消息气泡放宽到 86%
+   ========================================================================== */
+@media (max-width: 640px) {
+  :root {
+    --dock-h: 60px;
+    --header-h: 56px;
+    --chat-max: 100%;
+  }
+
+  .app {
+    display: block;
+    /* v83：手机键盘弹起时同样要缩（理由见文件顶部 .app 的注释） */
+    height: calc(100dvh - var(--kb-inset, 0px));
+    overflow: hidden;
+  }
+
+  /* --- 底部 dock --- */
+  .rail {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--z-dock);
+    flex-direction: row;
+    align-items: center;
+    gap: 0;
+    height: calc(var(--dock-h) + env(safe-area-inset-bottom, 0px));
+    padding: 0 6px env(safe-area-inset-bottom, 0px);
+    background: var(--surface-translucent);
+    backdrop-filter: blur(18px) saturate(1.15);
+    border-right: 0;
+    border-top: 1px solid var(--line);
+    box-shadow: 0 -12px 32px -24px rgba(0, 0, 0, 0.8);
+    /* 入口有 7–9 个（会话/好友/动态/搜索/设置/Bot/管理/主题/我）。
+       320px 下固定宽度一定会溢出，而横向滚动 + 隐藏滚动条等于把最后两个入口
+       藏到屏幕外（用户完全无从发现）。所以这里改成**弹性均分**：
+       每个按钮按剩余宽度等比收缩，保证任何一个入口都留在视口内。 */
+    overflow: hidden;
+  }
+
+  .rail::-webkit-scrollbar {
+    display: none;
+  }
+
+  .rail__nav,
+  .rail__bottom {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .rail__nav {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-direction: row;
+    justify-content: space-evenly;
+    gap: 0;
+    width: auto;
+  }
+
+  .rail__brand,
+  .rail__spacer {
+    display: none;
+  }
+
+  .rail__bottom {
+    flex: 0 0 auto;
+    flex-direction: row;
+    gap: 0;
+  }
+
+  /* 底部两个入口（主题 / 我的状态）不参与收缩：
+     它们若跟着 flex-basis:0 一起缩，会被挤成 18px 的细条。 */
+  .rail__bottom .rail__btn {
+    flex: 0 0 auto;
+    width: 44px;
+    min-width: 44px;
+  }
+
+  .rail__me {
+    flex: 0 0 auto;
+    width: 38px;
+    margin-left: 2px;
+  }
+
+  .rail__btn {
+    /* 可收缩的等分按钮：9 个入口在 320px 上约 32px，仍在 WCAG 24×24 之上 */
+    width: auto;
+    min-width: 0;
+    max-width: 52px;
+    flex: 1 1 0;
+    height: 44px;
+    border-radius: var(--r-sm);
+  }
+
+  /* 当前项指示器从「左侧竖条」换成「顶部横条」 */
+  .rail__btn.is-active::before {
+    left: 50%;
+    top: 4px;
+    width: 18px;
+    height: 2px;
+    transform: translateX(-50%);
+  }
+
+  .rail__me .presence-badge {
+    box-shadow: 0 0 0 2.5px var(--surface);
+  }
+
+  .main-view {
+    height: 100%;
+    padding-bottom: calc(var(--dock-h) + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* --- 会话列表：整屏抽屉 --- */
+  .sidebar {
+    left: 0;
+    width: 100%;
+    max-width: 100%;
+    z-index: 66;
+    transform: translateX(-100%);
+    border-right: 0;
+  }
+
+  .app[data-drawer="open"] .sidebar {
+    transform: translateX(0);
+  }
+
+  .app .scrim {
+    z-index: 65;
+  }
+
+  .sidebar__head {
+    padding-left: var(--sp-3);
+  }
+
+  .sessions {
+    padding: 0 var(--sp-2) calc(var(--sp-6) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .session {
+    padding: 11px 12px;
+    gap: 12px;
+  }
+
+  .sidebar__foot {
+    padding-bottom: calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* --- 聊天头部与消息 --- */
+  .chat__header {
+    padding: 0 8px 0 6px;
+    gap: 8px;
+  }
+
+  .chat__actions {
+    gap: 0;
+  }
+
+  .btn.chat__action--optional {
+    display: none;
+  }
+
+  /* 被隐藏的那些操作并没有消失：统一收进「更多」菜单（见 components/action-menu.js） */
+  .chat__action-more {
+    display: inline-flex;
+  }
+
+  .chat__actions .btn--ghost {
+    width: 34px;
+    height: 34px;
+  }
+
+  .chat__custom {
+    max-width: 42vw;
+  }
+
+  .chat__scroll {
+    padding: 12px 10px 4px;
+  }
+
+  .msg__stack {
+    max-width: 86%;
+  }
+
+  .msg__avatar-slot {
+    width: 28px;
+  }
+
+  .chat__day {
+    margin: 14px 0 8px;
+  }
+
+  .chat__empty {
+    padding: var(--sp-5);
+  }
+
+  .chat__empty h2 {
+    font-size: var(--text-xl);
+  }
+
+  /* --- 输入区（dock 已占位，这里不再叠加 safe-area） --- */
+  .composer {
+    padding: 4px 8px 10px;
+  }
+
+  .composer__foot {
+    display: none;
+  }
+
+  .composer__box {
+    border-radius: 14px;
+  }
+
+  /* --- 设置页 --- */
+  .settings {
+    padding: 20px 12px 28px;
+  }
+
+  .settings__head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .settings__head h1 {
+    font-size: var(--text-2xl);
+  }
+
+  /* v75：分组导航与卡片在窄屏收紧，保证 320px 不横向溢出 */
+  .settings__nav {
+    gap: 5px;
+  }
+
+  .settings__nav-link {
+    padding: 6px 9px;
+  }
+
+  .settings__cards {
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  }
+
+  .settings__limit-controls {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .settings__limit-select {
+    flex: 1 1 132px;
+    min-width: 0;
+  }
+
+  /* --- 登录页 --- */
+  .auth {
+    height: 100dvh;
+  }
+
+  .auth__panel {
+    padding: 14px;
+  }
+
+  .auth__card {
+    padding: 18px;
+    border-radius: var(--r-lg);
+  }
+
+  /* --- Toast 落在头部下方，避开 dock 与输入区 --- */
+  .toasts {
+    top: calc(var(--header-h) + 8px + env(safe-area-inset-top, 0px));
+    left: 10px;
+    right: 10px;
+    align-items: stretch;
+  }
+
+  .toast {
+    max-width: none;
+  }
+}
+
+@media (max-width: 400px) {
+  .chat__peer-name {
+    font-size: var(--text-md);
+  }
+
+  .chat__peer-state {
+    font-size: var(--text-2xs);
+  }
+
+  .chat__peer-state .chat__custom {
+    display: none;
+  }
+
+  .msg__stack {
+    max-width: 90%;
+  }
+
+  .rail__btn {
+    max-width: 44px;
+  }
+}
+
+/* ==========================================================================
+   v28：手机底栏在 360–430px 上的密度修正（「6 个入口不再挤压」）
+
+   底栏在最坏情况下要放 7 个导航入口（会话 / 好友 / 动态 / 搜索 / 设置 / Bot / 管理）
+   加主题切换与「我的状态」共 9 个控件。360px 减去底部两块固定宽度后，每个导航入口
+   只剩 ~34px，图标几乎贴在一起；管理员账号还会把「我的状态」挤到屏幕边缘。
+
+   取舍（任务里给的三个方案，选了「把管理入口收进设置」+「收紧间距/缩小固定块」）：
+     1) 管理入口在 ≤430px **不占底栏**，但**没有消失，也没有更难找**：
+        设置页「平台管理」一行（views/settings.js，仅 admin/root 渲染）直达 /admin；
+     2) 余下 6 个入口等分剩余宽度 → 360px 下各 ~46px、320px 下各 ~40px，
+        远高于 WCAG 2.2 的 24×24 最小点击区，也不会出现横向滚动；
+     3) 主题与「我的状态」不再各占 44px+38px（缩到 40px / 34px），把宽度还给导航；
+     4) 桌面竖栏（≥641px）完全不受影响：这些规则只在 ≤430px 生效，
+        管理入口在桌面上仍然是竖栏里的一个图标。
+   ========================================================================== */
+@media (max-width: 430px) {
+  .rail {
+    padding: 0 4px env(safe-area-inset-bottom, 0px);
+  }
+
+  /* 管理入口收进设置页（settings.js 的「平台管理」一行）——只影响底栏这一格 */
+  .rail__nav .rail__btn--admin {
+    display: none;
+  }
+
+  .rail__nav {
+    gap: 0;
+  }
+
+  /* 去掉 44/52px 的上限，让 6 个入口真正等分（上限会把空白挤到一侧） */
+  .rail__btn {
+    max-width: none;
+    min-width: 32px;
+  }
+
+  .rail__bottom .rail__btn {
+    width: 40px;
+    min-width: 40px;
+    height: 40px;
+  }
+
+  .rail__me {
+    width: 34px;
+    margin-left: 0;
+  }
+
+  .rail__me .avatar--self {
+    width: 34px;
+    height: 34px;
+  }
+}
+
+/* ==========================================================================
+   矮屏 / 横屏兜底（v13 审计修复）
+
+   宽度 ≥641px 时图标栏是左侧**竖栏**，内部固定高度约 470px；而 .app 是
+   height:100dvh + overflow:hidden。横屏手机（844×390、667×375）或桌面小窗
+   （1024×500）里，底部「主题 / 我的状态」会被直接裁掉，且没有任何滚动通道。
+   这里两层处理：先压缩间距让内容尽量放得下，再给竖栏加纵向滚动兜底。
+   ========================================================================== */
+@media (min-width: 641px) {
+  .rail {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+  }
+
+  .rail::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media (min-width: 641px) and (max-height: 640px) {
+  .rail {
+    gap: 2px;
+    padding: var(--sp-2) 0 calc(var(--sp-2) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .rail__brand {
+    width: 38px;
+    height: 38px;
+    margin-bottom: 2px;
+  }
+
+  .rail__nav {
+    gap: 2px;
+  }
+
+  .rail__btn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .rail__bottom {
+    gap: var(--sp-2);
+  }
+}
+
+@media (min-width: 641px) and (max-height: 520px) {
+  .rail {
+    gap: 2px;
+    padding: 4px 0;
+  }
+
+  .rail__brand {
+    width: 32px;
+    height: 32px;
+  }
+
+  .rail__btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .rail__bottom {
+    gap: 4px;
+  }
+}
+
+/* =============================================================================
+   v78 手机端两级导航：会话列表页 → 会话页（参考手机端 QQ 布局）
+   v80 修订：这套「整页切换 + 隐藏底栏」只在**竖屏**生效；横屏恢复桌面三栏，
+   侧边图标栏与会话列表都不再隐藏（用户反馈：横屏进 /chat 不要隐藏侧边的，
+   只有竖屏才隐藏底部 dock）。横屏规则在本段末尾的 v80 段。
+
+   用户原话（v78）：「下面这一排太挤了，在会话里隐藏吧，打开栖鸟/chat进入会话列表，
+   然后在列表里选择会话进入，有进也要有退……横屏显示的话会话那边显示一个
+   栖鸟图标就行，参考一下手机端QQ布局」。
+   用户原话（v80）：「横屏进/chat等不要隐藏侧边的，就竖屏隐藏底部的」。
+
+   竖屏规则（只在 (max-width: 860px) and (orientation: portrait) 生效）：
+     - /chat（data-chat-page="list"）：会话列表栏当**整页**用，主区域隐藏；
+       ≤640 时底部 dock 保留（它就是 QQ 的底栏），列表给 dock 留出高度。
+     - /chat/<id>（data-chat-page="conversation"）：
+         ≤640 竖屏：底栏整条隐藏，聊天页吃满全屏，头部左上角是「返回会话列表」；
+         641–860 竖屏：隐藏会话列表栏，图标栏保留。
+   为什么不是「/chat 自动打开抽屉」：抽屉是覆盖层，盖住会话后返回语义不成立
+   （返回只是关掉遮罩，地址与页面都没变）。列表必须是地址 /chat 对应的一页。
+   ========================================================================== */
+@media (max-width: 860px) and (orientation: portrait) {
+  /* 列表页：两列（图标栏 + 列表），主区域让位 */
+  .app[data-chat-page="list"] {
+    grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  }
+
+  .app[data-chat-page="list"] .main-view {
+    display: none;
+  }
+
+  .app[data-chat-page="list"] .sidebar {
+    position: relative;
+    inset: auto;
+    width: auto;
+    max-width: none;
+    transform: none;
+    box-shadow: none;
+    border-right: 0;
+    z-index: auto;
+  }
+
+  /* 列表页不是覆盖层，没有「关闭」这个概念（QQ 的消息页右上角是 +，不是 X） */
+  .app[data-chat-page="list"] .btn.sidebar__close {
+    display: none;
+  }
+
+  /* 会话页：会话列表栏让位（≤860 时它本来是抽屉，矮横屏时它本来是第三栏） */
+  .app[data-chat-page="conversation"] {
+    grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  }
+
+  .app[data-chat-page="conversation"] .sidebar {
+    display: none;
+  }
+
+  /* 手机 / 平板会话页的退路：左上角返回箭头（桌面由默认规则隐藏） */
+  .btn.chat__menu {
+    display: grid;
+  }
+}
+
+@media (max-width: 640px) and (orientation: portrait) {
+  /* --- /chat：会话列表整页，底栏（dock）保留 --- */
+  .app[data-chat-page="list"] .sidebar {
+    /* v83：搜索框聚焦弹键盘时列表页也要跟着缩，不能比 .app 高出一截 */
+    height: calc(100dvh - var(--kb-inset, 0px));
+    /* dock 是 fixed 覆盖层：给列表底部留出和 dock 一样高的空白，
+       否则最后一条会话 / 底部「已连接」会被压在 dock 下面 */
+    padding-bottom: calc(var(--dock-h) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .app[data-chat-page="list"] .sidebar__foot {
+    /* dock 已经把 safe-area 算进去了，页脚不再叠一次 */
+    padding-bottom: var(--sp-3);
+  }
+
+  /* --- 会话页：底栏整条隐藏 + 输入区自己避让 home indicator --- */
+  .app[data-chat-page="conversation"] .rail {
+    display: none;
+  }
+
+  .app[data-chat-page="conversation"] .main-view {
+    height: 100%;
+    padding-bottom: 0;
+  }
+
+  .app[data-chat-page="conversation"] .composer {
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* =============================================================================
+   v80 横屏：保持侧边可见
+
+   用户原话：「横屏进/chat等不要隐藏侧边的，就竖屏隐藏底部的」。
+   所以 v78 的「整页列表 / 只留栖鸟图标」只在竖屏生效；横屏恢复桌面三栏：
+     - 641–860 的横屏：把 ≤860 的会话列表抽屉改回静态第三栏（图标栏保持原样）；
+     - ≤640 的横屏：底部 dock 还原成左侧图标栏，同样是三栏（窄屏把 sidebar 收窄）；
+     - >860 的横屏本来就是三栏，不需要额外规则。
+   横屏不再显示「返回会话列表」按钮：会话列表一直在左边，直接点即可。
+   ========================================================================== */
+
+@media (orientation: landscape) and (min-width: 641px) and (max-width: 860px) {
+  :root {
+    /* 641px 还要塞下三栏，列表栏不能再用 288px 的桌面宽度 */
+    --sidebar-w: clamp(220px, 32vw, 288px);
+  }
+
+  .app {
+    grid-template-columns: var(--rail-w) var(--sidebar-w) minmax(0, 1fr);
+  }
+
+  .sidebar {
+    position: relative;
+    inset: auto;
+    width: auto;
+    max-width: none;
+    transform: none;
+    box-shadow: none;
+    border-right: 1px solid var(--line);
+    z-index: var(--z-sidebar);
+  }
+
+  .app[data-drawer="open"] .sidebar {
+    transform: none;
+    box-shadow: none;
+  }
+
+  .app .scrim {
+    display: none;
+  }
+
+  .btn.sidebar__close {
+    display: none;
+  }
+}
+
+@media (orientation: landscape) and (max-width: 640px) {
+  :root {
+    --sidebar-w: clamp(180px, 32vw, 260px);
+  }
+
+  .app {
+    display: grid;
+    grid-template-columns: var(--rail-w) var(--sidebar-w) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    /* v83：横屏弹键盘时同样按 --kb-inset 缩（竖屏规则只在 portrait 生效，这里单独写） */
+    height: calc(100dvh - var(--kb-inset, 0px));
+    overflow: hidden;
+  }
+
+  /* 把 ≤640 的底部 dock 还原成左侧图标栏（横屏三栏，不隐藏侧边） */
+  .rail {
+    position: relative;
+    inset: auto;
+    z-index: var(--z-rail);
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 2px;
+    width: auto;
+    height: auto;
+    padding: var(--sp-2) 0 calc(var(--sp-2) + env(safe-area-inset-bottom, 0px));
+    background: var(--bg-soft);
+    border-top: 0;
+    border-right: 1px solid var(--line-soft);
+    box-shadow: none;
+    backdrop-filter: none;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .rail__brand {
+    display: grid;
+    width: 38px;
+    height: 38px;
+    margin-bottom: 2px;
+  }
+
+  .rail__spacer {
+    display: block;
+  }
+
+  .rail__nav {
+    flex: 0 1 auto;
+    flex-direction: column;
+    justify-content: flex-start;
+    gap: 2px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .rail__bottom {
+    flex: 0 0 auto;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-width: 0;
+  }
+
+  .rail__btn {
+    width: 38px;
+    min-width: 38px;
+    max-width: none;
+    height: 38px;
+    flex: 0 0 auto;
+    border-radius: var(--r-sm);
+  }
+
+  .rail__bottom .rail__btn {
+    width: 38px;
+    min-width: 38px;
+  }
+
+  .rail__me {
+    width: 38px;
+    margin-left: 0;
+  }
+
+  .rail__btn.is-active::before {
+    left: -18px;
+    top: 50%;
+    width: 3px;
+    height: 18px;
+    transform: translateY(-50%);
+  }
+
+  .rail__me .presence-badge {
+    box-shadow: 0 0 0 2.5px var(--bg-soft);
+  }
+
+  .sidebar {
+    position: relative;
+    inset: auto;
+    width: auto;
+    max-width: none;
+    transform: none;
+    box-shadow: none;
+    border-right: 1px solid var(--line);
+    z-index: var(--z-sidebar);
+  }
+
+  .app[data-drawer="open"] .sidebar {
+    transform: none;
+    box-shadow: none;
+  }
+
+  .app .scrim {
+    display: none;
+  }
+
+  .btn.sidebar__close {
+    display: none;
+  }
+
+  .main-view {
+    height: auto;
+    padding-bottom: 0;
+  }
+}
+
+/* 横屏不需要「返回会话列表」：会话列表一直在左边；竖屏才保留这个退路。 */
+@media (orientation: landscape) {
+  .btn.chat__menu {
+    display: none;
+  }
+}
+
+/* 竖屏手机：从会话里点进去的页面（用户主页 /user/:id、会话设置 /chat/:id/settings）
+   也不显示底部那一排 —— 它们和会话页一样是「沉浸页」，各自头部已有返回。
+   横屏不变：横屏本来就没有底部 dock，左侧图标栏保持原样。 */
+@media (max-width: 640px) and (orientation: portrait) {
+  .app[data-chat-page="detail"] .rail {
+    display: none;
+  }
+
+  .app[data-chat-page="detail"] .main-view {
+    height: 100%;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}

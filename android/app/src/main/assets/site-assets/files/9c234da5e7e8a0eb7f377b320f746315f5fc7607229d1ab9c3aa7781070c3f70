@@ -1,0 +1,1638 @@
+/**
+ * Token 红包：创建对话框 + 消息卡片 + 详情面板（v24）。
+ *
+ * 三条职责都收在这一个模块里，是因为它们共享同一套「红包快照」解析：
+ *   * `openRedPacketDialog({ peer, onCreated })` —— 输入区「红包」按钮打开的创建对话框；
+ *   * `renderRedPacketCard(message, { groupId, onUpdated })` —— 消息流里的卡片气泡；
+ *   * `openRedPacketDetails({ packetId, groupId })` —— 点卡片后从 GET 拉取的公开视图。
+ *
+ * 安全：
+ *   * 所有用户数据只通过 `el()` 的 text 属性（= textContent）进入 DOM，没有 innerHTML；
+ *   * 创建者的上游 `api_key` 只随 `POST /api/redpackets` 请求体发送一次：请求返回后立刻
+ *     清空输入框，不写 localStorage、不缓存、不进日志；
+ *   * 服务端返回的 Key 只有 `api_key_hint`（`••••last4`），卡片/详情照它显示。
+ *
+ * 消息卡片的数据来源是 `message.meta` 的快照（服务端投递时只带展示字段），
+ * 领取/撤销之后会就地更新 `message.meta` 并重绘，不需要重拉整列消息。
+ */
+
+import { humanError } from '../api.js';
+import { copyText, el, fmtFull } from '../dom.js';
+
+let redpacketStyleReady = false;
+function ensureRedpacketStyle() {
+  if (redpacketStyleReady) return;
+  redpacketStyleReady = true;
+  if (document.querySelector('link[href$="/redpacket.css"], link[href*="/redpacket.css?"]')) return;
+  document.head.append(el('link', { rel: 'stylesheet', href: '/assets/css/redpacket.css' }));
+}
+ensureRedpacketStyle();
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+import { store } from '../store.js';
+import { memberName, sortMembers } from '../groups.js';
+import { refreshGroupMembers, sendEnvelope } from '../actions.js';
+import {
+  cancelRedPacket,
+  claimRedPacket,
+  createRedPacket,
+  getRedPacket,
+  redPacketUrl,
+} from '../redpackets-api.js';
+import { openConfirmDialog, openDialog } from './dialog.js';
+
+/* ------------------------------- 硬限制（与后端一致） ------------------------------- */
+
+const TOTAL_TOKENS_MAX = 1_000_000_000;
+const COUNT_MAX = 100;
+const HOURS_MIN = 1;
+const HOURS_MAX = 24;
+const NOTE_MAX = 60;
+const MODEL_SCOPE_MAX = 50;
+const MODEL_ENTRY_MAX_CHARS = 120;
+const DEFAULT_HOURS = 24;
+/** 浏览器直连上游拉模型列表的超时：10 秒拿不到就当「上游不允许直连 / 地址不可达」 */
+const CLIENT_MODELS_TIMEOUT_MS = 10_000;
+/** HTTP 非 2xx 时，提示里最多带多少字的响应片段（整页 HTML 错误页不能直接糊到界面上） */
+const CLIENT_MODELS_SNIPPET_MAX = 200;
+
+/** 红包状态文案（服务端状态是 open / done / expired / cancelled） */
+const STATUS_TEXT = { open: '进行中', done: '已领完', expired: '已过期', cancelled: '已撤销' };
+const GRANT_STATUS_TEXT = {
+  active: '可用',
+  exhausted: '已用完',
+  expired: '已过期',
+  revoked: '已撤销',
+};
+
+/* --------------------------------- 小工具 --------------------------------- */
+
+function intOf(value, fallback = 0) {
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : fallback;
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
+  }
+  return fallback;
+}
+
+/** Token 数量的紧凑写法：12345 -> 1.2 万（卡片与页面上都用它，避免一串数字挤爆行宽） */
+export function formatTokens(value) {
+  const n = Math.max(0, intOf(value));
+  // 只去掉小数末尾的 0（整数部分末尾的 0 必须保留：10 万不能变成 1 万）
+  const trimZeros = (text) => (text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text);
+  if (n >= 100_000_000) {
+    const fixed = n % 100_000_000 === 0 ? 0 : 2;
+    return `${trimZeros((n / 100_000_000).toFixed(fixed))} 亿`;
+  }
+  if (n >= 10_000) {
+    const fixed = n % 10_000 === 0 ? 0 : 1;
+    return `${trimZeros((n / 10_000).toFixed(fixed))} 万`;
+  }
+  return n.toLocaleString('zh-CN');
+}
+
+function metaOf(message) {
+  return message && typeof message.meta === 'object' && message.meta ? message.meta : {};
+}
+
+/**
+ * 把 message.meta 洗成卡片能直接用的快照（缺字段一律降级，不抛错）。
+ * @param {object} message
+ */
+function snapshotOf(message) {
+  const meta = metaOf(message);
+  const count = Math.max(0, intOf(meta.count));
+  const remaining = Math.max(0, intOf(meta.remaining, count));
+  const claimed = Math.max(0, intOf(meta.claimed, Math.max(0, count - remaining)));
+  const status = Object.prototype.hasOwnProperty.call(STATUS_TEXT, meta.status) ? meta.status : '';
+  /**
+   * 「我领过」有三个来源，优先级从高到低：
+   *   meta.my_claim（本地领取后写入 / 服务端视图）→ meta.claimed_by_me（其它端的简写）→ 无。
+   * claimed_by_me 允许是金额或 `{ amount }`；纯 true 时只知道「领过」但不知道数额。
+   */
+  let myClaim = meta.my_claim && typeof meta.my_claim === 'object' ? meta.my_claim : null;
+  if (!myClaim && meta.claimed_by_me) {
+    if (typeof meta.claimed_by_me === 'object') myClaim = { ...meta.claimed_by_me };
+    else if (meta.claimed_by_me === true) myClaim = { amount: 0 };
+    else if (Number.isFinite(Number(meta.claimed_by_me))) {
+      myClaim = { amount: Math.max(0, intOf(meta.claimed_by_me)) };
+    }
+  }
+  return {
+    packetId:
+      typeof message?.body === 'string' && message.body
+        ? message.body
+        : typeof meta.packet_id === 'string'
+          ? meta.packet_id
+          : '',
+    kind: meta.kind === 'normal' ? 'normal' : 'lucky',
+    scope:
+      meta.scope === 'group' || meta.scope === 'private' || meta.scope === 'external' ? meta.scope : '',
+    totalTokens: Math.max(0, intOf(meta.total_tokens)),
+    count,
+    remaining,
+    claimed,
+    remainingTokens: Math.max(0, intOf(meta.remaining_tokens)),
+    note: typeof meta.note === 'string' ? meta.note : '',
+    expiresAt: Math.max(0, intOf(meta.expires_at)),
+    targets: Array.isArray(meta.targets) ? meta.targets.filter((id) => typeof id === 'string' && id) : [],
+    status,
+    myClaim: meta.my_claim && typeof meta.my_claim === 'object' ? meta.my_claim : null,
+  };
+}
+
+/** 派生状态：数据库只存 open/cancelled，过期与领完按快照推导（与后端同构） */
+function statusOf(snap) {
+  if (snap.status) return snap.status;
+  if (snap.count > 0 && snap.claimed >= snap.count) return 'done';
+  if (snap.expiresAt > 0 && snap.expiresAt <= Date.now()) return 'expired';
+  return 'open';
+}
+
+/** 把服务端 packet 视图合并回 message.meta（只覆盖展示字段，不动别的 meta） */
+function applyPacketToMeta(message, packet) {
+  if (!message || !packet || typeof packet !== 'object') return;
+  const meta = { ...metaOf(message) };
+  if (Number.isFinite(Number(packet.total_tokens))) meta.total_tokens = Number(packet.total_tokens);
+  if (Number.isFinite(Number(packet.count))) meta.count = Number(packet.count);
+  if (Number.isFinite(Number(packet.claimed))) meta.claimed = Number(packet.claimed);
+  if (Number.isFinite(Number(packet.remaining))) meta.remaining = Number(packet.remaining);
+  if (Number.isFinite(Number(packet.claimed_tokens))) meta.claimed_tokens = Number(packet.claimed_tokens);
+  if (Number.isFinite(Number(packet.remaining_tokens))) {
+    meta.remaining_tokens = Number(packet.remaining_tokens);
+  }
+  if (Number.isFinite(Number(packet.expires_at))) meta.expires_at = Number(packet.expires_at);
+  if (packet.kind === 'normal' || packet.kind === 'lucky') meta.kind = packet.kind;
+  if (typeof packet.status === 'string' && STATUS_TEXT[packet.status]) meta.status = packet.status;
+  if (typeof packet.note === 'string') meta.note = packet.note;
+  if (Array.isArray(packet.targets)) meta.targets = [...packet.targets];
+  if (packet.my_claim && typeof packet.my_claim === 'object') meta.my_claim = { ...packet.my_claim };
+  message.meta = meta;
+}
+
+function selfId() {
+  return String(store.state.session?.user?.id ?? '');
+}
+
+/* ------------------------------- 消息卡片 ------------------------------- */
+
+/**
+ * 渲染红包卡片（消息流调用）。
+ *
+ * 卡片自己管理「领取 / 撤销」的忙碌态与本地 meta 更新：点「领取」成功后只重绘这张卡，
+ * 不触发整列消息重建（历史滚动位置不会跳动）。
+ *
+ * @param {object} message 消息流里的消息对象（store 数组里的同一引用）
+ * @param {{ groupId?: string, onUpdated?: (message: object) => void }} [options]
+ * @returns {HTMLElement}
+ */
+export function renderRedPacketCard(message, options = {}) {
+  const groupId =
+    typeof options.groupId === 'string' && options.groupId.length > 0 ? options.groupId : undefined;
+  const root = el('div', { class: 'msg__redpacket', tabindex: '0', role: 'button' });
+  let busy = false;
+  let errorText = '';
+
+  function isMine() {
+    const self = selfId();
+    return message?.direction === 'out' || (self !== '' && String(message?.from ?? '') === self);
+  }
+
+  function canClaim(snap, status) {
+    if (isMine() || status !== 'open' || snap.myClaim) return false;
+    if (snap.targets.length === 0) return true;
+    // 专属红包：名单里没有我就不给按钮（服务端也会 403，这里只是少一次无效点击）
+    const self = selfId();
+    return self !== '' && snap.targets.includes(self);
+  }
+
+  function openDetails() {
+    const snap = snapshotOf(message);
+    if (!snap.packetId) {
+      toast('这个红包缺少 id，无法查看详情', { tone: 'warn' });
+      return;
+    }
+    openRedPacketDetails({ packetId: snap.packetId, groupId });
+  }
+
+  async function doClaim(event) {
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+    if (busy) return;
+    const snap = snapshotOf(message);
+    if (!snap.packetId) {
+      toast('这个红包缺少 id，无法领取', { tone: 'warn' });
+      return;
+    }
+    busy = true;
+    errorText = '';
+    paint();
+    try {
+      const result = await claimRedPacket(snap.packetId, { groupId });
+      const claim = result?.claim && typeof result.claim === 'object' ? result.claim : {};
+      const amount = Math.max(0, intOf(claim.amount));
+      applyPacketToMeta(message, result?.packet);
+      const meta = metaOf(message);
+      message.meta = {
+        ...meta,
+        my_claim: {
+          amount,
+          index: intOf(claim.index),
+          created_at: Date.now(),
+          grant_status: result?.grant?.status ?? 'active',
+          grant_expires_at: Math.max(0, intOf(result?.grant?.expires_at)),
+          model_scope: Array.isArray(result?.grant?.model_scope) ? result.grant.model_scope : [],
+        },
+      };
+      toast(`已领取 ${formatTokens(amount)} token`, { tone: 'ok', title: '领取成功' });
+      options.onUpdated?.(message);
+    } catch (err) {
+      // 409 = 已经领过 / 已被领完；humanError 给的是「状态已变化，请刷新后重试」
+      errorText = humanError(err);
+      toast(errorText, { tone: 'danger', title: '领取失败' });
+    } finally {
+      busy = false;
+      paint();
+    }
+  }
+
+  function doCancel(event) {
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+    const snap = snapshotOf(message);
+    if (!snap.packetId) return;
+    openConfirmDialog({
+      title: '撤销这个红包',
+      desc: '未领完的份额会立即作废，已经领走的授权不受影响。撤销后不能恢复。',
+      confirmText: '撤销',
+      onConfirm: async () => {
+        try {
+          const result = await cancelRedPacket(snap.packetId);
+          if (result?.packet) applyPacketToMeta(message, result.packet);
+          else message.meta = { ...metaOf(message), status: 'cancelled' };
+          toast('红包已撤销', { tone: 'ok' });
+          paint();
+          options.onUpdated?.(message);
+        } catch (err) {
+          // 交给 openDialog 内联回显（本地中文 Error 会原样显示）
+          throw new Error(humanError(err));
+        }
+      },
+    });
+  }
+
+  function paint() {
+    const snap = snapshotOf(message);
+    const status = statusOf(snap);
+    const mine = isMine();
+    const claimable = canClaim(snap, status);
+    const exclusiveForOthers =
+      snap.targets.length > 0 && !mine && !snap.myClaim && !claimable && status === 'open';
+
+    root.className = `msg__redpacket${busy ? ' is-busy' : ''}`;
+    root.dataset.status = status;
+    root.dataset.kind = snap.kind;
+    root.dataset.mine = mine ? 'true' : 'false';
+    root.setAttribute(
+      'aria-label',
+      `Token 红包（${snap.kind === 'lucky' ? '拼手气' : '普通'}）${snap.note ? `：${snap.note}` : ''}`,
+    );
+    root.replaceChildren();
+
+    root.append(
+      el(
+        'div',
+        { class: 'msg__redpacket-head' },
+        el('span', { class: 'msg__redpacket-mark' }, icon('sparkles', { size: 14 })),
+        el('span', { class: 'msg__redpacket-title', text: 'Token 红包' }),
+        el('span', {
+          class: 'msg__redpacket-tag',
+          text: snap.kind === 'lucky' ? '拼手气' : '普通',
+        }),
+        snap.targets.length > 0
+          ? el('span', { class: 'msg__redpacket-tag msg__redpacket-tag--exclusive', text: '专属' })
+          : null,
+      ),
+    );
+
+    if (snap.note) root.append(el('p', { class: 'msg__redpacket-note', text: snap.note }));
+
+    const facts = [];
+    facts.push(`${formatTokens(snap.totalTokens)} token`);
+    facts.push(`${snap.count} 份`);
+    facts.push(`剩 ${snap.remaining} 份`);
+    root.append(el('p', { class: 'msg__redpacket-facts', text: facts.join(' · ') }));
+
+    const deadline = snap.expiresAt > 0 ? `截止 ${fmtFull(snap.expiresAt)}` : '';
+    root.append(
+      el(
+        'p',
+        { class: 'msg__redpacket-deadline', text: [STATUS_TEXT[status], deadline].filter(Boolean).join(' · ') },
+      ),
+    );
+
+    const foot = el('div', { class: 'msg__redpacket-foot' });
+    if (mine) {
+      foot.append(
+        el('span', { class: 'msg__redpacket-owner', text: '我发出的' }),
+        el('span', { class: 'msg__redpacket-claimcount', text: `${snap.claimed}/${snap.count} 已领` }),
+        status === 'open'
+          ? el(
+              'button',
+              {
+                type: 'button',
+                class: 'msg__redpacket-btn msg__redpacket-btn--ghost',
+                title: '撤销未领完的份额',
+                onClick: doCancel,
+              },
+              '撤销',
+            )
+          : null,
+      );
+    } else if (snap.myClaim) {
+      const amount = Math.max(0, intOf(snap.myClaim.amount));
+      foot.append(
+        el('span', {
+          class: 'msg__redpacket-claimed',
+          text: amount > 0 ? `已领取 ${formatTokens(amount)} token` : '已领取',
+        }),
+      );
+    } else if (claimable) {
+      foot.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'msg__redpacket-btn',
+            disabled: busy,
+            onClick: doClaim,
+          },
+          busy ? '领取中…' : '领取',
+        ),
+      );
+    } else {
+      const label = exclusiveForOthers
+        ? '仅限指定成员'
+        : status === 'done'
+          ? '已领完'
+          : status === 'expired'
+            ? '已过期'
+            : status === 'cancelled'
+              ? '已撤销'
+              : '暂不可领';
+      foot.append(el('span', { class: 'msg__redpacket-muted', text: label }));
+    }
+    root.append(foot);
+
+    if (errorText) root.append(el('p', { class: 'msg__redpacket-error', text: errorText }));
+  }
+
+  root.addEventListener('click', (event) => {
+    // 卡片内部的按钮（领取 / 撤销）自己 stopPropagation；其余区域点开详情
+    if (event.target instanceof Element && event.target.closest('button')) return;
+    openDetails();
+  });
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    if (event.target instanceof Element && event.target.closest('button')) return;
+    event.preventDefault();
+    openDetails();
+  });
+
+  paint();
+  return root;
+}
+
+/* ------------------------------- 详情面板 ------------------------------- */
+
+function detailRow(label, value) {
+  return el(
+    'div',
+    { class: 'red-detail__row' },
+    el('span', { class: 'red-detail__label', text: label }),
+    el('span', { class: 'red-detail__value', text: value }),
+  );
+}
+
+function fillDetail(box, packet, groupId, reload) {
+  box.replaceChildren();
+  if (!packet || typeof packet !== 'object') {
+    box.append(el('p', { class: 'dialog__hint', text: '这个红包不存在或已经被清理。' }));
+    return;
+  }
+
+  const id = String(packet.id ?? '');
+  const kind = packet.kind === 'normal' ? '普通' : '拼手气';
+  const status = STATUS_TEXT[packet.status] ?? '进行中';
+  const mine = packet.mine === true;
+
+  box.append(
+    el(
+      'div',
+      { class: 'red-detail__head' },
+      el('span', { class: 'red-detail__mark' }, icon('sparkles', { size: 16 })),
+      el('span', { text: `${kind}红包 · ${status}` }),
+      packet.exclusive ? el('span', { class: 'badge badge--accent', text: '专属' }) : null,
+    ),
+  );
+  if (packet.note) box.append(el('p', { class: 'red-detail__note', text: packet.note }));
+
+  const grid = el(
+    'div',
+    { class: 'red-detail__grid' },
+    detailRow('总额', `${formatTokens(packet.total_tokens)} token`),
+    detailRow('份数', `${intOf(packet.count)} 份`),
+    detailRow(
+      '已领',
+      `${intOf(packet.claimed)} 份 · ${formatTokens(packet.claimed_tokens)} token`,
+    ),
+    detailRow(
+      '剩余',
+      `${intOf(packet.remaining)} 份 · ${formatTokens(packet.remaining_tokens)} token`,
+    ),
+    detailRow('领取截止', packet.expires_at ? fmtFull(packet.expires_at) : '—'),
+    detailRow('授权有效', `${intOf(packet.grant_hours, DEFAULT_HOURS)} 小时`),
+    detailRow('上游协议', packet.protocol === 'anthropic' ? 'Anthropic Messages' : 'OpenAI 兼容'),
+    detailRow(
+      '可用模型',
+      Array.isArray(packet.model_scope) && packet.model_scope.length > 0
+        ? packet.model_scope.join('、')
+        : '不限',
+    ),
+    packet.exclusive ? detailRow('专属领取人', `${(packet.targets ?? []).length} 人`) : null,
+  );
+  box.append(grid);
+
+  if (packet.my_claim) {
+    box.append(
+      el('p', {
+        class: 'dialog__status',
+        text: `你已领取 ${formatTokens(packet.my_claim.amount)} token（第 ${intOf(packet.my_claim.index)} 份）${
+          packet.my_claim.grant_status ? ` · ${GRANT_STATUS_TEXT[packet.my_claim.grant_status] ?? ''}` : ''
+        }`,
+      }),
+    );
+  }
+
+  // 领取链接（外链红包的核心；站内红包也给出来方便转发）
+  const link = id ? redPacketUrl(id) : '';
+  if (link) {
+    const linkInput = el('input', {
+      class: 'input input--mono',
+      type: 'text',
+      readOnly: true,
+      'aria-label': '领取链接',
+    });
+    linkInput.value = link;
+    box.append(
+      el(
+        'div',
+        { class: 'field' },
+        el('span', { class: 'field__label', text: '领取链接' }),
+        el(
+          'div',
+          { class: 'red-copy-row' },
+          linkInput,
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--sm',
+              onClick: async () => {
+                const ok = await copyText(link);
+                toast(ok ? '领取链接已复制' : '复制失败，请手动选择链接', {
+                  tone: ok ? 'ok' : 'danger',
+                });
+              },
+            },
+            icon('copy', { size: 14 }),
+            '复制',
+          ),
+        ),
+      ),
+    );
+  }
+
+  if (mine) {
+    box.append(
+      el(
+        'div',
+        { class: 'red-detail__grid red-detail__grid--secret' },
+        detailRow('上游地址', String(packet.api_base_url ?? '—')),
+        detailRow('上游 Key', String(packet.api_key_hint ?? '—')),
+      ),
+    );
+
+    const claims = Array.isArray(packet.claims) ? packet.claims : [];
+    const claimBox = el('div', { class: 'red-detail__claims' });
+    claimBox.append(
+      el('div', { class: 'red-detail__claims-title', text: `领取明细（${claims.length}）` }),
+    );
+    if (claims.length === 0) {
+      claimBox.append(el('p', { class: 'dialog__hint', text: '还没有人领取。' }));
+    } else {
+      for (const claim of claims.slice(0, 30)) {
+        claimBox.append(
+          el(
+            'div',
+            { class: 'red-detail__claim' },
+            el('span', { class: 'red-detail__claim-index', text: `#${intOf(claim.index)}` }),
+            el('span', {
+              class: 'red-detail__claim-name',
+              text: String(claim.claimer_name || claim.claimer_id || '成员'),
+            }),
+            el('span', {
+              class: 'red-detail__claim-amount',
+              text: `${formatTokens(claim.amount)} token`,
+            }),
+            el('span', {
+              class: 'red-detail__claim-status',
+              text: GRANT_STATUS_TEXT[claim.grant_status] ?? '',
+            }),
+          ),
+        );
+      }
+      if (claims.length > 30) {
+        claimBox.append(el('p', { class: 'dialog__hint', text: `只显示前 30 条（共 ${claims.length} 条）。` }));
+      }
+    }
+    box.append(claimBox);
+    return;
+  }
+
+  if (packet.status === 'open' && !packet.my_claim) {
+    const claimBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--primary btn--block' },
+      '领取红包',
+    );
+    claimBtn.addEventListener('click', async () => {
+      claimBtn.disabled = true;
+      claimBtn.textContent = '领取中…';
+      try {
+        const result = await claimRedPacket(id, { groupId });
+        toast(`已领取 ${formatTokens(result?.claim?.amount)} token`, {
+          tone: 'ok',
+          title: '领取成功',
+        });
+        await reload();
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '领取失败' });
+        claimBtn.disabled = false;
+        claimBtn.textContent = '领取红包';
+      }
+    });
+    box.append(claimBtn);
+  }
+}
+
+/**
+ * 打开红包详情（点消息卡片 / 外部调用）。
+ * 每次打开都从 GET 拉一次公开视图，避免拿一个已经过期的本地快照糊弄人。
+ *
+ * @param {{ packetId?: string, groupId?: string }} [options]
+ */
+export function openRedPacketDetails({ packetId, groupId } = {}) {
+  const id = String(packetId ?? '');
+  const box = el('div', { class: 'red-detail' }, el('p', { class: 'dialog__hint', text: '正在读取红包…' }));
+  openDialog({ title: 'Token 红包', body: box, confirmText: '关闭' });
+
+  if (!id) {
+    box.replaceChildren(el('p', { class: 'dialog__hint', text: '这个红包缺少 id，无法查看详情。' }));
+    return;
+  }
+
+  const load = async () => {
+    try {
+      const data = await getRedPacket(id);
+      fillDetail(box, data?.packet ?? null, groupId, load);
+    } catch (err) {
+      box.replaceChildren(el('p', { class: 'dialog__hint', text: humanError(err) }));
+    }
+  };
+  void load();
+}
+
+/* --------------------- 可用模型：浏览器直连上游拉取（v27） ---------------------
+ *
+ * 「可用模型」要能一键拉列表，但**不能走本站服务端**：
+ *   * 上游地址与 Key 是发红包的人自己的凭据，本站没有理由经手一次多余的模型列表查询；
+ *   * Key 只从输入框读一次、只在这一次 fetch 的请求头里用掉，不写 localStorage、不进日志；
+ *   * 浏览器被 CORS 拦住时明确提示「请手动填写模型名」，**绝不**静默改发本站接口兜底。
+ *
+ * 拼地址的规则照抄 src/llm/client.ts 的 `joinUrl`（服务端 /models 用的是同一套），
+ * 只是这里由浏览器直接打到用户填写的上游。
+ */
+
+/**
+ * 拼「模型列表」地址。
+ *   1) base 末尾多余的 / 去掉；
+ *   2) base 已经是 .../v1 时，Anthropic 不再拼成 /v1/v1/models；
+ *   3) 用户把完整地址（.../v1/models）粘进来时也不再重复拼一遍。
+ *
+ * @param {string} baseUrl
+ * @param {'openai'|'anthropic'} protocol
+ */
+function modelsUrlOf(baseUrl, protocol) {
+  const trimmed = String(baseUrl ?? '').trim().replace(/\/+$/, '');
+  const pathname = protocol === 'anthropic' ? '/v1/models' : '/models';
+  if (trimmed.endsWith(pathname)) return trimmed;
+  if (trimmed.endsWith('/v1') && pathname.startsWith('/v1/')) {
+    return `${trimmed}${pathname.slice('/v1'.length)}`;
+  }
+  return `${trimmed}${pathname}`;
+}
+
+/**
+ * 把一次模型列表请求的异常翻成能直接展示的中文。
+ * @param {unknown} err
+ * @param {boolean} [nonJson] 是否发生在解析响应体阶段
+ */
+function modelsRequestError(err, nonJson = false) {
+  if (err instanceof Error && err.name === 'AbortError') {
+    return new Error('拉取模型列表超时（10 秒），上游可能不允许浏览器直连，请手动填写模型名');
+  }
+  // 跨域被拦 / 断网 / DNS 失败：浏览器统一报 TypeError: Failed to fetch
+  if (err instanceof TypeError) {
+    return new Error('上游不允许浏览器直连（CORS），请手动填写模型名');
+  }
+  if (nonJson) return new Error('上游返回的不是 JSON，无法解析模型列表，请手动填写模型名');
+  return new Error('拉取模型列表失败，请检查上游地址与网络后重试');
+}
+
+/** 只读前 N 个字符的错误响应体：上游返回整页错误页时，既不撑爆内存也不糊满提示 */
+async function readModelsSnippet(res, maxChars = CLIENT_MODELS_SNIPPET_MAX) {
+  try {
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const text = await res.text();
+      return text.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let out = '';
+    try {
+      while (out.length < maxChars) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+    } finally {
+      // 读到够用的片段就主动取消，剩下的字节不再下载
+      try {
+        await reader.cancel();
+      } catch {
+        /* 取消失败无所谓：片段已经够提示用了 */
+      }
+    }
+    return out.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 从上游响应里挑出模型 id：兼容 `{ data: [{ id }] }` / `{ models: [{ id }] }` / `{ data: ['id'] }`。
+ * 去重后按「数字感知」的字典序排序，勾选列表看起来才稳定。
+ */
+function normalizeModelIds(data) {
+  const rec = data && typeof data === 'object' ? data : {};
+  const list = Array.isArray(rec.data) ? rec.data : Array.isArray(rec.models) ? rec.models : [];
+  const ids = new Set();
+  for (const item of list) {
+    const raw = typeof item === 'string' ? item : item && typeof item === 'object' ? item.id ?? item.name : '';
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (!id) continue;
+    // 含空白或逗号的名字没法在「逗号拼接」的输入框里原样表达，跳过（注释说明即可，不打扰用户）
+    if (/[\s,，]/.test(id)) continue;
+    if (Array.from(id).length > MODEL_ENTRY_MAX_CHARS) continue;
+    ids.add(id);
+  }
+  return [...ids].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+}
+
+/**
+ * 浏览器直连用户填写的上游拉模型列表。
+ *
+ * 安全边界（改这里之前先读一遍）：
+ *   * `apiKey` 只作为本次请求头使用：不写 localStorage / sessionStorage、不 console.log、
+ *     更不会经由本站任何接口转发；
+ *   * 失败一律抛中文错误，由调用方提示「手动填写模型名」，**没有服务端兜底分支**。
+ *
+ * @param {{ baseUrl: string, apiKey: string, protocol: 'openai'|'anthropic' }} params
+ * @returns {Promise<string[]>} 模型 id 列表（已去重排序）
+ */
+async function clientFetchModels({ baseUrl, apiKey, protocol }) {
+  const url = modelsUrlOf(baseUrl, protocol);
+  try {
+    // 只做一次合法性校验，避免把畸形地址交给 fetch（它会报一句英文 TypeError，没法给用户看）
+    void new URL(url);
+  } catch {
+    throw new Error('上游 API 地址不是合法网址，请检查后重试');
+  }
+
+  const headers =
+    protocol === 'anthropic'
+      ? { Accept: 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+      : { Accept: 'application/json', Authorization: `Bearer ${apiKey}` };
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), CLIENT_MODELS_TIMEOUT_MS);
+  try {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+        // 直连上游：不带本站 cookie，也不让浏览器缓存模型列表
+        credentials: 'omit',
+        cache: 'no-store',
+      });
+    } catch (err) {
+      throw modelsRequestError(err);
+    }
+
+    if (!res.ok) {
+      const snippet = await readModelsSnippet(res);
+      const statusText = String(res.statusText ?? '').trim();
+      const prefix = `上游返回 HTTP ${res.status}${statusText ? ` ${statusText}` : ''}`;
+      throw new Error(
+        snippet ? `${prefix}：${snippet}` : `${prefix}，请确认地址、Key 与协议是否正确`,
+      );
+    }
+
+    let data;
+    try {
+      data = await res.json();
+    } catch (err) {
+      throw modelsRequestError(err, true);
+    }
+    return normalizeModelIds(data);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/** 把「可用模型」输入框拆成去重列表（换行 / 空格 / 中英文逗号都算分隔符） */
+function modelEntriesOf(text) {
+  return [
+    ...new Set(
+      String(text ?? '')
+        .split(/[\s,，]+/)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/* ------------------------------- 创建对话框 ------------------------------- */
+
+/**
+ * 创建入口（输入区「红包」按钮调用）。
+ *
+ * @param {{
+ *   peer?: { id: string, kind?: string, name?: string, members?: object[] } | null,
+ *   onCreated?: (packet: object) => void,
+ * }} options
+ */
+export function openRedPacketDialog({ peer, onCreated } = {}) {
+  if (!peer || typeof peer.id !== 'string' || !peer.id) {
+    toast('先选择一个会话再发红包', { tone: 'warn' });
+    return;
+  }
+
+  const peerId = peer.id;
+  // 会话键（群 = group:<群号>）只用于本地 map / 本地消息；服务端接口仍用裸号码 peerId
+  const convKey = peer.ck ?? peer.id;
+  const isGroup = peer.kind === 'group';
+  const self = selfId();
+
+  /* ------------------------------- 表单控件 ------------------------------- */
+
+  const scopeSelect = el(
+    'select',
+    { class: 'input', 'aria-label': '红包适用范围' },
+    el('option', {
+      value: isGroup ? 'group' : 'private',
+      text: `${isGroup ? '群聊' : '私聊'} · ${peer.name || peerId}`,
+    }),
+    el('option', { value: 'external', text: '外链（生成链接，任何人登录后可领）' }),
+  );
+
+  const kindSelect = el(
+    'select',
+    { class: 'input', 'aria-label': '红包类型' },
+    el('option', { value: 'lucky', text: '拼手气红包（金额随机）' }),
+    el('option', { value: 'normal', text: '普通红包（每份均分）' }),
+  );
+
+  const totalInput = el('input', {
+    class: 'input input--mono',
+    type: 'number',
+    inputmode: 'numeric',
+    min: 1,
+    max: TOTAL_TOKENS_MAX,
+    step: 1,
+    placeholder: '例如 100000',
+    'aria-label': '总 Token 数',
+  });
+
+  const countInput = el('input', {
+    class: 'input input--mono',
+    type: 'number',
+    inputmode: 'numeric',
+    min: 1,
+    max: COUNT_MAX,
+    step: 1,
+    value: 1,
+    'aria-label': '份数',
+  });
+
+  const countHint = el('span', { class: 'dialog__hint' });
+
+  const claimHoursInput = el('input', {
+    class: 'input input--mono',
+    type: 'number',
+    inputmode: 'numeric',
+    min: HOURS_MIN,
+    max: HOURS_MAX,
+    step: 1,
+    value: DEFAULT_HOURS,
+    'aria-label': '领取截止小时数',
+  });
+
+  const grantHoursInput = el('input', {
+    class: 'input input--mono',
+    type: 'number',
+    inputmode: 'numeric',
+    min: HOURS_MIN,
+    max: HOURS_MAX,
+    step: 1,
+    value: DEFAULT_HOURS,
+    'aria-label': '授权有效小时数',
+  });
+
+  const noteInput = el('input', {
+    class: 'input',
+    type: 'text',
+    maxlength: NOTE_MAX,
+    placeholder: '一句祝福（可选，≤60 字）',
+    'aria-label': '红包备注',
+    autocomplete: 'off',
+  });
+
+  const baseInput = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: 'https://api.openai.com/v1',
+    'aria-label': '上游 API 地址',
+  });
+
+  const keyInput = el('input', {
+    class: 'input input--mono',
+    type: 'password',
+    spellcheck: false,
+    autocomplete: 'new-password',
+    placeholder: 'sk-…（只发送一次，服务端加密保存）',
+    'aria-label': '上游 API Key',
+  });
+
+  const protocolSelect = el(
+    'select',
+    { class: 'input', 'aria-label': '上游协议' },
+    el('option', { value: 'openai', text: 'OpenAI 兼容（/chat/completions）' }),
+    el('option', { value: 'anthropic', text: 'Anthropic（/v1/messages）' }),
+  );
+
+  const modelInput = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: 'gpt-4o-mini, claude-*（留空 = 不限）',
+    'aria-label': '可用模型范围',
+  });
+
+  /* --------------------- 可用模型范围：拉取 + 勾选（客户端直连） --------------------- */
+
+  /** 本次拉到的模型 id（只在对话框内存里，不落任何存储） */
+  let models = [];
+  /** 当前勾选的模型 id */
+  let modelsPicked = new Set();
+  let modelsBusy = false;
+
+  const modelsFilter = el('input', {
+    class: 'input red-models__filter',
+    type: 'search',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '过滤模型名…',
+    'aria-label': '过滤模型名',
+  });
+  // 过滤框也在对话框的 <form> 里：不拦回车就会直接触发「发红包」
+  modelsFilter.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') event.preventDefault();
+  });
+  modelsFilter.addEventListener('input', () => paintModels());
+
+  const modelsList = el('div', {
+    class: 'red-models__list',
+    role: 'group',
+    'aria-label': '上游模型列表',
+  });
+  const modelsCount = el('span', {
+    class: 'red-models__count',
+    role: 'status',
+    'aria-live': 'polite',
+  });
+  const modelsAllBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+      'aria-label': '全选当前筛选出的模型',
+      onClick: () => selectVisibleModels(),
+    },
+    '全选',
+  );
+  const modelsClearBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+      'aria-label': '清空已勾选的模型',
+      onClick: () => {
+        modelsPicked.clear();
+        paintModels();
+        setModelsHint('', '');
+      },
+    },
+    '清空',
+  );
+  const modelsApplyBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm btn--primary',
+      'aria-label': '把勾选的模型填入可用模型',
+      onClick: () => applyPickedModels(),
+    },
+    '使用选中（0）',
+  );
+
+  const modelsPanel = el(
+    'div',
+    { class: 'red-models__panel', id: 'red-models-panel', hidden: true },
+    el(
+      'div',
+      { class: 'red-models__bar' },
+      modelsFilter,
+      el('div', { class: 'red-models__bar-actions' }, modelsAllBtn, modelsClearBtn),
+    ),
+    modelsList,
+    el('div', { class: 'red-models__foot' }, modelsCount, modelsApplyBtn),
+  );
+
+  const modelsHint = el('p', {
+    class: 'dialog__hint red-models__hint',
+    role: 'status',
+    'aria-live': 'polite',
+    hidden: true,
+  });
+
+  const fetchModelsIcon = el('span', { class: 'red-models__icon' }, icon('refresh-cw', { size: 13 }));
+  const fetchModelsLabel = el('span', { text: '拉取模型列表' });
+  const fetchModelsBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm red-models__fetch',
+      'aria-label': '从上游拉取模型列表（浏览器直连，不经过本站）',
+      'aria-controls': 'red-models-panel',
+      'aria-expanded': 'false',
+      onClick: () => void fetchModelsFromUpstream(),
+    },
+    fetchModelsIcon,
+    fetchModelsLabel,
+  );
+
+  const modelField = el(
+    'div',
+    { class: 'field red-models' },
+    el('span', { class: 'field__label', text: '可用模型' }),
+    el('div', { class: 'red-models__row' }, modelInput, fetchModelsBtn),
+    modelsHint,
+    modelsPanel,
+    el('span', {
+      class: 'dialog__hint',
+      text: `留空 = 不限；拉取由浏览器直连上游，Key 不会经过本站。最多 ${MODEL_SCOPE_MAX} 个。`,
+    }),
+  );
+
+  /** 提示行：error / ok 两种语气，空文本就彻底隐藏 */
+  function setModelsHint(text, tone = '') {
+    const value = String(text ?? '');
+    modelsHint.textContent = value;
+    modelsHint.hidden = value === '';
+    modelsHint.classList.toggle('red-models__hint--error', tone === 'error');
+    modelsHint.classList.toggle('red-models__hint--ok', tone === 'ok');
+  }
+
+  /** 拉取按钮的 loading 态：禁用 + 旋转图标 + aria-busy */
+  function setModelsBusy(busy) {
+    modelsBusy = busy;
+    fetchModelsBtn.disabled = busy;
+    fetchModelsBtn.classList.toggle('is-busy', busy);
+    fetchModelsBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    fetchModelsLabel.textContent = busy
+      ? '拉取中…'
+      : models.length > 0
+        ? '重新拉取'
+        : '拉取模型列表';
+    fetchModelsIcon.replaceChildren(
+      busy
+        ? el('span', { class: 'btn__spin' }, icon('loader-circle', { size: 13 }))
+        : icon('refresh-cw', { size: 13 }),
+    );
+  }
+
+  /** 按过滤框筛出的模型（过滤只影响展示与「全选」，不影响已勾选状态） */
+  function visibleModels() {
+    const keyword = modelsFilter.value.trim().toLowerCase();
+    if (!keyword) return models;
+    return models.filter((id) => id.toLowerCase().includes(keyword));
+  }
+
+  function syncModelsCount() {
+    const picked = modelsPicked.size;
+    modelsCount.textContent = `已选 ${picked} / 共 ${models.length}`;
+    modelsApplyBtn.textContent = `使用选中（${picked}）`;
+    modelsApplyBtn.disabled = picked === 0;
+  }
+
+  function paintModels() {
+    const visible = visibleModels();
+    modelsList.replaceChildren();
+    if (visible.length === 0) {
+      // 上游返回的模型名只当纯文本进 DOM，不做任何 HTML 拼接
+      modelsList.append(
+        el('p', {
+          class: 'red-models__empty',
+          text: modelsFilter.value.trim() ? '没有匹配的模型名' : '上游没有返回模型',
+        }),
+      );
+    } else {
+      for (const id of visible) {
+        const checkbox = el('input', { type: 'checkbox' });
+        checkbox.checked = modelsPicked.has(id);
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) modelsPicked.add(id);
+          else modelsPicked.delete(id);
+          syncModelsCount();
+        });
+        modelsList.append(
+          el(
+            'label',
+            { class: 'red-models__item' },
+            checkbox,
+            el('span', { class: 'red-models__name', text: id }),
+          ),
+        );
+      }
+    }
+    syncModelsCount();
+  }
+
+  function hideModelsPanel() {
+    modelsPanel.hidden = true;
+    fetchModelsBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function showModelsPanel() {
+    modelsPanel.hidden = false;
+    fetchModelsBtn.setAttribute('aria-expanded', 'true');
+    paintModels();
+  }
+
+  /** 全选当前筛选结果；超过 MODEL_SCOPE_MAX 时只选到上限并说明原因 */
+  function selectVisibleModels() {
+    let overflow = false;
+    for (const id of visibleModels()) {
+      if (modelsPicked.size >= MODEL_SCOPE_MAX) {
+        overflow = true;
+        break;
+      }
+      modelsPicked.add(id);
+    }
+    paintModels();
+    setModelsHint(
+      overflow ? `最多只能填 ${MODEL_SCOPE_MAX} 个模型：已选满，剩下的没有勾上` : '',
+      overflow ? 'error' : '',
+    );
+  }
+
+  /**
+   * 把勾选结果填回「可用模型」输入框：
+   * 手动填过、但这份上游列表里没有的名字原样保留；列表里取消勾选的就移除。
+   */
+  function applyPickedModels() {
+    const fetched = new Set(models);
+    const manualOnly = modelEntriesOf(modelInput.value).filter((id) => !fetched.has(id));
+    const picked = models.filter((id) => modelsPicked.has(id));
+    const merged = [...new Set([...manualOnly, ...picked])];
+    const clipped = merged.slice(0, MODEL_SCOPE_MAX);
+    modelInput.value = clipped.join(', ');
+    if (merged.length > clipped.length) {
+      setModelsHint(`最多只能填 ${MODEL_SCOPE_MAX} 个模型：已填入前 ${clipped.length} 个`, 'error');
+    } else {
+      setModelsHint(`已填入 ${clipped.length} 个模型`, 'ok');
+    }
+    hideModelsPanel();
+    modelInput.focus();
+  }
+
+  async function fetchModelsFromUpstream() {
+    if (modelsBusy) return;
+    const baseUrl = baseInput.value.trim();
+    const apiKey = keyInput.value.trim();
+    const protocol = protocolSelect.value === 'anthropic' ? 'anthropic' : 'openai';
+    if (!baseUrl) {
+      setModelsHint('请先填写上游 API 地址，再拉取模型列表', 'error');
+      baseInput.focus();
+      return;
+    }
+    if (!/^https?:\/\/\S+$/i.test(baseUrl)) {
+      setModelsHint('上游 API 地址要以 http:// 或 https:// 开头', 'error');
+      baseInput.focus();
+      return;
+    }
+    if (!apiKey) {
+      setModelsHint('请先填写上游 API Key：它只在这台设备的浏览器里用一次，不会发给本站', 'error');
+      keyInput.focus();
+      return;
+    }
+
+    setModelsBusy(true);
+    setModelsHint('正在从上游拉取模型列表…', '');
+    try {
+      const list = await clientFetchModels({ baseUrl, apiKey, protocol });
+      // 对话框已经关掉：请求虽然回来了，也别再往一个不存在的界面上写东西
+      if (!dialog.panel.isConnected) return;
+      models = list;
+      // 输入框里本来就有的模型先勾上：拉完列表不该「看不出自己填了什么」
+      const existing = new Set(modelEntriesOf(modelInput.value));
+      modelsPicked = new Set(list.filter((id) => existing.has(id)));
+      if (list.length === 0) {
+        hideModelsPanel();
+        setModelsHint('上游没有返回任何模型，请手动填写模型名', 'error');
+        return;
+      }
+      modelsFilter.value = '';
+      showModelsPanel();
+      setModelsHint(`拉到 ${list.length} 个模型：勾选后点「使用选中」填入`, 'ok');
+    } catch (err) {
+      if (!dialog.panel.isConnected) return;
+      // 失败就失败：不缓存半份列表，也绝不改走本站接口
+      models = [];
+      modelsPicked = new Set();
+      hideModelsPanel();
+      const message = err instanceof Error && err.message ? err.message : '拉取模型列表失败，请手动填写模型名';
+      setModelsHint(message, 'error');
+      toast(message, { tone: 'danger', title: '拉取模型列表失败' });
+    } finally {
+      setModelsBusy(false);
+    }
+  }
+
+  /* ------------------------------ 专属领取人 ------------------------------ */
+
+  /** 勾选的成员 id */
+  const pickedTargets = new Set();
+  /** 成员列表拿不到时手填的 id */
+  let manualTargets = [];
+
+  const targetBox = el('div', { class: 'red-targets' });
+  const targetHint = el('span', { class: 'dialog__hint' });
+
+  const targetSection = el(
+    'div',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: '指定领取人（可选 · 专属红包）' }),
+    targetBox,
+    targetHint,
+  );
+
+  function targetList() {
+    return [...new Set([...pickedTargets, ...manualTargets])];
+  }
+
+  function memberCandidates() {
+    // 每次都从 store 读：对话框开着的时候 group.members 帧可能刚好到达
+    const live = store.state.peers.get(convKey) ?? peer;
+    const members = Array.isArray(live?.members) ? live.members : [];
+    return sortMembers(members)
+      .map((member) => {
+        const id = String(member?.user_id ?? '');
+        // Bot 没有 User 账号，领不了红包：不放进「专属领取人」候选
+        if (member?.kind === 'bot') return null;
+        if (!/^\d{5,20}$/.test(id) || id === self) return null;
+        return { id, name: memberName(member), kind: 'user' };
+      })
+      .filter(Boolean);
+  }
+
+  function paintTargets() {
+    targetBox.replaceChildren();
+    const candidates = memberCandidates();
+    if (candidates.length === 0) {
+      const textarea = el('textarea', {
+        class: 'input textarea',
+        rows: 3,
+        spellcheck: false,
+        placeholder: '每行一个用户 ID（也可用逗号分隔）',
+        'aria-label': '指定领取人的用户 ID',
+      });
+      textarea.value = manualTargets.join('\n');
+      textarea.addEventListener('input', () => {
+        manualTargets = textarea.value
+          .split(/[\s,，;；|]+/)
+          .map((item) => item.trim())
+          .filter((item) => /^\d{5,20}$/.test(item) && item !== self)
+          .slice(0, COUNT_MAX);
+        syncCount();
+      });
+      targetBox.append(textarea);
+      targetHint.textContent =
+        '成员列表还没加载到：可以直接填本群成员的用户 ID；只有名单里的人能领。';
+      targetBox.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--sm btn--ghost red-targets__reload',
+            onClick: () => void reloadMembers(),
+          },
+          icon('refresh-cw', { size: 13 }),
+          '重新加载群成员',
+        ),
+      );
+      return;
+    }
+
+    // 成员列表回来了：把之前手填的 id 转成勾选，避免出现「名单里有、界面上看不到」
+    if (manualTargets.length > 0) {
+      for (const id of manualTargets) {
+        if (candidates.some((item) => item.id === id)) pickedTargets.add(id);
+      }
+      manualTargets = [];
+    }
+
+    const list = el('div', { class: 'red-targets__list', role: 'group', 'aria-label': '选择领取人' });
+    for (const item of candidates) {
+      const checkbox = el('input', { type: 'checkbox' });
+      checkbox.checked = pickedTargets.has(item.id);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) pickedTargets.add(item.id);
+        else pickedTargets.delete(item.id);
+        syncCount();
+      });
+      list.append(
+        el(
+          'label',
+          { class: 'red-targets__item' },
+          checkbox,
+          el('span', { class: 'red-targets__name', text: item.name }),
+          el('span', {
+            class: 'red-targets__id',
+            text: item.kind === 'bot' ? `Bot ${item.id}` : item.id,
+          }),
+        ),
+      );
+    }
+    targetBox.append(list);
+    targetHint.textContent = '不选 = 群内任何人都能领；选中 1 人就是单人专属红包。';
+  }
+
+  async function reloadMembers() {
+    try {
+      await refreshGroupMembers(peerId);
+    } catch {
+      /* 拉不到就继续用手填 ID */
+    }
+    // 老服务端/离线时 refreshGroupMembers 走了 HTTP 或直接返回：稍等一下再画
+    window.setTimeout(() => {
+      paintTargets();
+      syncCount();
+    }, 400);
+  }
+
+  /* --------------------------- 联动：份数 / 范围 --------------------------- */
+
+  function syncCount() {
+    const scope = scopeSelect.value;
+    if (scope === 'private') {
+      countInput.value = '1';
+      countInput.readOnly = true;
+      countHint.textContent = '私聊红包固定 1 份：只有对方能领。';
+      return;
+    }
+    if (scope === 'external') {
+      countInput.readOnly = false;
+      countHint.textContent = `外链红包按份切分，先到先得；份数 1–${COUNT_MAX}。`;
+      return;
+    }
+    const targets = targetList();
+    if (targets.length > 0) {
+      countInput.value = String(Math.min(targets.length, COUNT_MAX));
+      countInput.readOnly = true;
+      countHint.textContent = `专属红包：份数 = 指定人数（${targets.length}），只有名单里的人能领。`;
+      return;
+    }
+    countInput.readOnly = false;
+    countHint.textContent = `普通/拼手气都按份切分；份数 1–${COUNT_MAX}。`;
+  }
+
+  function syncScope() {
+    const groupScope = scopeSelect.value === 'group';
+    targetSection.hidden = !groupScope;
+    syncCount();
+  }
+
+  scopeSelect.addEventListener('change', syncScope);
+
+  /* -------------------------------- 对话框 -------------------------------- */
+
+  const dialog = openDialog({
+    title: '发 Token 红包',
+    desc: isGroup
+      ? `在「${peer.name || '当前群'}」里发一个红包：你提供自己的上游 API 凭据，领取人按份拿到限时授权。`
+      : `发给「${peer.name || '对方'}」：你提供自己的上游 API 凭据，对方领取后得到一份限时授权。`,
+    body: [
+      el(
+        'div',
+        { class: 'red-form' },
+        el('div', { class: 'field' }, el('span', { class: 'field__label', text: '适用范围' }), scopeSelect),
+        el('div', { class: 'field' }, el('span', { class: 'field__label', text: '类型' }), kindSelect),
+        el(
+          'div',
+          { class: 'red-pair' },
+          el(
+            'div',
+            { class: 'field' },
+            el('span', { class: 'field__label', text: '总 Token 数' }),
+            totalInput,
+            el('span', { class: 'dialog__hint', text: `1 – ${formatTokens(TOTAL_TOKENS_MAX)}` }),
+          ),
+          el(
+            'div',
+            { class: 'field' },
+            el('span', { class: 'field__label', text: '份数' }),
+            countInput,
+            countHint,
+          ),
+        ),
+        targetSection,
+        el(
+          'div',
+          { class: 'red-pair' },
+          el(
+            'div',
+            { class: 'field' },
+            el('span', { class: 'field__label', text: '领取截止（小时）' }),
+            claimHoursInput,
+          ),
+          el(
+            'div',
+            { class: 'field' },
+            el('span', { class: 'field__label', text: '授权有效（小时）' }),
+            grantHoursInput,
+          ),
+        ),
+        el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: '备注' }),
+          noteInput,
+        ),
+      ),
+      el(
+        'div',
+        { class: 'red-form red-form--upstream' },
+        el('div', { class: 'red-form__head' }, icon('key-round', { size: 14 }), el('span', { text: '上游 API（领取人用它的额度）' })),
+        el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: 'API 地址（base_url）' }),
+          baseInput,
+        ),
+        el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: 'API Key' }),
+          keyInput,
+          el('span', {
+            class: 'dialog__hint',
+            text: '只随这一次请求发送。服务端立即加密保存，对外只回末四位提示，明文不会回传。',
+          }),
+        ),
+        el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: '协议' }),
+          protocolSelect,
+        ),
+        // 模型范围单独占一整行：拉取结果的面板（过滤框 + 可滚列表）需要整个对话框宽度
+        modelField,
+        el('p', {
+          class: 'dialog__hint',
+          text: '领取截止与授权时效都在 1–24 小时内；领取人拿到的是独立授权，可以绑到官方 Bot 上使用。',
+        }),
+      ),
+    ],
+    confirmText: '发红包',
+    onCancel: () => {
+      // 取消也要清掉 Key，别让它留在 DOM / 闭包里
+      keyInput.value = '';
+    },
+    onSubmit: async () => {
+      const scope = scopeSelect.value;
+      const kind = kindSelect.value === 'normal' ? 'normal' : 'lucky';
+      const baseUrl = baseInput.value.trim();
+      const apiKey = keyInput.value.trim();
+      const protocol = protocolSelect.value === 'anthropic' ? 'anthropic' : 'openai';
+      const total = Number(String(totalInput.value).trim());
+      const count = scope === 'private' ? 1 : Number(String(countInput.value).trim());
+      const claimHours = Number(String(claimHoursInput.value).trim());
+      const grantHours = Number(String(grantHoursInput.value).trim());
+      const note = Array.from(noteInput.value.replace(/\s+/g, ' ').trim()).slice(0, NOTE_MAX).join('');
+      const targets = scope === 'group' ? targetList() : [];
+
+      if (!baseUrl) throw new Error('请填写上游 API 地址');
+      if (!/^https?:\/\/\S+$/i.test(baseUrl)) throw new Error('上游 API 地址要以 http:// 或 https:// 开头');
+      if (!apiKey) throw new Error('请填写上游 API Key');
+      if (!Number.isInteger(total) || total < 1 || total > TOTAL_TOKENS_MAX) {
+        throw new Error(`总 Token 数要是 1 – ${TOTAL_TOKENS_MAX} 之间的整数`);
+      }
+      if (!Number.isInteger(count) || count < 1 || count > COUNT_MAX) {
+        throw new Error(`份数要是 1 – ${COUNT_MAX} 之间的整数`);
+      }
+      if (total < count) throw new Error('总 Token 数至少要够每份 1 个 token');
+      if (!Number.isInteger(claimHours) || claimHours < HOURS_MIN || claimHours > HOURS_MAX) {
+        throw new Error('领取截止要在 1–24 小时之间');
+      }
+      if (!Number.isInteger(grantHours) || grantHours < HOURS_MIN || grantHours > HOURS_MAX) {
+        throw new Error('授权有效要在 1–24 小时之间');
+      }
+      if (targets.includes(self)) throw new Error('不能把红包指定给自己');
+      if (targets.length > COUNT_MAX) throw new Error(`最多指定 ${COUNT_MAX} 位领取人`);
+      if (targets.length > 0 && count !== targets.length) {
+        throw new Error('专属红包的份数必须与指定人数一致');
+      }
+
+      const modelScope = modelEntriesOf(modelInput.value);
+      if (modelScope.length > MODEL_SCOPE_MAX) throw new Error(`最多填写 ${MODEL_SCOPE_MAX} 个模型`);
+      if (modelScope.some((item) => Array.from(item).length > MODEL_ENTRY_MAX_CHARS)) {
+        throw new Error(`每个模型名最多 ${MODEL_ENTRY_MAX_CHARS} 个字符`);
+      }
+
+      const payload = {
+        scope,
+        kind,
+        total_tokens: total,
+        count,
+        api_base_url: baseUrl,
+        api_key: apiKey,
+        protocol,
+        claim_hours: claimHours,
+        grant_hours: grantHours,
+        skip_delivery: true,
+      };
+      if (modelScope.length > 0) payload.model_scope = modelScope;
+      if (note) payload.note = note;
+      if (scope === 'group') {
+        payload.group_id = peerId;
+        if (targets.length > 0) payload.targets = targets;
+      } else if (scope === 'private') {
+        payload.recipient_id = peerId;
+      }
+
+      const result = await createRedPacket(payload);
+      // Key 的使命到此为止：无论后面发消息成功与否都不再需要它
+      keyInput.value = '';
+      keyInput.blur();
+
+      const packet = result?.packet && typeof result.packet === 'object' ? result.packet : null;
+      const packetId = String(packet?.id ?? '');
+      if (!packetId) throw new Error('服务端没有返回红包 id，请稍后重试');
+
+      if (scope === 'external') {
+        toast('外链红包已创建：把领取链接发给对方即可', { tone: 'ok', title: '已创建' });
+        onCreated?.(packet);
+        // 创建对话框马上会关闭；等它完成退场动画（200ms）再开链接对话框，
+        // 否则两个 openDialog 会同时挂在 #portal 上、互相抢 Esc
+        window.setTimeout(
+          () => showClaimLinkDialog(packet, { total, count, claimHours }),
+          240,
+        );
+        return;
+      }
+
+      const meta = {
+        packet_id: packetId,
+        kind,
+        scope,
+        total_tokens: total,
+        count,
+        remaining: count,
+        note,
+        expires_at: intOf(packet?.expires_at) || Date.now() + claimHours * 3_600_000,
+        ...(targets.length > 0 ? { targets } : {}),
+      };
+      // 走正常发送链路：本地立刻回显卡片，断线时进 outbox 自动补发
+      let sent = null;
+      try {
+        sent = await sendEnvelope(convKey, { type: 'redpacket', body: packetId, meta });
+      } catch (err) {
+        // 本地落库失败（配额 / 存储被回收）不能把「已创建」变成一句通用错误：
+        // 红包在服务端已经存在，交给下面的「消息未发出 + 领取链接」分支兜住。
+        console.error('[redpacket] envelope send failed', err);
+        sent = null;
+      }
+      if (sent) {
+        toast(
+          scope === 'group'
+            ? `红包已发到「${peer.name || '群聊'}」，${count} 份先到先得`
+            : '红包已发出，等对方领取',
+          { tone: 'ok', title: '发送成功' },
+        );
+      } else {
+        // 红包已经建好了，只是卡片没发出去（会话没了 / 被拦）：至少把领取链接给出来
+        toast('红包已创建，但消息没有发出去。可以把领取链接发给对方。', {
+          tone: 'warn',
+          title: '消息未发出',
+        });
+        window.setTimeout(
+          () => showClaimLinkDialog(packet, { total, count, claimHours }),
+          240,
+        );
+      }
+      onCreated?.(packet);
+    },
+  });
+
+  // 初始化联动状态（私聊份数固定 / 群聊显示专属选择）
+  syncScope();
+  if (isGroup) {
+    paintTargets();
+    // 成员列表还没同步过：自动补拉一次（失败就继续用手填 ID）
+    if (memberCandidates().length === 0) void reloadMembers();
+  }
+
+  return dialog;
+}
+
+/* --------------------------- 外链红包：领取链接 --------------------------- */
+
+/** 外链创建成功后展示领取链接（复制按钮 + 只读输入框） */
+function showClaimLinkDialog(packet, { total = 0, count = 0, claimHours = DEFAULT_HOURS } = {}) {
+  const url = redPacketUrl(packet?.id);
+  const input = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    readOnly: true,
+    'aria-label': '领取链接',
+  });
+  input.value = url;
+
+  openDialog({
+    title: '外链红包已创建',
+    desc: '把链接发给对方（或贴到任意地方）。对方登录后打开即可领取，先到先得。',
+    body: [
+      el('div', { class: 'field' }, el('span', { class: 'field__label', text: '领取链接' }), input),
+      el('p', {
+        class: 'dialog__hint',
+        text: `${formatTokens(total)} token · ${count} 份 · ${claimHours} 小时内可领取。`,
+      }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--primary',
+          onClick: async () => {
+            const ok = await copyText(url);
+            toast(ok ? '领取链接已复制' : '复制失败，请手动选择链接', {
+              tone: ok ? 'ok' : 'danger',
+            });
+          },
+        },
+        icon('copy', { size: 15 }),
+        '复制链接',
+      ),
+    ],
+    confirmText: '完成',
+  });
+}

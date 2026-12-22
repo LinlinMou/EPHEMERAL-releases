@@ -1,0 +1,38 @@
+/* 站点 SPA（/、/download、/docs、/admin/docs）的「首帧路由标记」。
+ *
+ * 为什么必须是**同步经典脚本**、且放在 <head> 里最先执行：
+ *   站点 SPA 的首页正文是预渲染在壳子里的（SEO / 无 JS 可读 / 首屏更快），
+ *   而 /download、/docs 深链接也会拿到同一份壳子。如果等 type="module" 的
+ *   路由脚本跑起来再把首页摘掉，用户会先看到一帧首页再闪成下载页。
+ *   这里在解析 <body> 之前把路径写进 <html data-site-route>，CSS 里的
+ *   `html[data-site-route="download"] [data-view="home"] { display:none }`
+ *   就能保证深链接第一帧就是正确视图，不需要任何内联脚本（CSP 只允许 self）。
+ *
+ * 不 import 任何模块：经典脚本同步执行，模块脚本是 deferred，来不及。
+ */
+(function () {
+  'use strict';
+
+  var path = window.location.pathname || '/';
+
+  // 去尾斜杠（/docs/ 与 /docs 是同一页）；根路径保持 '/'
+  if (path.length > 1) path = path.replace(/\/+$/, '');
+
+  var route = 'home';
+  if (path === '/download' || path.indexOf('/download/') === 0) {
+    route = 'download';
+  } else if (path === '/admin/docs' || path.indexOf('/admin/docs/') === 0) {
+    // 必须先判断 /admin/docs：它也是 /docs 前缀的「兄弟」路径，不能落到 docs
+    route = 'admin-docs';
+  } else if (path === '/docs/api') {
+    route = 'api-docs';
+  } else if (path === '/docs' || path.indexOf('/docs/') === 0) {
+    route = 'docs';
+  }
+
+  var root = document.documentElement;
+  root.setAttribute('data-site-route', route);
+
+  // 给 CSS/诊断一个明确的「首帧路由已确定」信号（不参与行为判断）
+  root.setAttribute('data-site-boot', 'ready');
+})();

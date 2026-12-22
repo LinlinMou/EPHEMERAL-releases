@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="Theme.QiNiao" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <item name="android:statusBarColor">@color/brand_bg</item>
+        <item name="android:navigationBarColor">@color/brand_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:colorAccent">@color/brand_green</item>
+        <item name="android:colorPrimary">@color/brand_bg_elevated</item>
+        <item name="android:colorPrimaryDark">@color/brand_bg</item>
+        <item name="android:textColorPrimary">@color/brand_text</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+
+</resources>

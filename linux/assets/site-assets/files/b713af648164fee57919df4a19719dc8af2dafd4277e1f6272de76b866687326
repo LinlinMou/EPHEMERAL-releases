@@ -1,0 +1,762 @@
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { getToken, humanError } from '../api.js';
+import { openDialog } from '../components/dialog.js';
+import { createPager, DEFAULT_PAGE_SIZE, pageCountOf } from '../components/pager.js';
+import { toast } from '../toast.js';
+
+/**
+ * 功能建议页（/suggestions，v56）。
+ *
+ * 和 /bugs 是同一套「提交 + 我的列表 + 详情」骨架，但语义完全不同：
+ *   - 这里提交的是**想要什么**，不是「哪里坏了」；评审由站点模型多轮投票完成，
+ *     结论只有「收录 / 不收录」两种，没有处理进度。
+ *   - 用户只看到**结论数字**（评审 10 次 · 7 次认为值得收录），
+ *     模型名、baseUrl、单票理由属于内部判断依据，只在管理端出现。
+ *   - 状态徽章只有三枚：评估中 / 已收录 / 未收录；票数摘要只在拿到有效结论（total>0）时显示。
+ *   - v68：支持附件（参考图 / 截图 / 日志，最多 5 个、单个 ≤5MB）。附件走 multipart
+ *     上传、**不参与自动评审**（模型只看标题与正文），详情里先取 blob 再展示（接口要 JWT）。
+ * 样式独立注入 `.sug__*`，不复用 `.bugs__*`，避免两处后续各自改口径时互相牵连。
+ */
+
+const MIN_BODY = 20;
+const MAX_TITLE = 100;
+const MAX_BODY = 2_000;
+const MAX_SCENE = 500;
+/**
+ * 附件限制（v68）：与 Bug 反馈同一套硬上限（服务端 `src/util/attachments.ts`）。
+ * 前端只是提前拦一下给个好提示，**服务端仍会再判一次**（5MB / 5 个 / 任意格式）。
+ */
+const MAX_FILES = 5;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const IMAGE_MIME_RE = /^image\/(png|jpeg|webp|gif|bmp|avif)$/;
+/** 评估中自动重读：3s 一次、最多 40 次（与 /bugs 的节奏一致，兜住后台卡死的情况） */
+const MAX_PENDING_REFRESH = 40;
+
+const STATUS_TEXT = {
+  pending: '评估中',
+  accepted: '已收录',
+  rejected: '未收录',
+};
+
+const STATUS_HINT = {
+  pending: '站点模型正在多轮评审这条建议，结论出来后列表会自己更新。',
+  accepted: '这条建议已经进入收录范围，后续会排进产品计划。',
+  rejected: '这条建议暂不收录（说明见下方）。',
+};
+
+/** 请求封装：错误对象带 code，humanError 才能翻成中文（与 /bugs 同一口径） */
+async function sugRequest(path, { method = 'GET', body, form } = {}) {
+  const token = getToken();
+  if (!token) {
+    const err = new Error('登录已过期，请重新登录');
+    err.code = 'unauthorized';
+    throw err;
+  }
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: form ?? (body === undefined ? undefined : JSON.stringify(body)),
+      cache: 'no-store',
+    });
+  } catch {
+    const err = new Error('无法连接服务器，请检查网络或服务是否已启动');
+    err.code = 'network';
+    throw err;
+  }
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error(json?.message ?? `请求失败（${res.status}）`);
+    err.code = json?.error ?? `http_${res.status}`;
+    err.details = json?.details;
+    throw err;
+  }
+  return json;
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const date = new Date(Number(ts));
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function codePointLength(text) {
+  return Array.from(String(text ?? '')).length;
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function isImageFile(file) {
+  return IMAGE_MIME_RE.test(String(file.type ?? '').toLowerCase());
+}
+
+/** 只在第一次挂载时注入一次（照 bugs.js 的 ensureStyle） */
+function ensureStyle() {
+  if (document.getElementById('sug-style')) return;
+  const style = document.createElement('style');
+  style.id = 'sug-style';
+  style.textContent = `
+    .sug__field { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; }
+    .sug__label { font-size: 13px; font-weight: 600; }
+    .sug__hint { font-size: 12px; opacity: 0.7; }
+    .sug__textarea, .sug__input { width: 100%; box-sizing: border-box; }
+    /* 附件（v68）：选中后的缩略图 / 非图片文件卡片 / 拖拽区，与 /bugs 同一套交互语言 */
+    .sug__files { display: flex; flex-wrap: wrap; gap: 10px; }
+    .sug__thumb { position: relative; width: 88px; height: 88px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line, rgba(127,127,127,.35)); }
+    .sug__thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .sug__thumb button { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; border-radius: 50%; border: none; cursor: pointer; background: rgba(0,0,0,.6); color: #fff; font-size: 13px; line-height: 1; }
+    .sug__file-chip { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; width: 88px; height: 88px; padding: 6px; box-sizing: border-box; border-radius: 10px; font-size: 11px; text-align: center; overflow: hidden; }
+    .sug__file-chip span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .sug__drop { border: 1px dashed var(--line, rgba(127,127,127,.45)); border-radius: 10px; padding: 14px; text-align: center; font-size: 12px; opacity: .85; }
+    .sug__drop.is-over { border-color: var(--accent, #4c8bf5); }
+    .sug__thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .sug__thumbs img { max-width: 180px; border-radius: 8px; display: block; }
+    .sug__file-link { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px solid var(--line, rgba(127,127,127,.3)); border-radius: 8px; color: inherit; text-decoration: none; font-size: 12px; max-width: 240px; }
+    .sug__file-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .sug__picker { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .sug__list { display: grid; }
+    .sug__item { display: flex; flex-direction: column; gap: 4px; padding: 12px 0; border-bottom: 1px solid var(--line, rgba(127,127,127,.18)); cursor: pointer; }
+    .sug__item:last-child { border-bottom: none; }
+    .sug__item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .sug__title { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+    .sug__badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; opacity: .9; white-space: nowrap; }
+    .sug__badge--pending { color: #6b7280; border-style: dashed; }
+    .sug__badge--accepted { color: #2e9e5b; }
+    .sug__badge--rejected { color: #8a8f98; }
+    .sug__meta { font-size: 12px; opacity: .7; overflow-wrap: anywhere; min-width: 0; }
+    .sug__note { font-size: 12px; opacity: .9; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+    .sug__body { font-size: 13px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font-family: inherit; }
+    .sug__panel { border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 10px; padding: 10px 12px; display: grid; gap: 4px; }
+    .sug__panel--ok { border-color: color-mix(in oklab, #2e9e5b 42%, transparent); }
+    .sug__panel--muted { border-style: dashed; }
+    .sug__timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+    /* 时间列定宽 + 正文列 minmax(0,1fr)：1fr 的 min-content 会被长单词顶大 */
+    .sug__timeline-item { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 8px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line, rgba(127,127,127,.18)); }
+    .sug__timeline-time { font-size: 11px; opacity: .65; font-variant-numeric: tabular-nums; }
+    .sug__timeline-main { display: grid; gap: 2px; min-width: 0; }
+    .sug__timeline-status { font-size: 13px; font-weight: 600; }
+    .sug__timeline-note { font-size: 12px; opacity: .85; white-space: pre-wrap; word-break: break-word; }
+    @media (max-width: 520px) {
+      .sug__timeline-item { grid-template-columns: minmax(0, 1fr); }
+    }
+  `;
+  document.head.append(style);
+}
+
+export function createSuggestionsView() {
+  ensureStyle();
+
+  let submitting = false;
+  /** 待上传的附件（v68）：`{ file, isImage, url }`，url 只用于本地预览，提交/移除后必须 revoke */
+  const files = [];
+  let destroying = false;
+  let items = [];
+  let refreshTimer = null;
+  let pendingRefreshes = 0;
+  /** 列表请求序号：连点刷新 / 翻页时，慢的旧响应不能覆盖新结果 */
+  let listSeq = 0;
+  /** 是否已有一次列表读取在飞（加载中禁用刷新按钮，避免请求叠加） */
+  let loading = false;
+  /** 分页（v55 统一口径）：默认每页 10 条，筛选/提交变化一律回第 1 页 */
+  let page = 1;
+  let pageSize = DEFAULT_PAGE_SIZE;
+  let total = 0;
+
+  /* --------------------------------- 表单 --------------------------------- */
+
+  const titleInput = el('input', {
+    class: 'input sug__input',
+    type: 'text',
+    name: 'sug-title',
+    maxlength: String(MAX_TITLE),
+    placeholder: '一句话说清想要什么，例如「群聊支持消息定时发送」',
+    spellcheck: 'false',
+  });
+
+  const bodyInput = el('textarea', {
+    class: 'textarea sug__textarea',
+    name: 'sug-body',
+    rows: '6',
+    maxlength: String(MAX_BODY),
+    placeholder: '写清楚：想加什么功能、它解决什么问题、现在没有它是怎么绕过的。\n（至少 20 字，越具体越容易被评审为「值得收录」）',
+  });
+
+  const bodyCounter = el('span', { class: 'sug__hint' });
+  function updateCounter() {
+    const length = codePointLength(bodyInput.value.trim());
+    bodyCounter.textContent = length >= MIN_BODY ? `${length} 字` : `${length}/${MIN_BODY}（至少 ${MIN_BODY} 字）`;
+  }
+  bodyInput.addEventListener('input', updateCounter);
+
+  const sceneInput = el('textarea', {
+    class: 'textarea sug__textarea',
+    name: 'sug-scene',
+    rows: '2',
+    maxlength: String(MAX_SCENE),
+    placeholder: '选填。例如「群里发通知经常要等到整点，手动发容易漏」',
+  });
+
+  /* ------------------------------- 附件上传（v68） ------------------------------ */
+
+  /*
+   * 与 /bugs 同一套交互：文件选择 + 拖拽 + 缩略图预览。
+   * 区别只在文案与类名（`.sug__*`）：功能建议的附件通常是「参考图 / 现有实现截图 / 日志」，
+   * 而且**不参与自动评审**（评审只看标题与正文），所以提示里要明确说清，
+   * 免得用户以为「把想法画在图里模型就能看到」。
+   */
+  const thumbs = el('div', { class: 'sug__files' });
+  const fileInput = el('input', {
+    type: 'file',
+    multiple: true,
+    hidden: true,
+  });
+
+  function renderThumbs() {
+    thumbs.replaceChildren();
+    files.forEach((entry, index) => {
+      const preview = entry.isImage
+        ? el('img', { src: entry.url, alt: entry.file.name })
+        : el(
+            'div',
+            { class: 'sug__file-chip' },
+            icon('file-text', { size: 20 }),
+            el('span', { text: entry.file.name, title: entry.file.name }),
+          );
+      thumbs.append(
+        el(
+          'div',
+          { class: 'sug__thumb' },
+          preview,
+          el('button', {
+            type: 'button',
+            title: '移除这个附件',
+            text: '×',
+            onClick: () => {
+              if (entry.url) URL.revokeObjectURL(entry.url);
+              files.splice(index, 1);
+              renderThumbs();
+            },
+          }),
+        ),
+      );
+    });
+  }
+
+  function addFiles(list) {
+    for (const file of list) {
+      if (files.length >= MAX_FILES) {
+        toast(`最多上传 ${MAX_FILES} 个附件`, { tone: 'warn' });
+        break;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        toast(`「${file.name}」超过 ${formatBytes(MAX_FILE_BYTES)}`, { tone: 'warn' });
+        continue;
+      }
+      if (file.size === 0) {
+        toast(`「${file.name}」是空文件`, { tone: 'warn' });
+        continue;
+      }
+      const image = isImageFile(file);
+      files.push({ file, isImage: image, url: image ? URL.createObjectURL(file) : null });
+    }
+    renderThumbs();
+  }
+
+  fileInput.addEventListener('change', () => {
+    addFiles(Array.from(fileInput.files ?? []));
+    fileInput.value = '';
+  });
+
+  const pickBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => fileInput.click() },
+    icon('paperclip', { size: 15 }),
+    '选择附件',
+  );
+
+  const drop = el(
+    'div',
+    { class: 'sug__drop' },
+    el('div', { text: '把文件拖到这里，或点上面的「选择附件」' }),
+    el('div', {
+      class: 'sug__hint',
+      text: `任意格式，最多 ${MAX_FILES} 个，单个 ≤ ${formatBytes(MAX_FILE_BYTES)}`,
+    }),
+  );
+
+  drop.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    drop.classList.add('is-over');
+  });
+  drop.addEventListener('dragleave', () => drop.classList.remove('is-over'));
+  drop.addEventListener('drop', (event) => {
+    event.preventDefault();
+    drop.classList.remove('is-over');
+    addFiles(Array.from(event.dataTransfer?.files ?? []));
+  });
+
+  const submitBtn = el('button', { type: 'submit', class: 'btn btn--primary' }, '提交建议');
+
+  function resetForm() {
+    titleInput.value = '';
+    bodyInput.value = '';
+    sceneInput.value = '';
+    for (const entry of files) if (entry.url) URL.revokeObjectURL(entry.url);
+    files.length = 0;
+    renderThumbs();
+    updateCounter();
+  }
+
+  /**
+   * 提交：接口只收 {title, body, app_version}。
+   * 「使用场景/预期收益」是选填的补充说明，拼进正文末尾（服务端正文上限 4000 字，够放），
+   * 这样用户在详情/管理端看到的是完整一份描述，不需要额外字段。
+   */
+  const form = el(
+    'form',
+    {
+      class: 'sug__form',
+      onSubmit: async (event) => {
+        event.preventDefault();
+        if (submitting) return;
+
+        const title = titleInput.value.trim();
+        const body = bodyInput.value.trim();
+        const scene = sceneInput.value.trim();
+        if (!title) {
+          toast('请先写一个标题', { tone: 'warn' });
+          titleInput.focus();
+          return;
+        }
+        if (codePointLength(body) < MIN_BODY) {
+          toast(`建议内容太短了：至少 ${MIN_BODY} 字，写清楚它解决什么问题`, { tone: 'warn' });
+          bodyInput.focus();
+          return;
+        }
+
+        submitting = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = '上传中…';
+        try {
+          /*
+           * v68：改走 multipart（附件不能塞进 JSON，base64 会膨胀 33%）。
+           * 字段名固定 `images` —— 服务端与 bugs 共用同一个 multer 中间件，
+           * 改成 `files`/`attachments` 会被 400（LIMIT_UNEXPECTED_FILE）。
+           */
+          const formData = new FormData();
+          formData.set('title', title);
+          formData.set('body', scene ? `${body}\n\n【使用场景/预期收益】\n${scene}` : body);
+          for (const entry of files) formData.append('images', entry.file, entry.file.name);
+          await sugRequest('/api/suggestions', { method: 'POST', form: formData });
+          resetForm();
+          // 新建议是最新一条：回第 1 页才看得到它
+          page = 1;
+          pendingRefreshes = 0;
+          await refreshList();
+          toast('已提交，正在评审', { tone: 'ok', title: '感谢建议' });
+        } catch (err) {
+          // 全局 humanError 把 payload_too_large 翻成「消息太长了」（那是聊天场景的口径），
+          // 这里附件超限要说清楚是附件 / 5MB，否则用户不知道该怎么办。
+          const hint =
+            err?.code === 'payload_too_large'
+              ? '附件超过 5MB 上限（或空文件），请压缩或换一个文件后再提交'
+              : humanError(err);
+          toast(hint, { tone: 'danger', title: '提交失败' });
+        } finally {
+          submitting = false;
+          submitBtn.disabled = false;
+          submitBtn.textContent = '提交建议';
+        }
+      },
+    },
+    el('div', { class: 'sug__field' },
+      el('span', { class: 'sug__label', text: '标题' }),
+      titleInput,
+    ),
+    el('div', { class: 'sug__field' },
+      el('span', { class: 'sug__label', text: '建议内容（必填）' }),
+      el('span', { class: 'sug__hint', text: '别只写「加个功能」：写清楚它解决什么问题、你希望怎么用。' }),
+      bodyInput,
+      bodyCounter,
+    ),
+    el('div', { class: 'sug__field' },
+      el('span', { class: 'sug__label', text: '使用场景 / 预期收益（选填）' }),
+      sceneInput,
+    ),
+    el('div', { class: 'sug__field' },
+      el('span', { class: 'sug__label', text: '附件（选填）' }),
+      el('span', {
+        class: 'sug__hint',
+        text: '参考图 / 现有实现截图 / 日志都可以，最多 5 个、单个 5MB。附件不参与自动评审，仅你自己和管理员可见。',
+      }),
+      thumbs,
+      el('div', { class: 'sug__picker' }, pickBtn, fileInput, drop),
+    ),
+    el('div', { class: 'sug__field' }, submitBtn),
+  );
+
+  /* -------------------------------- 我的建议 ------------------------------- */
+
+  const listEl = el('div', { class: 'sug__list' });
+  const listHint = el('span', { class: 'sug__hint' });
+
+  const pager = createPager({
+    page,
+    pageSize,
+    total,
+    onChange: ({ page: nextPage, pageSize: nextSize }) => {
+      page = nextPage;
+      pageSize = nextSize;
+      listEl.scrollIntoView({ block: 'start' });
+      void refreshList();
+    },
+  });
+
+  async function refreshList() {
+    const seq = ++listSeq;
+    loading = true;
+    refreshBtn.disabled = true;
+    listHint.textContent = '正在读取…';
+    try {
+      const offset = (page - 1) * pageSize;
+      const data = await sugRequest(`/api/suggestions/mine?limit=${pageSize}&offset=${offset}`);
+      // 连点刷新 / 翻页时，慢的那个旧响应已在 await 期间被新请求取代：直接丢弃
+      if (destroying || seq !== listSeq) return;
+      items = Array.isArray(data?.items) ? data.items : [];
+      total = Number.isFinite(Number(data?.total)) ? Number(data.total) : items.length;
+      // 数据变少（过期清理 / 改小每页条数）时会停在已经不存在的页码上：夹回最后一页重读
+      if (items.length === 0 && total > 0 && offset > 0) {
+        page = pageCountOf(total, pageSize);
+        return refreshList();
+      }
+      page = Math.min(page, pageCountOf(total, pageSize));
+      renderList();
+      pager.setState({ total, page, pageSize });
+      const days = retentionDaysOf(items[0]);
+      listHint.textContent = total === 0 ? '' : `共 ${total} 条${days ? ` · 保留 ${days} 天` : ''}`;
+    } catch (err) {
+      if (destroying || seq !== listSeq) return;
+      listEl.replaceChildren(el('p', { class: 'sug__meta', text: humanError(err) }));
+      listHint.textContent = '';
+      /*
+       * 一次网络抖动/接口 5xx 不该让「评估中」永远停在那里：
+       * 错误照常显示给用户（不静默），同时仍然按 40 次预算排队重读；
+       * 下一次成功时 renderList() 会重新排（没有 pending 就清零预算）。
+       */
+      schedulePendingRefresh();
+    } finally {
+      if (seq === listSeq) {
+        loading = false;
+        refreshBtn.disabled = false;
+      }
+    }
+  }
+
+  /** 从服务端给的 expires_at - created_at 反推保留天数（不猜配置） */
+  function retentionDaysOf(item) {
+    if (!item || !item.created_at || !item.expires_at) return 0;
+    const days = Math.round((Number(item.expires_at) - Number(item.created_at)) / 86400000);
+    return Number.isFinite(days) && days > 0 ? days : 0;
+  }
+
+  function schedulePendingRefresh() {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    if (destroying) return;
+    const hasPending = items.some((item) => item.vote_state === 'pending');
+    if (!hasPending) {
+      pendingRefreshes = 0;
+      return;
+    }
+    if (pendingRefreshes >= MAX_PENDING_REFRESH) return;
+    pendingRefreshes += 1;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (!destroying) void refreshList();
+    }, 3000);
+  }
+
+  /** 票数摘要只在**真的有结论数字**时显示（total>0），评估中/评审失败都不显示 */
+  function voteSummary(item) {
+    const totalCount = Number(item.total) || 0;
+    if (totalCount <= 0) return '';
+    return `评审 ${totalCount} 次 · ${Number(item.yes) || 0} 次认为值得收录`;
+  }
+
+  function renderList() {
+    listEl.replaceChildren();
+    if (items.length === 0) {
+      listEl.append(el('p', { class: 'sug__meta', text: '还没有提交过建议。' }));
+      schedulePendingRefresh();
+      return;
+    }
+    for (const item of items) {
+      const head = el(
+        'div',
+        { class: 'sug__item-head' },
+        el('span', {
+          class: `sug__badge sug__badge--${item.status}`,
+          text: STATUS_TEXT[item.status] ?? item.status,
+        }),
+        el('span', { class: 'sug__title', text: item.title }),
+      );
+      const summary = voteSummary(item);
+      const attachmentCount = Number(item.attachment_count) || 0;
+      const meta = el('div', {
+        class: 'sug__meta',
+        text: [
+          fmtTime(item.created_at),
+          attachmentCount > 0 ? `${attachmentCount} 个附件` : '',
+          summary,
+        ].filter(Boolean).join(' · '),
+      });
+      const row = el('div', { class: 'sug__item' }, head, meta);
+      if (item.note) row.append(el('div', { class: 'sug__note', text: `说明：${item.note}` }));
+      row.addEventListener('click', () => void openDetail(item.id));
+      listEl.append(row);
+    }
+    schedulePendingRefresh();
+  }
+
+  /* --------------------------------- 详情 --------------------------------- */
+
+  function reviewPanel(detail) {
+    const vote = detail.vote ?? {};
+    const summary = voteSummary(detail);
+    const tone = detail.status === 'accepted' ? 'sug__panel sug__panel--ok' : 'sug__panel';
+    const rows = [];
+    if (vote.state === 'pending') {
+      rows.push(el('div', { class: 'sug__note', text: '站点模型正在多轮评审这条建议…（结论出来后重新打开即可看到）' }));
+    } else if (vote.state === 'failed') {
+      rows.push(el('div', { class: 'sug__note', text: '本次自动评审没有拿到有效结论（不影响你提交的内容），管理员可以重新评审。' }));
+    } else if (vote.state === 'unconfigured') {
+      rows.push(el('div', { class: 'sug__note', text: '站点还没有配置评审模型，暂时不会自动评估这条建议。' }));
+    } else if (summary) {
+      rows.push(el('div', { class: 'sug__note', text: summary }));
+      rows.push(el('div', {
+        class: 'sug__hint',
+        text: `yes 占比 ${Number(vote.ratio) || 0}% · 收录阈值 ${Number(vote.threshold) || 0}%（严格大于才收录）`,
+      }));
+    } else {
+      rows.push(el('div', { class: 'sug__note', text: '暂无评审结果。' }));
+    }
+    return el('div', { class: tone }, ...rows);
+  }
+
+  async function openDetail(id) {
+    let detail;
+    try {
+      detail = await sugRequest(`/api/suggestions/${encodeURIComponent(id)}`);
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger' });
+      return;
+    }
+    if (destroying) return;
+
+    /*
+     * 详情里要展示附件（v68）：附件接口要 JWT，`<img src>` / `<a href>` 带不了
+     * Authorization 头，所以只能先取 blob 再贴。blob URL 必须在关窗时释放，
+     * 否则来回点几条建议就会一直吃内存（与 /bugs 的 detail 同一处理）。
+     */
+    const objectUrls = [];
+    let released = false;
+    function releaseObjectUrls() {
+      released = true;
+      for (const url of objectUrls.splice(0)) URL.revokeObjectURL(url);
+    }
+
+    const body = [
+      el(
+        'div',
+        { class: 'sug__item-head' },
+        el('span', {
+          class: `sug__badge sug__badge--${detail.status}`,
+          text: STATUS_TEXT[detail.status] ?? detail.status,
+        }),
+        el('span', { class: 'sug__title', text: detail.title }),
+      ),
+      el('div', {
+        class: 'sug__meta',
+        text: `${fmtTime(detail.created_at)} · ${STATUS_HINT[detail.status] ?? ''}`,
+      }),
+      el('div', { class: 'sug__label', text: '建议内容' }),
+      el('pre', { class: 'sug__body', text: detail.body }),
+      el('div', { class: 'sug__label', text: '自动评审' }),
+      reviewPanel(detail),
+    ];
+
+    if (detail.note) {
+      body.push(el('div', { class: 'sug__label', text: '状态说明' }), el('div', { class: 'sug__note', text: detail.note }));
+    }
+
+    if (Array.isArray(detail.attachments) && detail.attachments.length > 0) {
+      const wrap = el('div', { class: 'sug__thumbs' });
+      body.push(el('div', { class: 'sug__label', text: '附件' }), wrap);
+      void Promise.all(
+        detail.attachments.map(async (att) => {
+          try {
+            const parsedUrl = new URL(String(att.url ?? ''), location.origin);
+            if (parsedUrl.origin !== location.origin || !parsedUrl.pathname.startsWith('/api/')) return;
+            const token = getToken();
+            const res = await fetch(parsedUrl.href, { headers: { authorization: `Bearer ${token}` } });
+            if (!res.ok) return;
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            // 附件还没下完用户就把详情关了：此时 released 已置位，直接释放，别再挂到页面上
+            if (released) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            objectUrls.push(url);
+            const name = String(att.name || att.file || '附件');
+            if (IMAGE_MIME_RE.test(String(att.mime ?? '')) && blob.type.startsWith('image/')) {
+              wrap.append(el('img', { src: url, alt: name }));
+            } else {
+              wrap.append(
+                el(
+                  'a',
+                  { class: 'sug__file-link', href: url, download: name, title: name },
+                  icon('file-text', { size: 14 }),
+                  el('span', { text: name }),
+                ),
+              );
+            }
+          } catch {
+            /* 单个附件失败不影响其它 */
+          }
+        }),
+      );
+    }
+
+    const history = Array.isArray(detail.status_history) ? detail.status_history : [];
+    if (history.length > 0) {
+      body.push(el('div', { class: 'sug__label', text: '进度时间线' }));
+      const timeline = el('ol', { class: 'sug__timeline' });
+      for (const event of history) {
+        timeline.append(
+          el(
+            'li',
+            { class: 'sug__timeline-item' },
+            el('span', { class: 'sug__timeline-time', text: fmtTime(event.at) }),
+            el(
+              'div',
+              { class: 'sug__timeline-main' },
+              el('span', {
+                class: 'sug__timeline-status',
+                text: `${STATUS_TEXT[event.status] ?? event.status} · ${event.by === 'admin' ? '管理员' : '系统'}`,
+              }),
+              event.note ? el('span', { class: 'sug__timeline-note', text: event.note }) : null,
+            ),
+          ),
+        );
+      }
+      body.push(timeline);
+    }
+
+    const days = retentionDaysOf(detail);
+    body.push(
+      el('div', {
+        class: 'sug__hint',
+        text: `保留期：保留至 ${fmtTime(detail.expires_at)}${days ? `（提交后 ${days} 天，到期自动删除）` : '（到期自动删除）'}`,
+      }),
+    );
+
+    const dialog = openDialog({
+      title: '建议详情',
+      body,
+      cancelText: '关闭',
+      onSubmit: null,
+      // 「关闭」按钮 / Esc / 点遮罩 / 全局 closeDialog() 都会触发 onCancel：统一释放 blob
+      onCancel: releaseObjectUrls,
+    });
+    /*
+     * 兜底：openDialog 还有一条不经 onCancel 的关闭路径（点「确定」直接关，
+     * 因为 onSubmit 为 null 时它只负责关窗）。观察弹窗节点是否离开文档，离开就释放；
+     * releaseObjectUrls 幂等，和 onCancel 重复触发也不会 revoke 两次。
+     */
+    const detachObserver = new MutationObserver(() => {
+      if (dialog.panel.isConnected) return;
+      releaseObjectUrls();
+      detachObserver.disconnect();
+    });
+    detachObserver.observe(document.body, { childList: true });
+  }
+
+  /* --------------------------------- 页面 --------------------------------- */
+
+  const refreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn',
+      onClick: () => {
+        // 加载中按钮是 disabled 的，这里再兜一次：连点不能叠加多个列表请求
+        if (!loading) void refreshList();
+      },
+    },
+    icon('refresh-cw', { size: 15 }),
+    '刷新',
+  );
+
+  const head = el(
+    'div',
+    { class: 'settings__head' },
+    el(
+      'div',
+      {},
+      el('h1', { text: '功能建议' }),
+      el('p', {
+        text: '想要什么功能？写清楚用它解决什么问题。可以附参考图或截图（最多 5 个）。提交后由站点模型多轮评审，超过阈值的建议会被收录。',
+      }),
+    ),
+    refreshBtn,
+  );
+
+  const formSection = el(
+    'section',
+    { class: 'settings__section' },
+    el('div', { class: 'settings__label', text: '提交建议' }),
+    form,
+  );
+
+  const listSection = el(
+    'section',
+    { class: 'settings__section' },
+    el('div', { class: 'settings__label' }, el('span', { text: '我的建议 ' }), listHint),
+    listEl,
+    pager.element,
+  );
+
+  const root = el(
+    'div',
+    { class: 'settings scroll', dataset: { suggestions: '1' } },
+    el('div', { class: 'settings__inner' }, head, formSection, listSection),
+  );
+
+  updateCounter();
+  void refreshList();
+
+  return {
+    element: root,
+    destroy() {
+      destroying = true;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+    },
+  };
+}

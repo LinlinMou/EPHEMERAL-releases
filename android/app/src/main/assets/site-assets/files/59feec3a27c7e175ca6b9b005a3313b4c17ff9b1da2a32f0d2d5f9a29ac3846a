@@ -1,0 +1,438 @@
+/**
+ * 管理面板「平台公告」分区。
+ *
+ * 分区契约见 admin-llm.js 顶部注释（id / title / order / mount / unmount）；
+ * admin.js 会动态 import 本目录下所有 admin-*.js 并读 default 导出。
+ *
+ * 这里只管**治理视图**：发布（标题 / Markdown / 级别）、撤销、恢复、软删。
+ * 保留策略在服务端（发新公告后旧公告再保留 7 天），前端只负责把状态说清楚，
+ * 不自己算清理、也不给「永久删除」这种服务端没有的入口。
+ *
+ * 权限：普通用户拿列表会 403，这里显示「需要管理员权限」而不是弹红错 ——
+ * 走进这个分区本身可能是手输了 /admin 地址，不该像出错一样对待。
+ */
+
+import { clear, debounce, el, fmtFull } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+import { ApiError, humanError } from '../api.js';
+import { renderMarkdownInto } from '../markdown.js';
+import { openConfirmDialog } from '../components/dialog.js';
+import { announcementsApi } from '../components/announcement-panel.js';
+
+const MAX_TITLE = 120;
+const MAX_BODY = 20000;
+/** 与 src/announcements/service.ts 的 PURGE_AFTER_MS 一致（只用于文案里的「N 天后清理」） */
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** 分区当前挂载的根节点：unmount 是**分区级**（不是 mount 的返回值），见文件头契约 */
+let mountedRoot = null;
+
+/** 一条公告在管理端的展示状态（互斥，按「删 > 撤销 > 被取代 > 生效」优先） */
+function statusOf(item) {
+  if (item.deletedAt) return { key: 'deleted', text: '已删除', tone: 'danger' };
+  if (item.revokedAt) return { key: 'revoked', text: '已撤销', tone: 'danger' };
+  if (item.supersededAt) {
+    const left = Math.max(0, Math.ceil((item.supersededAt + RETENTION_MS - Date.now()) / DAY_MS));
+    return { key: 'superseded', text: `已被新公告取代（${left} 天后清理）`, tone: '' };
+  }
+  return { key: 'active', text: '生效中', tone: 'ok' };
+}
+
+function isForbidden(err) {
+  if (err instanceof ApiError) {
+    return (
+      err.status === 403 ||
+      err.status === 401 ||
+      err.code === 'forbidden' ||
+      err.code === 'unauthorized'
+    );
+  }
+  return false;
+}
+
+/** 管理端视图字段与用户侧同形，只多出治理字段；统一在这里收口，渲染层不再判空 */
+function normalizeAdminItem(row) {
+  return {
+    id: String(row?.id ?? ''),
+    title: String(row?.title ?? '') || '（无标题）',
+    body: String(row?.body ?? ''),
+    level: row?.level === 'important' ? 'important' : 'normal',
+    publishedAt: Number(row?.published_at) || 0,
+    author: String(row?.published_by_name ?? '平台'),
+    revokedAt: Number(row?.revoked_at) || 0,
+    supersededAt: Number(row?.superseded_at) || 0,
+    deletedAt: Number(row?.deleted_at) || 0,
+  };
+}
+
+export default {
+  id: 'announcements',
+  title: '平台公告',
+  order: 50,
+
+  mount(container) {
+    // 切分区回来时旧根可能还挂着（admin.js 只负责调 unmount，挡一次重复挂载）
+    if (mountedRoot && mountedRoot.isConnected) mountedRoot.remove();
+    const root = el('div', { class: 'annadmin' });
+    mountedRoot = root;
+    container.append(root);
+
+    /** 列表数据（管理视角：含已撤销 / 被取代 / 已删除） */
+    let items = [];
+    let loading = false;
+    let denied = false;
+
+    /* -------------------------------- 发布表单 ------------------------------ */
+
+    const reloadBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm',
+        onClick: () => void load({ silent: false }),
+      },
+      icon('refresh-cw', { size: 13 }),
+      '刷新',
+    );
+
+    const titleInput = el('input', {
+      class: 'input',
+      type: 'text',
+      name: 'ann-title',
+      maxlength: String(MAX_TITLE),
+      placeholder: '一句话说清楚这次更新了什么',
+      autocomplete: 'off',
+    });
+
+    const levelSelect = el(
+      'select',
+      { class: 'input', name: 'ann-level' },
+      el('option', { value: 'normal', text: '普通公告' }),
+      el('option', { value: 'important', text: '重要公告（会话列表醒目标记）' }),
+    );
+
+    const bodyInput = el('textarea', {
+      class: 'textarea',
+      name: 'ann-body',
+      rows: 8,
+      maxlength: String(MAX_BODY),
+      placeholder: '支持 Markdown：## 标题、- 列表、`代码`、| 表格 |，$E=mc^2$ 这类公式会排版',
+    });
+
+    const previewEmpty = () =>
+      el('p', { class: 'annadmin__preview-empty', text: '预览区：左边写 Markdown，这里实时排版。' });
+
+    const preview = el('div', { class: 'annadmin__preview msg__bubble--md', 'aria-live': 'polite' });
+    preview.append(previewEmpty());
+
+    /** 实时预览：输入即排版（复用聊天的 Markdown 渲染 + 白名单净化，不另写一套） */
+    const renderPreview = debounce(() => {
+      const source = bodyInput.value.trim();
+      clear(preview);
+      preview.dataset.mdState = '';
+      if (!source) {
+        preview.append(previewEmpty());
+        return;
+      }
+      renderMarkdownInto(preview, source);
+    }, 160);
+    bodyInput.addEventListener('input', renderPreview);
+
+    const submitBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--primary', onClick: () => void submit() },
+      icon('megaphone', { size: 14 }),
+      '发布公告',
+    );
+
+    const formSection = el(
+      'section',
+      { class: 'admin__section annadmin__form-section' },
+      el('span', { class: 'admin__label', text: '发布公告' }),
+      el('div', {
+        class: 'admin__hint',
+        text: '发布后，当前生效中的公告将进入 7 天保留期（之后由服务端自动清理）；重要公告在会话列表里会带颜色标记。',
+      }),
+      el(
+        'div',
+        { class: 'admin__form annadmin__form' },
+        el('label', { class: 'admin__field' }, el('span', { text: '标题（单行，≤120 字）' }), titleInput),
+        el('label', { class: 'admin__field' }, el('span', { text: '级别' }), levelSelect),
+        el(
+          'label',
+          { class: 'admin__field admin__field--wide' },
+          el('span', { text: '正文（Markdown，≤20000 字）' }),
+          bodyInput,
+        ),
+        el(
+          'div',
+          { class: 'admin__field admin__field--wide' },
+          el('span', { text: '实时预览' }),
+          preview,
+        ),
+      ),
+      el('div', { class: 'admin__actions' }, submitBtn),
+    );
+
+    /* --------------------------------- 列表 -------------------------------- */
+
+    const listEl = el('div', { class: 'annadmin__list' });
+
+    const listSection = el(
+      'section',
+      { class: 'admin__section' },
+      el(
+        'div',
+        { class: 'annadmin__list-head' },
+        el('span', { class: 'admin__label', text: '全部公告' }),
+        reloadBtn,
+      ),
+      el('p', {
+        class: 'admin__hint',
+        text: '撤销 = 立刻从用户侧消失（可恢复）；删除 = 软删，用户侧同样立即不可见，管理端仍留档。',
+      }),
+      listEl,
+    );
+
+    root.append(
+      el(
+        'div',
+        { class: 'annadmin__head' },
+        el('h2', { class: 'annadmin__title', text: '平台公告' }),
+      ),
+      formSection,
+      listSection,
+    );
+
+    /* -------------------------------- 列表渲染 ------------------------------ */
+
+    function rowActions(item) {
+      const status = statusOf(item);
+      const actions = el('div', { class: 'admin__user-actions' });
+
+      if (status.key !== 'deleted' && status.key !== 'revoked') {
+        actions.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--sm btn--ghost',
+              title: '立刻从用户侧消失，可恢复',
+              dataset: { action: 'revoke' },
+              onClick: () => void act('revoke', item),
+            },
+            icon('x', { size: 12 }),
+            '撤销',
+          ),
+        );
+      }
+      if (status.key === 'revoked') {
+        actions.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--sm',
+              title: '恢复后用户侧立刻重新可见',
+              dataset: { action: 'restore' },
+              onClick: () => void act('restore', item),
+            },
+            icon('rotate-ccw', { size: 12 }),
+            '恢复',
+          ),
+        );
+      }
+      if (status.key !== 'deleted') {
+        actions.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--sm btn--danger',
+              title: '软删：用户侧立即不可见，管理端仍可见',
+              dataset: { action: 'delete' },
+              onClick: () => confirmDelete(item),
+            },
+            icon('trash-2', { size: 12 }),
+            '删除',
+          ),
+        );
+      }
+      return actions;
+    }
+
+    function buildRow(item) {
+      const status = statusOf(item);
+      return el(
+        'div',
+        {
+          class: 'admin__user annadmin__row',
+          dataset: { id: item.id, status: status.key },
+        },
+        el(
+          'div',
+          { class: 'admin__user-main' },
+          el(
+            'div',
+            { class: 'admin__user-name' },
+            el('span', { text: item.title }),
+            item.level === 'important'
+              ? el('span', { class: 'admin__tag', dataset: { tone: 'danger' } }, '重要')
+              : null,
+            el(
+              'span',
+              { class: 'admin__tag', dataset: status.tone ? { tone: status.tone } : {} },
+              status.text,
+            ),
+          ),
+          el(
+            'div',
+            { class: 'admin__user-meta' },
+            el('span', { text: item.author }),
+            el('span', { text: fmtFull(item.publishedAt) }),
+            el('span', { text: item.id }),
+          ),
+        ),
+        rowActions(item),
+      );
+    }
+
+    function renderList() {
+      clear(listEl);
+      if (denied) {
+        listEl.append(
+          el(
+            'div',
+            { class: 'admin__empty' },
+            el('p', { text: '需要管理员权限' }),
+            el('p', { text: '公告的发布与撤销只对管理员 / 根管理员开放。' }),
+          ),
+        );
+        return;
+      }
+      if (loading && items.length === 0) {
+        listEl.append(el('div', { class: 'admin__hint', text: '正在加载公告…' }));
+        return;
+      }
+      if (items.length === 0) {
+        listEl.append(el('div', { class: 'admin__empty', text: '还没有发布过公告' }));
+        return;
+      }
+      for (const item of items) listEl.append(buildRow(item));
+    }
+
+    /* --------------------------------- 动作 -------------------------------- */
+
+    async function load({ silent = true } = {}) {
+      loading = true;
+      renderList();
+      try {
+        const data = await announcementsApi.adminList();
+        items = (Array.isArray(data?.items) ? data.items : []).map(normalizeAdminItem);
+        denied = false;
+      } catch (err) {
+        if (isForbidden(err)) {
+          denied = true;
+          items = [];
+        } else if (!silent) {
+          toast(humanError(err), { tone: 'danger', title: '公告加载失败' });
+        } else {
+          console.warn('[announcements] admin list failed', err);
+        }
+      } finally {
+        loading = false;
+        renderList();
+      }
+    }
+
+    async function act(kind, item) {
+      try {
+        if (kind === 'revoke') await announcementsApi.revoke(item.id);
+        else await announcementsApi.restore(item.id);
+        toast(kind === 'revoke' ? '公告已撤销，用户侧立即不可见' : '公告已恢复，用户侧重新可见', {
+          tone: 'ok',
+          title: '平台公告',
+        });
+        await load();
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '平台公告' });
+      }
+    }
+
+    function confirmDelete(item) {
+      openConfirmDialog({
+        title: '删除这条公告？',
+        desc: `「${item.title}」将被软删：用户侧立即不可见，管理端仍保留记录（审计用）。`,
+        confirmText: '删除',
+        onConfirm: async () => {
+          try {
+            await announcementsApi.remove(item.id);
+          } catch (err) {
+            // 让对话框显示原因，而不是关掉窗后弹一个看不懂的 toast
+            throw new Error(humanError(err));
+          }
+          toast('公告已删除（软删：用户侧立即不可见）', { tone: 'ok', title: '平台公告' });
+          await load();
+        },
+      });
+    }
+
+    async function submit() {
+      // 标题是单行纯文本：把换行折成空格，和服务端 parsePublishInput 的校验保持一致
+      const title = titleInput.value.replace(/[\r\n]+/g, ' ').trim();
+      const body = bodyInput.value.replace(/\r\n/g, '\n').trim();
+      const level = levelSelect.value === 'important' ? 'important' : 'normal';
+
+      if (!title) {
+        toast('请先填写标题', { tone: 'warn', title: '平台公告' });
+        titleInput.focus();
+        return;
+      }
+      if (title.length > MAX_TITLE) {
+        toast(`标题最多 ${MAX_TITLE} 字`, { tone: 'warn', title: '平台公告' });
+        return;
+      }
+      if (!body) {
+        toast('正文不能为空', { tone: 'warn', title: '平台公告' });
+        bodyInput.focus();
+        return;
+      }
+      if (body.length > MAX_BODY) {
+        toast(`正文最多 ${MAX_BODY} 字`, { tone: 'warn', title: '平台公告' });
+        return;
+      }
+
+      openConfirmDialog({
+        title: '发布这条公告？',
+        desc: '发布后，当前生效中的公告将进入 7 天保留期。用户下次打开「平台公告」就会看到这条内容。',
+        confirmText: '发布',
+        danger: false,
+        onConfirm: async () => {
+          try {
+            await announcementsApi.publish({ title, body, level });
+          } catch (err) {
+            throw new Error(humanError(err));
+          }
+          titleInput.value = '';
+          bodyInput.value = '';
+          levelSelect.value = 'normal';
+          clear(preview);
+          preview.dataset.mdState = '';
+          preview.append(previewEmpty());
+          toast('公告已发布', { tone: 'ok', title: '平台公告' });
+          await load();
+        },
+      });
+    }
+
+    renderList();
+    void load();
+  },
+
+  unmount() {
+    mountedRoot?.remove();
+    mountedRoot = null;
+  },
+};

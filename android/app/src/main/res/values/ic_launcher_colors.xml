@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 图标专用颜色，独立成文件，避免与 colors.xml 互相覆盖。 -->
+<resources>
+    <!-- 自适应图标背景：站点瓦片渐变的深色端（public/favicon.svg 的 #0a0b0c） -->
+    <color name="ic_launcher_background">#0A0B0C</color>
+</resources>

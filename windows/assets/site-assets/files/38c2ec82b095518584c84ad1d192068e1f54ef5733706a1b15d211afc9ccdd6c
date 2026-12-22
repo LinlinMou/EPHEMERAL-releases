@@ -1,0 +1,190 @@
+/* =============================================================================
+   栖鸟 / Ephemeral — 设计令牌
+   原创视觉：苔绿 × 墨色（Lichen & Ink）。刻意避开第三方平台的蓝白配色、圆角胶囊气泡
+   与黄脸表情，改用低饱和暖中性色 + 单侧不对称细描边 + 衬线字标。
+   两套主题共享同一组语义变量，切换主题时只换值，不换选择器。
+   ========================================================================== */
+
+:root {
+  /* ---- 字体 ---- */
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system,
+    "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font-display: "Iowan Old Style", "Palatino Linotype", "Noto Serif SC",
+    "Songti SC", Cambria, Georgia, serif;
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SFMono-Regular",
+    Consolas, monospace;
+
+  /* ---- 字号阶梯 ---- */
+  --text-2xs: 10.5px;
+  --text-xs: 11.5px;
+  --text-sm: 12.5px;
+  --text-md: 14px;
+  --text-lg: 15.5px;
+  --text-xl: 19px;
+  --text-2xl: 24px;
+  --text-3xl: 34px;
+  --text-4xl: 46px;
+
+  /* ---- 间距 ---- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-7: 32px;
+  --sp-8: 44px;
+  --sp-9: 64px;
+
+  /* ---- 圆角 ----
+     消息气泡使用 3 圆角 + 1 锐角的「折角」造型，和 IM 常见的全对称胶囊不同 */
+  --r-xs: 5px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
+  --r-pill: 999px;
+  --r-bubble: 14px;
+  --r-bubble-tail: 3px;
+
+  /* ---- 运动 ---- */
+  --dur-1: 110ms;
+  --dur-2: 180ms;
+  --dur-3: 280ms;
+  --dur-4: 420ms;
+  --dur-5: 640ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --ease-snap: cubic-bezier(0.2, 0.9, 0.2, 1);
+  --stagger-step: 26ms;
+
+  /* ---- 层级 ---- */
+  --z-rail: 20;
+  --z-sidebar: 30;
+  --z-dock: 40;
+  --z-popover: 60;
+  --z-dialog: 70;
+  --z-toast: 80;
+
+  /* ---- 结构 ---- */
+  --rail-w: 78px;
+  --sidebar-w: 316px;
+  --chat-max: 820px;
+  --header-h: 64px;
+
+  --scroll-thumb: color-mix(in oklab, currentColor 22%, transparent);
+}
+
+/* ------------------------------- 深色（默认） ------------------------------ */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0a0b0c;
+  --bg-soft: #0d0f11;
+  --surface: #111417;
+  --surface-2: #171b1f;
+  --surface-3: #1e2328;
+  --surface-translucent: rgba(17, 20, 23, 0.82);
+
+  --line: #23282e;
+  --line-soft: #191d21;
+  --line-strong: #313840;
+
+  --text: #e9ece7;
+  --text-dim: #a7ada7;
+  --text-mute: #707772;
+
+  /* 苔绿：品牌与自身消息的主色 */
+  --accent: #b7d47f;
+  --accent-strong: #cfe89b;
+  --accent-ink: #10140a;
+  --accent-soft: rgba(183, 212, 127, 0.13);
+  --accent-line: rgba(183, 212, 127, 0.32);
+
+  /* 状态色：只有点/图标着色，不铺满整块 */
+  --state-online: #6ecf96;
+  --state-away: #e5b45a;
+  --state-busy: #e8736a;
+  --state-dnd: #d95f57;
+  --state-offline: #69707a;
+  --state-invisible: #8b9298;
+
+  --danger: #e8736a;
+  --danger-soft: rgba(232, 115, 106, 0.12);
+  --warn: #e5b45a;
+  --ok: #6ecf96;
+
+  --bubble-in: #171b1f;
+  --bubble-in-line: #23282e;
+  --bubble-out: rgba(183, 212, 127, 0.11);
+  --bubble-out-line: rgba(183, 212, 127, 0.24);
+
+  --scrim: rgba(5, 6, 7, 0.62);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-2: 0 18px 44px -22px rgba(0, 0, 0, 0.85);
+  --shadow-pop: 0 24px 60px -20px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.04);
+
+  --grain-opacity: 0.035;
+  --glow-a: rgba(183, 212, 127, 0.055);
+  --glow-b: rgba(120, 140, 200, 0.04);
+
+  --avatar-mix: 34%;
+  --avatar-ink: #0c0f0a;
+}
+
+/* --------------------------------- 浅色 ---------------------------------- */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f3f2ec;
+  --bg-soft: #ecebe4;
+  --surface: #fbfaf6;
+  --surface-2: #efeee7;
+  --surface-3: #e5e4db;
+  --surface-translucent: rgba(251, 250, 246, 0.86);
+
+  --line: #dcdad0;
+  --line-soft: #e7e5db;
+  --line-strong: #c9c7bb;
+
+  --text: #1b1d19;
+  --text-dim: #565a53;
+  --text-mute: #868b82;
+
+  --accent: #55702f;
+  --accent-strong: #3d541f;
+  --accent-ink: #f8faf2;
+  --accent-soft: rgba(85, 112, 47, 0.1);
+  --accent-line: rgba(85, 112, 47, 0.28);
+
+  --state-online: #2f9e64;
+  --state-away: #b9841b;
+  --state-busy: #cc4c43;
+  --state-dnd: #b83f37;
+  --state-offline: #9aa096;
+  --state-invisible: #858b81;
+
+  --danger: #c0453c;
+  --danger-soft: rgba(192, 69, 60, 0.09);
+  --warn: #b9841b;
+  --ok: #2f9e64;
+
+  --bubble-in: #ecebe4;
+  --bubble-in-line: #dedcd2;
+  --bubble-out: rgba(85, 112, 47, 0.085);
+  --bubble-out-line: rgba(85, 112, 47, 0.22);
+
+  --scrim: rgba(27, 29, 25, 0.34);
+  --shadow-1: 0 1px 2px rgba(30, 33, 26, 0.08);
+  --shadow-2: 0 18px 44px -26px rgba(30, 33, 26, 0.4);
+  --shadow-pop: 0 24px 56px -24px rgba(30, 33, 26, 0.34), 0 0 0 1px rgba(30, 33, 26, 0.06);
+
+  --grain-opacity: 0.045;
+  --glow-a: rgba(85, 112, 47, 0.07);
+  --glow-b: rgba(70, 90, 150, 0.05);
+
+  --avatar-mix: 30%;
+  --avatar-ink: #f9fbf4;
+}

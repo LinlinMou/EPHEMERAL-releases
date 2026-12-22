@@ -1,0 +1,45 @@
+/** 超限音频附件的码率计划；只读元数据，预估时不解码整段音频。 */
+import { probeAudioDurationMs } from './media.js';
+
+export const AUDIO_FILE_TARGET_BYTES = 90 * 1024 * 1024;
+export const AUDIO_FILE_BITRATES = Object.freeze([320_000, 160_000, 80_000, 40_000, 20_000]);
+
+/** 20ms CBR Opus 帧，并为 WebM 块、Cluster 和文件头预留空间。 */
+export function estimateAudioFileBytes(durationMs, bitrate) {
+  if (!Number.isFinite(durationMs) || durationMs <= 0 || !AUDIO_FILE_BITRATES.includes(bitrate)) {
+    return Infinity;
+  }
+  const frames = Math.ceil(durationMs / 20) + 2;
+  return frames * (Math.ceil(bitrate / 400) + 8) + Math.ceil((frames * 20) / 30_000) * 32 + 4096;
+}
+
+/** 严格按最高可行档位选择；全部档位超预算时返回 null。 */
+export function audioCompressionPlan(size, durationMs) {
+  if (!Number.isFinite(size) || size <= 0 || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  for (const bitrate of AUDIO_FILE_BITRATES) {
+    const estimatedBytes = estimateAudioFileBytes(durationMs, bitrate);
+    if (estimatedBytes <= AUDIO_FILE_TARGET_BYTES) {
+      return {
+        durationMs,
+        sourceBitsPerSecond: Math.round((size * 8000) / durationMs),
+        bitrate,
+        estimatedBytes,
+      };
+    }
+  }
+  return null;
+}
+
+export async function probeAudioCompression(file) {
+  const durationMs = await probeAudioDurationMs(file);
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    throw new Error('无法读取音频时长，不能安全估算压缩后大小，已取消发送');
+  }
+  const plan = audioCompressionPlan(file.size, durationMs);
+  if (!plan) {
+    throw new Error('音频过长，20 kbps 档位预计仍超过 90 MB，无法发送');
+  }
+  return plan;
+}

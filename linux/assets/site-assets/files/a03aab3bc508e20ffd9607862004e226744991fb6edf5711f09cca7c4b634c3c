@@ -1,0 +1,1361 @@
+/**
+ * 富媒体传输层：上传（带进度）、带鉴权的二进制读取、**两级缓存**、内容寻址去重。
+ *
+ * 为什么不能直接用 <img src="/api/media/xxx">：
+ *   服务端的 /api/media/:id 与 /uploads/:id 都要求 `Authorization: Bearer <jwt>`，
+ *   而 <img>/<audio>/<a download> 这些元素发不出自定义头（浏览器的既有设计）。
+ *   把 token 塞进 URL 又会让凭据进访问日志/Referer，所以默认先走
+ *   `fetch(auth) → Blob → URL.createObjectURL()`；图片首屏则优先申请短时签名的内联 URL，
+ *   让浏览器原生 `<img>` 直接流式接收并解码，旧服务端自动退回 Blob 路径。
+ *   CSP 里已经放开了 `img-src blob:` 与 `media-src blob:`，签名 URL 仍是同源 `/api`。
+ *
+ * 两级缓存（v19）：
+ *   1) 内存 LRU（条数 + 字节数双上限，见 CACHE_MAX_*）：一次会话里翻来覆去就是那些图；
+ *   2) 本机 IndexedDB（db.js 的 mediaMeta / mediaBlobs）：**页面重开、浏览器重启、
+ *      清掉浏览器「缓存的图片和文件」都还在**，二次加载直接命中、不发请求。
+ *      它是「聊天记录的一部分」：清空本地记录会一起清，本地导入导出会带上，
+ *      加密上云**不带**（备份里只有文本，见 backup.js）。
+ *      配置见设置页「存储 → 媒体缓存」：v75 起**默认不限**，用户可设上限，
+ *      超出按最久未访问淘汰（键 `mediaCacheLimitBytes`，见 MEDIA_CACHE_LIMIT_KEY）；
+ *      设置页另外可以按会话/按文件清理。
+ *
+ * 内容寻址去重（v17，另一种「缓存」）：
+ *   上传（甚至压缩）之前先用 hash.js 算出内容键，问服务器有没有同样的内容；
+ *   有就直接复用那个 media id —— 不传、不压。详见 hash.js 的注释。
+ */
+
+import { ApiError, api, getToken } from './api.js';
+import { apiUrl } from './config.js';
+import * as db from './db.js';
+
+/** 与后端 src/config.ts 的 MEDIA_MAX_BYTES 默认值保持一致（100MB） */
+export const MEDIA_MAX_BYTES = 100 * 1024 * 1024;
+/** 超过这个体积的图片不自动拉取，改成「点击加载」，避免一屏大图把内存吃光 */
+export const IMAGE_AUTO_MAX_BYTES = 24 * 1024 * 1024;
+
+/**
+ * 文件下载走「短时签名 URL + 浏览器原生下载」的体积门槛（v81）。
+ * 小文件用 blob 一次请求更划算（还能进本机缓存）；超过 1MB 后，
+ * 先拿签名链接让浏览器直接落盘，弱网下才有进度/续传可言。
+ */
+const DIRECT_DOWNLOAD_MIN_BYTES = 1 * 1024 * 1024;
+
+/** 缓存上限：最多 48 个 blob / 64MB（内存，一次会话内的反复查看） */
+const CACHE_MAX_ENTRIES = 48;
+const CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * 本机（IndexedDB）媒体缓存：
+ *   单个文件超过 MEDIA_CACHE_ENTRY_MAX 不落盘（几 MB 的图/语音才是常态，
+ *   云盘级别的大文件每次读盘反而是负优化）；
+ *   总量上限走**用户设置**（v75，见下方 MEDIA_CACHE_LIMIT_KEY）：默认**不限**，
+ *   用户可以在设置页「存储 → 媒体缓存」选一个上限，超出按「最久未访问」淘汰。
+ * 这两个数字都能在 docs/frontend.md「媒体缓存」一节找到。
+ */
+export const MEDIA_CACHE_ENTRY_MAX = 24 * 1024 * 1024;
+/**
+ * 历史常量：v19–v74 的固定总量上限（256MB）。
+ * v75 起总量改为用户可配、默认不限，默认路径**不再无条件用它**；
+ * 只在调用方没给上限、又需要一句「旧版默认值」兜底时保留（文档与迁移用）。
+ */
+export const MEDIA_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+
+/**
+ * 「本机媒体缓存上限」的 kv 键（字节）。`0` / 没有这行 = **不限**（v75 默认）。
+ *
+ * 为什么直接写字面量而不 import media-cache-panel.js：那个组件本身 import 本模块，
+ * 反向 import 会形成循环（面板 → media → 面板）。设置页写入的也是同一个键，
+ * 两边必须字面量一致 —— 改名字要同时改这里与 components/media-cache-panel.js。
+ */
+const MEDIA_CACHE_LIMIT_KEY = 'mediaCacheLimitBytes';
+
+/**
+ * 按用户设置的上限淘汰本机缓存。**不阻断写缓存**：查询/淘汰失败就当作没配上限
+ * （能用上缓存比「因为淘汰失败而干脆不缓存」重要得多）。
+ *
+ * 绝不能把 0 传给 `db.trimMediaCache`：那里的语义是「总量 > 0 就淘汰」，
+ * 传 0 等于把整个缓存清空。所以 0 在这里必须直接 return。
+ *
+ * @param {string} keepId 刚写入的那一条（淘汰时跳过它，避免「刚存进去就被删」）
+ * @returns {Promise<number>} 被淘汰的条数
+ */
+async function trimToConfiguredLimit(keepId = '') {
+  try {
+    const raw = await db.kvGet(MEDIA_CACHE_LIMIT_KEY, 0);
+    const limit = Number(raw) || 0;
+    if (!(limit > 0)) return 0;
+    const { removed } = await db.trimMediaCache(limit, keepId);
+    if (removed > 0) {
+      console.info(`[media] 本机缓存超过设置的上限，按最久未访问淘汰了 ${removed} 个文件`);
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+/** id -> { url, size }（Map 的插入顺序即 LRU 顺序） */
+const entries = new Map();
+/** id -> Promise<string>（并发合并） */
+const inflight = new Map();
+
+/**
+ * 图片气泡缩略图缓存（v81）：与 entries 分开，避免 `peekMediaUrl(id)`（设置页判断
+ * 「共享的 blob URL 能不能 revoke」）把缩略图误当原图；容量也单独收紧
+ * （缩略图 15–45KB，200 条约 4MB）。
+ */
+const THUMB_MAX_ENTRIES = 200;
+const THUMB_MAX_BYTES = 16 * 1024 * 1024;
+const thumbEntries = new Map();
+const thumbInflight = new Map();
+/** 已经确认「服务端没有这张缩略图」的 id（旧消息 / Bot 入站 / 上传没带），不再重复请求 */
+const noThumbIds = new Set();
+/**
+ * 语音流式播放用到的 MediaSource blob URL（v81）。这些 URL 由播放器持有，
+ * 不能像普通 blob URL 那样随 LRU 淘汰，只能在退出登录/清空缓存时统一释放。
+ */
+const streamUrls = new Map();
+
+/* --------------------------------- 工具 ---------------------------------- */
+
+/**
+ * 从消息体里取出媒体 id。允许三种书写，方便 Bot 作者：
+ *   `3f2b…`（裸 uuid） / `media:3f2b…` / `/api/media/3f2b…`
+ */
+export function mediaIdFrom(body) {
+  if (typeof body !== 'string') return null;
+  const raw = body.trim();
+  if (!raw) return null;
+  const prefixed = raw.startsWith('media:') ? raw.slice(6) : raw.replace(/^.*\/api\/media\//, '');
+  const match = UUID_RE.exec(prefixed);
+  return match ? match[0].toLowerCase() : null;
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** 语音时长：3.4s → 0:03 */
+export function formatDuration(ms) {
+  const total = Math.max(0, Math.round(Number(ms) || 0) / 1000);
+  const minutes = Math.floor(total / 60);
+  const seconds = Math.floor(total % 60);
+  return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
+}
+
+/**
+ * 「不是语音」的音频：MIDI 一族（.mid/.midi/.rmi/.kar…）与音色库。
+ *
+ * 它们确实带 audio/ 前缀（甚至 `audio/midi`），但浏览器没有 MIDI 合成器，
+ * 塞进语音条只会得到一个永远播不出来的气泡；而且 MIDI 是编曲文件、不是人声留言。
+ * 因此它们不进「压缩语音条」通道：MIDI 会额外提供一个「浏览器合成成语音条」的选项
+ * （见 midi.js），音色库等其它二进制仍然只按文件发送。
+ */
+const NON_VOICE_AUDIO_MIME = /^audio\/(midi|x-midi|sp-midi|midi-stream|x-midi-stream|rmi)$/i;
+const NON_VOICE_AUDIO_EXT = /\.(mid|midi|rmi|kar|mus|sf2|sf3|sfz|dls|mxl)$/i;
+/**
+ * 能被前端合成成语音条的「MIDI 歌曲」扩展名。
+ *
+ * 为什么把 rmi/kar/mus 也算进来：它们是 MIDI 的变体/包裹格式（.rmi 是 RIFF 包的 RMID、
+ * .kar 是带歌词的 MIDI、.mus 是某些作曲软件的裸 MIDI），在 QQ/微信/网盘里很常见。
+ * 只认 .mid/.midi 时这些文件会被当成普通文件**直接发出去** —— 用户看到的现象就是
+ * 「选了 MIDI 但没弹选择框」（v44 线上反馈）。音色库（sf2/sf3/sfz/dls/mxl）不是歌曲，不算。
+ */
+const MIDI_SONG_EXT = /\.(mid|midi|rmi|kar|mus)$/i;
+
+/** 这个文件能不能当语音条发送（true = 音频且不是 MIDI 一族） */
+export function isVoiceCandidate(file) {
+  if (!file) return false;
+  const name = String(file.name ?? '').toLowerCase();
+  if (NON_VOICE_AUDIO_EXT.test(name)) return false;
+  const mime = String(file.type ?? '').toLowerCase();
+  if (NON_VOICE_AUDIO_MIME.test(mime)) return false;
+  return mime.startsWith('audio/') || /\.(mp3|wav|wave|flac|m4a|aac|ogg|oga|opus|weba|aiff|aif|amr|wma)$/i.test(name);
+}
+
+/** MIDI 一族：浏览器不会播放，但可以在前端合成成语音条（见 midi.js） */
+export function isMidiFile(file) {
+  if (!file) return false;
+  const name = String(file.name ?? '').toLowerCase();
+  const mime = String(file.type ?? '').toLowerCase();
+  return NON_VOICE_AUDIO_MIME.test(mime) || MIDI_SONG_EXT.test(name);
+}
+
+/**
+ * 扩展名和 MIME 都认不出来时，用魔术字节兜底。
+ *
+ * 两种容器都要认：
+ *   - Standard MIDI File：文件头就是 `MThd`；
+ *   - RIFF 包裹的 MIDI（.rmi）：`RIFF....RMID`，`MThd` 在 20 字节之后。
+ *
+ * 为什么需要：不少环境下 MIDI 的 MIME 是空串或 `application/octet-stream`（手机浏览器、
+ * 从压缩包/网盘下载后改了名的文件、没有扩展名的 .mid），只看名字/类型会把它当普通文件
+ * 直接发出去 —— 用户看到的现象就是「选了 MIDI 但没弹那个选择框」。
+ */
+export async function looksLikeMidi(file) {
+  if (!file || typeof file.slice !== 'function' || !Number(file.size)) return false;
+  try {
+    const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    if (head.length < 8) return false;
+    // 'MThd'
+    if (head[0] === 0x4d && head[1] === 0x54 && head[2] === 0x68 && head[3] === 0x64) return true;
+    // 'RIFF' + 'RMID'
+    const isRiff = head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46;
+    const isRmid = head[8] === 0x52 && head[9] === 0x4d && head[10] === 0x49 && head[11] === 0x44;
+    return isRiff && isRmid;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 估算一个音频文件的时长（毫秒）；拿不到就返回 0（气泡先显示 0:00，播放时再补）。
+ *
+ * 先用 <audio> 的元数据（不解码整段，几百 KB 的大文件也很快），
+ * 失败再退回 WebAudio 解码（≤24MB 才试，避免把手机内存吃光）。
+ */
+export async function probeAudioDurationMs(file) {
+  if (!file || typeof file.arrayBuffer !== 'function' || !Number(file.size)) return 0;
+
+  const viaElement = await new Promise((resolve) => {
+    let objectUrl = '';
+    try {
+      objectUrl = URL.createObjectURL(file);
+    } catch {
+      resolve(0);
+      return;
+    }
+    const audio = new Audio();
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      audio.src = '';
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        /* ignore */
+      }
+      resolve(Number.isFinite(value) && value > 0 ? Math.round(value) : 0);
+    };
+    const timer = window.setTimeout(() => finish(0), 4000);
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => finish((Number.isFinite(audio.duration) ? audio.duration : 0) * 1000);
+    audio.onerror = () => finish(0);
+    audio.src = objectUrl;
+  });
+  if (viaElement > 0) return viaElement;
+  if (file.size > 24 * 1024 * 1024) return 0;
+
+  const Ctor = window.AudioContext ?? window.webkitAudioContext;
+  if (typeof Ctor !== 'function') return 0;
+  let context = null;
+  try {
+    context = new Ctor();
+    const buffer = await context.decodeAudioData(await file.arrayBuffer());
+    const durationMs = Math.round((buffer.duration || 0) * 1000);
+    return Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  } catch {
+    return 0;
+  } finally {
+    try {
+      context?.close?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 按 MIME（必要时参考扩展名）判断该用哪种气泡。
+ *
+ * 注意：音频文件**不再默认**走语音条 —— 需要用户先选「语音条（压缩）」还是「文件」，
+ * 这一步在 composer 里做；这里只给出「它是不是语音候选」。
+ */
+export function kindOfFile(file) {
+  const mime = String(file?.type ?? '').toLowerCase();
+  const name = String(file?.name ?? '').toLowerCase();
+  if (mime.startsWith('image/')) return 'image';
+  if (isVoiceCandidate(file)) return 'audio';
+  if (mime.startsWith('video/')) return 'file';
+  if (/\.(png|jpe?g|gif|webp|avif|bmp)$/.test(name)) return 'image';
+  return 'file';
+}
+
+/**
+ * 「发送文件」按钮的 accept。
+ *
+ * 除了 MIME 通配，**必须**再列一遍 MIDI 一族的扩展名：部分系统/浏览器没有给 .mid
+ * 注册 MIME（文件类型是空串），这时打开对话框会把它当成「不匹配任何 accept」灰掉，
+ * 用户根本选不到文件 —— 表现就是「想发 MIDI，但连选择框都不认它」。
+ */
+export const ACCEPT_ANY =
+  'image/*,audio/*,video/*,text/plain,text/markdown,text/csv,application/json,' +
+  'application/pdf,application/zip,application/x-7z-compressed,application/x-rar-compressed,' +
+  'application/gzip,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,' +
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document,' +
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,' +
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation,' +
+  'application/octet-stream,' +
+  '.mid,.midi,.rmi,.kar,.mus,.mxl,.sf2';
+
+export const ACCEPT_IMAGE = 'image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp';
+
+/* --------------------------------- 缓存 ---------------------------------- */
+
+function touch(id) {
+  const entry = entries.get(id);
+  if (!entry) return;
+  entries.delete(id);
+  entries.set(id, entry);
+}
+
+function evict() {
+  let total = 0;
+  for (const entry of entries.values()) total += entry.size;
+
+  while (entries.size > CACHE_MAX_ENTRIES || total > CACHE_MAX_BYTES) {
+    const oldest = entries.entries().next();
+    if (oldest.done) break;
+    const [id, entry] = oldest.value;
+    entries.delete(id);
+    total -= entry.size;
+    try {
+      URL.revokeObjectURL(entry.url);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function touchThumb(key) {
+  const entry = thumbEntries.get(key);
+  if (!entry) return;
+  thumbEntries.delete(key);
+  thumbEntries.set(key, entry);
+}
+
+function evictThumbs() {
+  let total = 0;
+  for (const entry of thumbEntries.values()) total += entry.size;
+  while (thumbEntries.size > THUMB_MAX_ENTRIES || total > THUMB_MAX_BYTES) {
+    const oldest = thumbEntries.entries().next();
+    if (oldest.done) break;
+    const [key, entry] = oldest.value;
+    thumbEntries.delete(key);
+    total -= entry.size;
+    try {
+      URL.revokeObjectURL(entry.url);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** 退出登录/清空记录时调用：释放所有 blob URL */
+export function releaseMediaCache() {
+  for (const entry of entries.values()) {
+    try {
+      URL.revokeObjectURL(entry.url);
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const entry of thumbEntries.values()) {
+    try {
+      URL.revokeObjectURL(entry.url);
+    } catch {
+      /* ignore */
+    }
+  }
+  entries.clear();
+  inflight.clear();
+  thumbEntries.clear();
+  thumbInflight.clear();
+  noThumbIds.clear();
+  for (const url of streamUrls.values()) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      /* ignore */
+    }
+  }
+  streamUrls.clear();
+}
+
+/** 已缓存则返回 blob URL，否则 null（用于「先显示、没有就算了」的场景） */
+export function peekMediaUrl(id) {
+  const key = String(id ?? '').toLowerCase();
+  const entry = entries.get(key);
+  if (!entry) return null;
+  touch(key);
+  return entry.url;
+}
+
+/* -------------------------------- 读取 -------------------------------- */
+
+function mediaFetchError(status) {
+  if (status === 401) {
+    return new ApiError({ status, code: 'unauthorized', message: '登录状态已失效，无法加载媒体' });
+  }
+  if (status === 404) {
+    return new ApiError({ status, code: 'media_expired', message: '文件已过期（服务端只保留 7 天）' });
+  }
+  return new ApiError({ status, code: 'http_error', message: `加载失败 (${status})` });
+}
+
+async function fetchMediaBlob(id, pathSuffix = '') {
+  const token = getToken();
+  if (!token) throw new ApiError({ code: 'unauthorized', message: '登录状态已失效' });
+
+  let response;
+  try {
+    response = await fetch(apiUrl(`/media/${encodeURIComponent(id)}${pathSuffix}`), {
+      headers: { Authorization: `Bearer ${token}` },
+      // 原图/语音保持 no-store（7 天临时缓存 + 私密内容，只信本机 IndexedDB）；
+      // 缩略图由服务端给了 `private, max-age=86400`，这里允许浏览器私有缓存兜底。
+      cache: pathSuffix ? 'default' : 'no-store',
+      credentials: 'omit',
+    });
+  } catch {
+    throw new ApiError({ code: 'network', message: '网络中断，无法加载文件' });
+  }
+  if (!response.ok) throw mediaFetchError(response.status);
+  return response.blob();
+}
+
+/* ---------------------------- 本机缓存（IndexedDB） --------------------------- */
+
+/** 从本地缓存取字节；任何异常都当「没有」——不能因为缓存坏了就看不了图 */
+async function readCachedBlob(id) {
+  try {
+    return await db.getMediaCache(id);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 落盘（fire & forget，不阻塞渲染）。失败不影响当前这一张：
+ * 隐私模式、配额满、别的标签页升级数据库都可能失败，那就退化成只用内存缓存。
+ */
+function persistBlob(id, blob, context) {
+  if (!blob || blob.size === 0 || blob.size > MEDIA_CACHE_ENTRY_MAX) return;
+  void (async () => {
+    try {
+      await db.putMediaCache({ id, ...context }, blob);
+      // v75：总量上限来自用户设置（默认不限）；失败不影响这次写入
+      await trimToConfiguredLimit(id);
+    } catch {
+      /* 只用内存缓存也能正常聊天 */
+    }
+  })();
+}
+
+/**
+ * 把刚拿到的一份字节直接放进本机缓存。
+ *
+ * 用途：自己上传/命中服务器缓存之后，手上本来就有原始文件，
+ * 没必要再从服务器拉一遍才能看自己的图。
+ *
+ * @returns {Promise<number>} 落盘成功的字节数（0 = 没落盘）
+ */
+export async function seedMediaCache(id, blob, context = {}) {
+  const key = String(id ?? '').toLowerCase();
+  if (!key || !(blob instanceof Blob) || blob.size === 0) return 0;
+  if (!entries.has(key) && blob.size <= CACHE_MAX_BYTES) {
+    try {
+      entries.set(key, { url: URL.createObjectURL(blob), size: blob.size, type: blob.type });
+      evict();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (blob.size > MEDIA_CACHE_ENTRY_MAX) return 0;
+  try {
+    await db.putMediaCache({ id: key, ...context }, blob);
+    // v75：同上，上限来自用户设置（0 = 不限，直接跳过淘汰）
+    await trimToConfiguredLimit(key);
+    return blob.size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 「这个内容我是不是已经有了」——上传/压缩之前的询问。
+ *
+ * @param {string|string[]} keys hash.js 算出的内容键
+ * @returns {Promise<Map<string, { id: string, url: string, name: string, size: number, mime: string }>>}
+ */
+export async function lookupMediaCache(keys) {
+  const list = (Array.isArray(keys) ? keys : [keys]).filter(
+    (key) => typeof key === 'string' && key.length > 0,
+  );
+  const token = getToken();
+  if (list.length === 0 || !token) return new Map();
+  try {
+    const data = await api.mediaCacheLookup(token, list);
+    const hits = new Map();
+    for (const hit of data?.hits ?? []) {
+      if (!hit || typeof hit.key !== 'string' || !hit.media?.id) continue;
+      hits.set(hit.key, { ...normalise(hit.media), cached: true });
+    }
+    return hits;
+  } catch {
+    // 探测失败（离线/超时）就当没有：照常压缩 + 上传，功能不受影响
+    return new Map();
+  }
+}
+
+/**
+ * 取一个可用的 blob: URL。
+ *
+ * 顺序：内存 LRU → 本机 IndexedDB → 网络。命中后两种都会补进内存 LRU；
+ * 从网络拿到的会异步落盘，下次（哪怕换了页面/重启浏览器）就不再发请求。
+ * 超过缓存上限的文件不进缓存（返回的 URL 由调用方负责 revoke）。
+ *
+ * @param {string} id 媒体 id
+ * @param {{ peerId?: string, messageId?: string, kind?: 'image'|'audio'|'file',
+ *           name?: string, mime?: string }} [context] 缓存归属（设置页按会话清理要用）
+ */
+/**
+ * 取原图的短时内联 URL。未命中本机缓存时直接交给 img，浏览器会边下载边解码；
+ * 旧服务端没有 view-url 时退回带 JWT 的 Blob 路径。
+ */
+export async function mediaInlineUrl(id, context = {}) {
+  const key = String(id ?? '').toLowerCase();
+  if (!key) throw new ApiError({ code: 'invalid_request', message: '缺少媒体 ID' });
+  const cached = entries.get(key);
+  if (cached) {
+    touch(key);
+    return cached.url;
+  }
+  const local = await readCachedBlob(key);
+  if (local) {
+    const url = URL.createObjectURL(local);
+    if (local.size <= CACHE_MAX_BYTES) {
+      entries.set(key, { url, size: local.size, type: local.type });
+      evict();
+    }
+    void db.touchMediaCache(key).catch(() => {});
+    return url;
+  }
+  const token = getToken();
+  if (!token) throw new ApiError({ code: 'unauthorized', message: '登录状态已失效' });
+  try {
+    const data = await api.mediaViewUrl(token, key);
+    if (typeof data?.url === 'string' && data.url.startsWith('/api/media/')) return data.url;
+  } catch {
+    // 旧服务端或签名接口暂时不可用：保持原有 Blob 方案。
+  }
+  return mediaObjectUrl(key, context);
+}
+
+export function mediaObjectUrl(id, context = {}) {
+  const key = String(id ?? '').toLowerCase();
+  if (!key) return Promise.reject(new ApiError({ code: 'invalid_request', message: '缺少媒体 ID' }));
+
+  const cached = entries.get(key);
+  if (cached) {
+    touch(key);
+    return Promise.resolve(cached.url);
+  }
+
+  const running = inflight.get(key);
+  if (running) return running;
+
+  const task = (async () => {
+    const local = await readCachedBlob(key);
+    let blob = local;
+    if (blob) {
+      // 从本机缓存命中：刷新 LRU 时间戳（淘汰按它排序），不发任何请求
+      void db.touchMediaCache(key).catch(() => {});
+    } else {
+      blob = await fetchMediaBlob(key);
+    }
+    const url = URL.createObjectURL(blob);
+    if (blob.size <= CACHE_MAX_BYTES) {
+      entries.set(key, { url, size: blob.size, type: blob.type });
+      evict();
+    }
+    if (!local) persistBlob(key, blob, context);
+    return url;
+  })().finally(() => inflight.delete(key));
+
+  inflight.set(key, task);
+  return task;
+}
+
+/**
+ * 取图片气泡缩略图（v81）。顺序：内存 → 本机 IndexedDB → `GET /api/media/:id/thumb`。
+ *
+ * 与原图**完全分开**：缩略图只用于气泡首屏（480px 长边 WebP，通常 15–45KB），
+ * 点开大图仍然走 `mediaObjectUrl(id)` 拿原图。服务端没有缩略图（旧消息 / Bot 入站 /
+ * 上传时浏览器不支持 OffscreenCanvas）返回 404，这里抛 `thumb_missing`，
+ * 由调用方退回原图 —— 一次 404 之后同 id 不再重试。
+ *
+ * @param {string} id 媒体 id
+ * @returns {Promise<string>} blob: URL
+ */
+export function mediaThumbUrl(id) {
+  const key = String(id ?? '').toLowerCase();
+  if (!key) return Promise.reject(new ApiError({ code: 'invalid_request', message: '缺少媒体 ID' }));
+
+  const cached = thumbEntries.get(key);
+  if (cached) {
+    touchThumb(key);
+    return Promise.resolve(cached.url);
+  }
+  if (noThumbIds.has(key)) {
+    return Promise.reject(new ApiError({ status: 404, code: 'thumb_missing', message: '没有缩略图' }));
+  }
+  const running = thumbInflight.get(key);
+  if (running) return running;
+
+  const task = (async () => {
+    let blob = null;
+    try {
+      blob = await db.getMediaThumb(key);
+    } catch {
+      blob = null;
+    }
+    if (!blob) {
+      try {
+        blob = await fetchMediaBlob(key, '/thumb');
+      } catch (err) {
+        if (err?.status === 404) {
+          noThumbIds.add(key);
+          throw new ApiError({ status: 404, code: 'thumb_missing', message: '没有缩略图' });
+        }
+        throw err;
+      }
+      void db.putMediaThumb(key, blob).catch(() => {});
+    }
+    const url = URL.createObjectURL(blob);
+    if (blob.size <= THUMB_MAX_BYTES) {
+      thumbEntries.set(key, { url, size: blob.size });
+      evictThumbs();
+    }
+    return url;
+  })().finally(() => thumbInflight.delete(key));
+
+  thumbInflight.set(key, task);
+  return task;
+}
+
+/**
+ * 把刚生成/刚拿到的缩略图直接塞进本机缓存（发送方上传时用，避免自己再拉一遍）。
+ * @returns {Promise<number>} 落盘成功的字节数（0 = 没落盘）
+ */
+export async function seedMediaThumb(id, blob) {
+  const key = String(id ?? '').toLowerCase();
+  if (!key || !(blob instanceof Blob) || blob.size === 0) return 0;
+  noThumbIds.delete(key);
+  if (!thumbEntries.has(key) && blob.size <= THUMB_MAX_BYTES) {
+    try {
+      thumbEntries.set(key, { url: URL.createObjectURL(blob), size: blob.size });
+      evictThumbs();
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    await db.putMediaThumb(key, blob);
+    return blob.size;
+  } catch {
+    return 0;
+  }
+}
+
+/* --------------------------- 语音流式播放（v81） --------------------------- */
+
+/** 小于这个体积的语音不值得折腾流式（一次请求就下载完了） */
+const STREAM_MIN_BYTES = 128 * 1024;
+/** 只有这两种容器在 Chrome/Edge/Firefox 的 MSE 里有 Opus 音频支持（Safari 不支持 → 回退 blob） */
+const STREAM_MIME_RE = /^audio\/(?:webm|ogg)$/i;
+
+/**
+ * 这条媒体能不能用 MediaSource 边下边播。
+ * 返回 false 时调用方走原来的「整段 blob」路径（Safari / mp3 / 小文件）。
+ */
+export function canStreamMedia(mime) {
+  const type = String(mime || '').toLowerCase().split(';')[0].trim();
+  if (!STREAM_MIME_RE.test(type)) return false;
+  const MediaSourceCtor = window.MediaSource ?? window.ManagedMediaSource;
+  if (typeof MediaSourceCtor?.isTypeSupported !== 'function') return false;
+  return [`${type}; codecs="opus"`, type].some((candidate) => {
+    try {
+      return MediaSourceCtor.isTypeSupported(candidate);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * 语音条播放用的 URL（v81）：**不再等整段下载完**。
+ *
+ * 顺序：
+ *   1) 内存 / 本机 IndexedDB 已有字节 → 普通 blob URL（最快，且零网络）；
+ *   2) 没有缓存、浏览器支持 MSE、文件 ≥128KB → 开一条 fetch 流，边收边 appendBuffer，
+ *      立刻返回 MediaSource 的 blob URL；播放器 `audio.play()` 会等第一段数据到了就开始响；
+ *      同时把收到的分片拼成 Blob 落本机缓存（**只下载一次**，二次播放仍然秒开）；
+ *   3) 其它情况（Safari / mp3 / 小文件）→ 原来的媒体整段下载。
+ *
+ * 关键取舍：MSE 兼容面不足时**必须**能退回 3；不能为了「流式」让 iOS 播不了语音。
+ *
+ * @param {string} id 媒体 id
+ * @param {{ mime?: string, size?: number, durationMs?: number, peerId?: string, messageId?: string,
+ *           kind?: string, name?: string }} [context]
+ * @returns {Promise<string>} 可交给 `<audio src>` 的 blob: URL
+ */
+export async function mediaStreamUrl(id, context = {}) {
+  const key = String(id ?? '').toLowerCase();
+  if (!key) throw new ApiError({ code: 'invalid_request', message: '缺少媒体 ID' });
+
+  // 1) 内存 → IndexedDB：命中就直接用缓存，不做任何网络请求
+  const cached = entries.get(key);
+  if (cached) {
+    touch(key);
+    return cached.url;
+  }
+  const local = await readCachedBlob(key).catch(() => null);
+  if (local) {
+    const url = URL.createObjectURL(local);
+    if (local.size <= CACHE_MAX_BYTES) {
+      entries.set(key, { url, size: local.size, type: local.type });
+      evict();
+    }
+    void db.touchMediaCache(key).catch(() => {});
+    return url;
+  }
+
+  // 2) 流式：体积不够 / 容器不支持 / 浏览器不支持都退回整段下载
+  const size = Number(context.size) || 0;
+  // 超过本机缓存单条上限的语音不流式：chunks + 最终 Blob 两份内存不划算
+  if (size < STREAM_MIN_BYTES || size > MEDIA_CACHE_ENTRY_MAX || !canStreamMedia(context.mime)) {
+    return mediaObjectUrl(key, context);
+  }
+  // 同一条语音正在流式播放/已经建过 MediaSource：复用同一个 URL，
+  // 避免「切走再点一次」又开第二条下载（弱网下会白耗一倍流量）。
+  const existingStream = streamUrls.get(key);
+  if (existingStream) return existingStream;
+
+  const token = getToken();
+  if (!token) throw new ApiError({ code: 'unauthorized', message: '登录状态已失效' });
+  let response;
+  try {
+    response = await fetch(apiUrl(`/media/${encodeURIComponent(key)}`), {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch {
+    throw new ApiError({ code: 'network', message: '网络中断，无法加载语音' });
+  }
+  if (!response.ok) throw mediaFetchError(response.status);
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    // 老浏览器/环境没有 ReadableStream：已经拿到 response，只能整段读
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    void persistBlob(key, blob, context);
+    return url;
+  }
+
+  const type = `${String(context.mime).toLowerCase().split(';')[0].trim()}; codecs="opus"`;
+  const mediaSource = new MediaSource();
+  const url = URL.createObjectURL(mediaSource);
+  streamUrls.set(key, url);
+
+  const chunks = [];
+  const queue = [];
+  let sourceBuffer = null;
+  let streamDone = false;
+  let appendFailed = false;
+
+  const pump = () => {
+    if (!sourceBuffer || sourceBuffer.updating || appendFailed) return;
+    const next = queue.shift();
+    if (next) {
+      try {
+        sourceBuffer.appendBuffer(next);
+      } catch {
+        appendFailed = true;
+      }
+      return;
+    }
+    if (streamDone && mediaSource.readyState === 'open') {
+      try {
+        mediaSource.endOfStream();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  mediaSource.addEventListener('sourceopen', () => {
+    try {
+      sourceBuffer = mediaSource.addSourceBuffer(type);
+    } catch {
+      appendFailed = true;
+      return;
+    }
+    sourceBuffer.addEventListener('updateend', pump);
+    // 声明时长：播放器的进度条/剩余时间不用等元数据解析完
+    const durationMs = Number(context.durationMs) || 0;
+    if (durationMs > 0) {
+      try {
+        mediaSource.duration = durationMs / 1000;
+      } catch {
+        /* ignore */
+      }
+    }
+    pump();
+  });
+
+  void (async () => {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        // fetch 的 chunk 可能与内部缓冲共享，复制一份再持有（同时给 MSE 与最终 Blob 用）
+        const copy = value.slice();
+        chunks.push(copy);
+        queue.push(copy);
+        pump();
+      }
+    } catch {
+      /* 网络中断：已经收到的部分照常播放，拼好的部分仍然缓存 */
+    }
+    streamDone = true;
+    try {
+      if (chunks.length > 0) {
+        const blob = new Blob(chunks, { type: String(context.mime || 'audio/webm') });
+        void seedMediaCache(key, blob, context);
+      }
+    } catch {
+      /* ignore */
+    }
+    pump();
+  })();
+
+  return url;
+}
+
+/** 容器/编码 → 扩展名（只覆盖媒体里常见的那几种，其余原样不动） */
+const EXTENSION_BY_TYPE = {
+  'audio/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/amr': 'amr',
+  'audio/flac': 'flac',
+  'audio/midi': 'mid',
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+};
+
+/**
+ * 下载时按**字节的真实容器**纠正扩展名。
+ *
+ * 为什么不能直接用消息里的名字：服务端可以把同一段音频重新编码（例如把入库的
+ * 10 MB WAV 语音转成 Opus/WebM），已经存在的消息元数据（名字/mime）改不了 ——
+ * 端到端加密，服务端碰不到。老消息就会变成「名字叫 record.wav、内容是 WebM」，
+ * 用户下载下来任何播放器都放不响。名字沿用，扩展名跟着真实类型走。
+ */
+export function correctedDownloadName(name, type) {
+  const base = String(name || 'download').slice(0, 128);
+  const extension = EXTENSION_BY_TYPE[String(type || '').toLowerCase().split(';')[0].trim()];
+  if (!extension) return base;
+  const lastDot = base.lastIndexOf('.');
+  const hasExtension = lastDot > 0 && lastDot < base.length - 1;
+  if (hasExtension && base.slice(lastDot + 1).toLowerCase() === extension) return base;
+  return `${hasExtension ? base.slice(0, lastDot) : base}.${extension}`;
+}
+
+/** 触发浏览器下载（blob URL + <a download>，文件名用对方发来的原始名） */
+export async function downloadMedia(id, name, context = {}) {
+  const key = String(id ?? '').toLowerCase();
+  const size = Number(context.size) || 0;
+  const corrected = correctedDownloadName(name, context.mime || '');
+  /**
+   * 大于阈值的文件走「短时签名 URL → 浏览器原生下载」（v81）：
+   * 立刻开始落盘、有进度、可断点续传；不像 blob 方案那样必须整段读完才出现保存框，
+   * 也不会把几十 MB 吞进内存和本机缓存。
+   *
+   * 小文件仍走 blob：一次请求就能完成，还能顺便进本机缓存（重下/离线可用）。
+   * 签名接口失败（旧服务端、离线）自动退回 blob，不影响下载功能。
+   */
+  if (size >= DIRECT_DOWNLOAD_MIN_BYTES) {
+    const token = getToken();
+    // 本机已有字节就别再走网络：直接命中 IndexedDB / 内存（重下/离线都更快）
+    const localBlob = entries.has(key) ? true : await readCachedBlob(key).catch(() => null);
+    if (token && !localBlob) {
+      try {
+        const data = await api.mediaDownloadUrl(token, key);
+        if (typeof data?.url === 'string' && data.url.startsWith('/api/media/')) {
+          // 内容去重会复用「第一次上传」的文件名；这条消息声明的名字跟这次走
+          const joiner = data.url.includes('?') ? '&' : '?';
+          const anchor = document.createElement('a');
+          anchor.href = `${data.url}${joiner}name=${encodeURIComponent(corrected)}`;
+          anchor.download = corrected;
+          anchor.rel = 'noopener';
+          document.body.append(anchor);
+          anchor.click();
+          anchor.remove();
+          return;
+        }
+      } catch {
+        /* 退回 blob */
+      }
+    }
+  }
+  const url = await mediaObjectUrl(id, { ...context, name, kind: context.kind ?? 'file' });
+  const blobType = entries.get(key)?.type || context.mime || '';
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = correctedDownloadName(name, blobType);
+  anchor.rel = 'noopener';
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
+/* ------------------------------ 本机缓存管理 ------------------------------ */
+
+/** 清空本机媒体缓存（设置页「清空全部」/「清空本地记录」用） */
+export async function clearLocalMediaCache() {
+  releaseMediaCache();
+  try {
+    await db.clearMediaCache();
+  } catch {
+    /* 库都打不开时也没什么可清的 */
+  }
+}
+
+/** 按 id 删除（设置页勾选清理用），顺便把内存里那几条也扔掉 */
+export async function removeCachedMedia(ids) {
+  const list = (Array.isArray(ids) ? ids : [ids]).map((id) => String(id ?? '').toLowerCase());
+  for (const id of list) {
+    const entry = entries.get(id);
+    if (entry) {
+      entries.delete(id);
+      try {
+        URL.revokeObjectURL(entry.url);
+      } catch {
+        /* ignore */
+      }
+    }
+    const thumb = thumbEntries.get(id);
+    if (thumb) {
+      thumbEntries.delete(id);
+      noThumbIds.delete(id);
+      try {
+        URL.revokeObjectURL(thumb.url);
+      } catch {
+        /* ignore */
+      }
+    }
+    const streamUrl = streamUrls.get(id);
+    if (streamUrl) {
+      streamUrls.delete(id);
+      try {
+        URL.revokeObjectURL(streamUrl);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  try {
+    return await db.deleteMediaCache(list);
+  } catch {
+    return 0;
+  }
+}
+
+/* -------------------------------- 上传 -------------------------------- */
+
+function normalise(media) {
+  return {
+    id: String(media.id),
+    url: typeof media.url === 'string' ? media.url : `/api/media/${media.id}`,
+    name: typeof media.name === 'string' ? media.name : 'file',
+    size: Number(media.size) || 0,
+    mime: typeof media.mime_type === 'string' ? media.mime_type : 'application/octet-stream',
+    /** v81：这条媒体在服务端有没有缩略图（上传响应 / 内容缓存命中都会带） */
+    thumb: media.thumb === true || media.has_thumb === true,
+  };
+}
+
+/**
+ * 上传到 POST /api/media/upload（multipart/form-data，字段名 file）。
+ * 用 XHR 而不是 fetch：只有 XHR 能拿到上传进度（气泡里的百分比/进度条靠它）。
+ *
+ * `cacheKey` 是可选的管线内容键（hash.js 算的）：服务端会把它登记到这份内容上，
+ * 下次同一个人发同一个源文件时就能跳过压缩与上传。命中时服务端返回 200 + cached。
+ *
+ * `voice` 为 true 时请求**服务端压缩**（`voice=1`）：服务端用 ffmpeg 把这份音频
+ * 转成 20 kbps CBR 单声道 Opus/WebM 再落盘。这是给「没有 WebCodecs 的浏览器」准备的
+ * 慢速兜底之外的快路——本机编码几毫秒起步，等长实时压缩却是「多长的音频等多久」。
+ * 服务端压不动（没装 ffmpeg、源已是 Opus）时会在返回值里给出 `voice.transcoded = false`。
+ *
+ * `voiceAsync` 为 true 时再带上 `voice_async=1`（v53，默认用法）：服务端**立刻回包**，
+ * 转码在后台任务里跑，回包里给 `voice.pending = true` + `voice.job`。
+ * 调用方拿 job 去轮询 `api.voiceJob()`。为什么必须这样：转码是 CPU 活，5 分钟音频
+ * 要十几秒、长音频一两分钟，塞在上传请求里会让反代/隧道先超时（502），
+ * 而客户端的上传进度早就 100% 了，只能干等。
+ *
+ * @param {File|Blob} file
+ * @param {{ onProgress?: (ratio: number) => void, signal?: AbortSignal,
+ *           name?: string, cacheKey?: string, voice?: boolean, voiceAsync?: boolean,
+ *           voiceBitrate?: number, thumb?: Blob }} [options]
+ *   `thumb`（v81）：图片气泡用的 480px WebP 缩略图，随同一个 multipart 请求提交；
+ *   服务端只认 WebP + 上限，不合格静默忽略（不影响原文件上传）。
+ * @returns {Promise<{ id: string, url: string, name: string, size: number, mime: string,
+ *   cached?: boolean, voice?: { transcoded: boolean, pending?: boolean, job?: string,
+ *   mimeType: string, byteSize: number, reason?: string } }>}
+ */
+export function uploadMedia(file, options = {}) {
+  const { onProgress, signal, name, cacheKey, voice, voiceAsync, voiceBitrate, thumb } = options;
+
+  return new Promise((resolve, reject) => {
+    const token = getToken();
+    if (!token) {
+      reject(new ApiError({ code: 'unauthorized', message: '登录状态已失效' }));
+      return;
+    }
+    if (!file || typeof file.size !== 'number') {
+      reject(new ApiError({ code: 'invalid_request', message: '没有可上传的文件' }));
+      return;
+    }
+    if (file.size === 0) {
+      reject(new ApiError({ code: 'invalid_request', message: '不能发送空文件' }));
+      return;
+    }
+    if (file.size > MEDIA_MAX_BYTES) {
+      reject(new ApiError({ code: 'payload_too_large', message: '文件超过 100 MB 上限' }));
+      return;
+    }
+
+    const filename = name || file.name || 'file';
+    const form = new FormData();
+    // 第三个参数是「文件名」：blob（语音条）没有 name 属性，必须显式给
+    form.append('file', file, filename);
+    /**
+     * 图片气泡缩略图（v81）：与主文件同一个 multipart 请求，省一次往返与一份鉴权开销。
+     * 只有图片路径会带；服务端只认 WebP + 上限，不合格就当没有（不影响主文件上传）。
+     */
+    if (thumb instanceof Blob && thumb.size > 0) {
+      form.append('thumb', thumb, 'thumb.webp');
+    }
+    // 管线内容键：为空/格式不对时服务端会忽略（只影响命中率，不影响正确性）
+    if (typeof cacheKey === 'string' && cacheKey.length > 0 && cacheKey.length <= 256) {
+      form.append('cache_key', cacheKey);
+    }
+    // 服务端压缩请求：转码后落盘（成功与否都按原样返回一个 media）
+    if (voice) {
+      form.append('voice', '1');
+      // 后台转码（v53）：上传立刻回包，客户端轮询任务；不带这个字段时是同步语义
+      if (voiceAsync) form.append('voice_async', '1');
+      const bitrate = Number(voiceBitrate);
+      if (Number.isFinite(bitrate) && bitrate >= 6000 && bitrate <= 64000) {
+        form.append('voice_bitrate', String(Math.round(bitrate)));
+      }
+    }
+
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+
+    const cleanup = () => {
+      signal?.removeEventListener?.('abort', onAbort);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const succeed = (media) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onProgress?.(1);
+      resolve(media);
+    };
+    function onAbort() {
+      try {
+        xhr.abort();
+      } catch {
+        /* ignore */
+      }
+      fail(new ApiError({ code: 'aborted', message: '已取消上传' }));
+    }
+
+    if (signal?.aborted) {
+      fail(new ApiError({ code: 'aborted', message: '已取消上传' }));
+      return;
+    }
+    signal?.addEventListener?.('abort', onAbort);
+
+    xhr.open('POST', apiUrl('/media/upload'), true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Accept', 'application/json');
+    // 100MB 在慢速内网穿透下可能很久，给足 15 分钟
+    xhr.timeout = 15 * 60 * 1000;
+    xhr.responseType = 'text';
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable || event.total <= 0) return;
+      onProgress?.(Math.min(1, event.loaded / event.total));
+    };
+    xhr.onload = () => {
+      let data = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        data = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.media?.id) {
+        const media = normalise({ ...data.media, thumb: data.thumb === true });
+        if (data.cached === true) media.cached = true;
+        if (data.voice && typeof data.voice === 'object') {
+          media.voice = {
+            transcoded: data.voice.transcoded === true,
+            // 后台转码（v53）：pending + job 表示「服务端还在压，去轮询这个任务」
+            pending: data.voice.pending === true,
+            job: typeof data.voice.job === 'string' ? data.voice.job : '',
+            mimeType: typeof data.voice.mimeType === 'string' ? data.voice.mimeType : media.mime,
+            byteSize: Number(data.voice.byteSize) || media.size,
+            reason: typeof data.voice.reason === 'string' ? data.voice.reason : '',
+          };
+        }
+        succeed(media);
+        return;
+      }
+      fail(
+        new ApiError({
+          status: xhr.status,
+          code: data?.error ?? 'http_error',
+          message: data?.message ?? `上传失败 (${xhr.status})`,
+        }),
+      );
+    };
+    xhr.onerror = () => fail(new ApiError({ code: 'network', message: '上传失败：网络中断' }));
+    xhr.ontimeout = () => fail(new ApiError({ code: 'network', message: '上传超时' }));
+    xhr.onabort = () => fail(new ApiError({ code: 'aborted', message: '已取消上传' }));
+
+    xhr.send(form);
+  });
+}
+
+/**
+ * 上传前的图片预处理：超大图用 canvas 缩到长边 1600px 再编码成 WebP/JPEG。
+ * 纯前端完成（零服务端转码），能把手机直出的 5–8MB 照片压到 200–500KB，
+ * 对内网穿透的带宽是决定性的。解码失败（HEIC 等）就原样上传。
+ */
+export async function prepareImage(file, { maxEdge = 1600, quality = 0.82 } = {}) {
+  if (!file || !String(file.type || '').startsWith('image/')) return file;
+  if (file.type === 'image/gif') return file; // 动图不重编码
+  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas === 'undefined') {
+    return file;
+  }
+  if (file.size <= 420 * 1024) return file;
+
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return file;
+  }
+
+  try {
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    if (scale === 1 && file.size <= 1024 * 1024) return file;
+
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext('2d', { alpha: true });
+    if (!context) return file;
+    context.drawImage(bitmap, 0, 0, width, height);
+
+    const targetType = 'image/webp';
+    const blob = await canvas.convertToBlob({ type: targetType, quality });
+    if (!blob || blob.size === 0 || blob.size >= file.size) return file;
+
+    const base = String(file.name || 'image').replace(/\.[^.]+$/, '');
+    return new File([blob], `${base}.webp`, { type: blob.type || targetType, lastModified: Date.now() });
+  } catch {
+    return file;
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+/**
+ * 上传前的「预览包」（v81）：缩略图 blob（随上传发给服务端）+ 本地 blob URL +
+ * 原始宽高 + 主色。一次解码同时产出四样，避免为了缩略图/尺寸/占位色重复 decode。
+ *
+ * 返回 null = 环境不支持（无 createImageBitmap/OffscreenCanvas，如部分 Firefox 旧版）
+ * 或图片解不开（HEIC 等）——调用方按「没有缩略图」继续，原图照常发送。
+ *
+ * @param {File|Blob} file
+ * @param {{ maxEdge?: number, quality?: number }} [options]
+ * @returns {Promise<{ url: string, blob: Blob, width: number, height: number, accent: string } | null>}
+ */
+export async function makeImagePreview(file, { maxEdge = 480, quality = 0.72 } = {}) {
+  if (!file || !String(file.type || '').startsWith('image/')) return null;
+  if (typeof createImageBitmap !== 'function') return null;
+  if (typeof OffscreenCanvas === 'undefined') return null;
+
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return null;
+  }
+  try {
+    const width = bitmap.width;
+    const height = bitmap.height;
+    const scale = Math.min(1, maxEdge / Math.max(width, height));
+    const thumbWidth = Math.max(1, Math.round(width * scale));
+    const thumbHeight = Math.max(1, Math.round(height * scale));
+    const canvas = new OffscreenCanvas(thumbWidth, thumbHeight);
+    const context = canvas.getContext('2d');
+    if (!context) return null;
+    context.drawImage(bitmap, 0, 0, thumbWidth, thumbHeight);
+
+    // 主色：把缩略图再缩到 1×1，只用来做气泡加载前的底色（不传图片内容，只有 #rrggbb）
+    let accent = '';
+    try {
+      const pixel = new OffscreenCanvas(1, 1);
+      const pixelContext = pixel.getContext('2d', { willReadFrequently: true });
+      if (pixelContext) {
+        pixelContext.drawImage(canvas, 0, 0, 1, 1);
+        const data = pixelContext.getImageData(0, 0, 1, 1).data;
+        accent = `#${[data[0], data[1], data[2]]
+          .map((value) => Math.max(0, Math.min(255, value | 0)).toString(16).padStart(2, '0'))
+          .join('')}`;
+      }
+    } catch {
+      accent = '';
+    }
+
+    const blob = await canvas.convertToBlob({ type: 'image/webp', quality });
+    if (!blob || blob.size === 0) return null;
+    return { url: URL.createObjectURL(blob), blob, width, height, accent };
+  } catch {
+    return null;
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+/**
+ * 只读图片宽高（v83）：**不生成缩略图、不改字节**，只回答「这张图多大」。
+ *
+ * 用途：`makeImagePreview` 用不了时（没有 OffscreenCanvas / createImageBitmap 解码失败）
+ * 发送端仍要把原图宽高写进消息 meta，接收方才能在任何图片请求发出前把气泡盒子
+ * 按最终尺寸铺好（否则加载完会「跳一下」）。
+ *
+ * 优先 `createImageBitmap`（不挂 DOM、解码完立刻 close），退回 `<img>` + objectURL。
+ * 1.5 秒超时或解码失败返回 null —— 宁可不预留尺寸，也不能让「量尺寸」把发送卡住。
+ *
+ * @param {File|Blob} file
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {Promise<{ width: number, height: number } | null>}
+ */
+export async function readImageSize(file, { timeoutMs = 1500 } = {}) {
+  if (!file || !String(file.type || '').startsWith('image/')) return null;
+
+  /** 用 <img> 解码一条（createImageBitmap 不可用/失败时的兜底）；无论成败都释放 objectURL */
+  const viaElement = () =>
+    new Promise((resolve) => {
+      let objectUrl = '';
+      try {
+        objectUrl = URL.createObjectURL(file);
+      } catch {
+        resolve(null);
+        return;
+      }
+      const image = new Image();
+      image.decoding = 'async';
+      const finish = (size) => {
+        image.onload = null;
+        image.onerror = null;
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          /* ignore */
+        }
+        resolve(size);
+      };
+      image.onload = () =>
+        finish(
+          image.naturalWidth > 0 && image.naturalHeight > 0
+            ? { width: image.naturalWidth, height: image.naturalHeight }
+            : null,
+        );
+      image.onerror = () => finish(null);
+      image.src = objectUrl;
+    });
+
+  let timer = 0;
+  const timeout = new Promise((resolve) => {
+    timer = window.setTimeout(() => resolve(null), Math.max(0, Number(timeoutMs) || 0));
+  });
+  const measure = (async () => {
+    if (typeof createImageBitmap === 'function') {
+      let bitmap = null;
+      try {
+        bitmap = await createImageBitmap(file);
+        if (bitmap.width > 0 && bitmap.height > 0) {
+          return { width: bitmap.width, height: bitmap.height };
+        }
+      } catch {
+        /* 解码失败：继续走 <img> 兜底 */
+      } finally {
+        bitmap?.close?.();
+      }
+    }
+    return viaElement();
+  })().catch(() => null);
+
+  try {
+    return (await Promise.race([measure, timeout])) ?? null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * 上传前的缩略图（本地立即可见，不等服务端）。
+ * 返回 blob URL，调用方负责 revoke。
+ *
+ * @deprecated v81 起消息发送用 `makeImagePreview`（同一份缩略图还能随上传提交）；
+ * 这个兼容入口保留给只需要一个本地 URL 的调用方。
+ */
+export async function makeLocalThumbnail(file, options = {}) {
+  const preview = await makeImagePreview(file, options);
+  return preview ? preview.url : null;
+}

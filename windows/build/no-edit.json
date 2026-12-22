@@ -1,0 +1,45 @@
+{
+  "appId": "com.qiniao.ephemeral.desktop",
+  "productName": "栖鸟",
+  "copyright": "Copyright © 2026 QiNiao",
+  "asar": true,
+  "compression": "normal",
+  "npmRebuild": false,
+  "directories": { "output": "dist" },
+  "files": [
+    "src/**/*",
+    "package.json",
+    "!**/*.map",
+    "!test/**/*",
+    "!scripts/**/*",
+    "!README.md"
+  ],
+  "extraResources": [
+    {
+      "from": "assets",
+      "to": "assets",
+      "filter": ["**/*", "!cf-nodes-offline.txt"]
+    }
+  ],
+  "win": {
+    "target": [{ "target": "portable", "arch": ["x64"] }],
+    "icon": "assets/icon.ico",
+    "artifactName": "qiniao-${version}-portable.${ext}"
+  },
+  "portable": { "artifactName": "qiniao-${version}-portable.${ext}" },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": false,
+    "createStartMenuShortcut": true,
+    "shortcutName": "栖鸟",
+    "uninstallDisplayName": "栖鸟 ${version}",
+    "license": "license.txt",
+    "include": "installer.nsh",
+    "installerIcon": "assets/icon.ico",
+    "uninstallerIcon": "assets/icon.ico",
+    "deleteAppDataOnUninstall": false,
+    "artifactName": "qiniao-${version}-setup.${ext}"
+  }
+}

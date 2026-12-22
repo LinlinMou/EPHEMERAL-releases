@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 栖鸟自适应启动图标（圆形 launcher 用）。内容与 ic_launcher.xml 相同，圆形裁切由启动器负责。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:targetApi="33">
+
+    <background android:drawable="@color/ic_launcher_background" />
+
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>

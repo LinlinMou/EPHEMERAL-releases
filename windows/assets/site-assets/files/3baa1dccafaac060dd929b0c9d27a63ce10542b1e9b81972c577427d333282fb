@@ -1,0 +1,347 @@
+/**
+ * 用 SoundFont 采样把 MIDI 音符「弹」成音频（纯 JS，44.1 kHz 单声道 float）。
+ *
+ * 和 midi.js 里的轻量合成器（谐波叠加 + 电子包络）不是一回事：
+ * 这里每个音符都去音色库里找**真实乐器录音**（PCM16 采样），按音高做播放速率换算，
+ * 按采样循环点循环，按音色自带的音量包络（delay/attack/hold/decay/sustain/release）
+ * 做衰减 —— 所以钢琴真的会衰减、铜管真的有起音噪音、鼓组真的是鼓。
+ *
+ * 为什么不用 OfflineAudioContext：
+ *   1) 10 分钟的曲子要 26.5M 帧，AudioBuffer 就是上百 MB，手机直接 OOM；
+ *   2) 我们要**边渲染边压 MP3**（流式），一次只需要一个 4608 样本的块；
+ *   3) 纯 JS 才能进 Node 单测（scripts/midi-smoke.mjs 就是这么验的）。
+ *
+ * 输出电平：固定主增益 + 软削波，不做整曲归一化 —— 流式编码没法回头改前面的样本。
+ *
+ * ---------------------------------------------------------------------------
+ * v52：渲染拆成「规划 → 执行 → 汇总」三段，多核并行只是执行段换了地方跑
+ *
+ *   规划  soundfont-plan.js     纯函数：音符分 lane（固定 8 条）、按控制事件切块、定 worker 数
+ *   执行  soundfont-lane.js     每条 lane 独立混音（主线程 / worker 用同一份代码）
+ *   汇总  本文件 renderPreparedSong  8 条 lane 按顺序相加 → 流式限幅 → 交给 MP3 编码器
+ *
+ * 本文件对外仍然是原来的 `renderSoundFontSong(soundfont, notes, options)`（**串行**），
+ * 多核版在 soundfont-pool.js（`renderSoundFontSongOffThread`）。两者走同一套 lane 求和，
+ * 所以同一首 MIDI、同一份音色库，串行与并行的产物**逐字节相同**（ui:soundfont:pool 对拍）。
+ *
+ * 为什么不是「按时间切片并行」：限幅器是全曲反馈状态（当前增益取决于之前所有采样），
+ * 时间切片要么把整首波形留在内存里（10 分钟 105 MB），要么在接缝处猜增益 —— 都会出问题。
+ * 按 lane（通道/互斥组）切则天然没有状态依赖：每条 lane 自己跑完整条时间线，
+ * 主线程只做「固定顺序相加 + 限幅 + 编码」。
+ */
+
+import { automationTimelines } from './midi.js';
+import {
+  SF2_BLOCK_SIZE,
+  SF2_MAX_SECONDS,
+  SF2_MIN_CONTROL_BLOCK,
+  SF2_SAMPLE_RATE,
+  applyLimiter,
+  buildVoices,
+  createLaneEngine,
+  regionsForCached,
+} from './soundfont-lane.js';
+import { planBlocks, planChunks, planLanes } from './soundfont-plan.js';
+
+export { SF2_BLOCK_SIZE, SF2_MAX_SECONDS, SF2_MIN_CONTROL_BLOCK, SF2_SAMPLE_RATE };
+
+/**
+ * 把「音色库 + 音符」准备成与并发方式无关的渲染计划。
+ *
+ * 串行与多核两条路都先调它：**所有会改变产物的决定都在这里做完**
+ * （音源列表、lane 归属、块边界、总上限），执行段只负责按计划算数。
+ *
+ * @param {object} soundfont parseSoundFont() 的返回值
+ * @param {Array<object>} notes midi.js readMidiNoteEvents() 的音符
+ * @param {{
+ *   sampleRate?: number, maxSeconds?: number, blockSize?: number,
+ *   controls?: object|null, signal?: AbortSignal, onSampleProgress?: Function,
+ *   laneCount?: number,
+ * }} [options]
+ * @returns {{
+ *   outRate: number, blockSize: number, maxSeconds: number,
+ *   timelines: Array<Array<object>>, voices: object[],
+ *   laneCount: number, laneVoices: object[][], lanes: number[][],
+ *   starts: Int32Array, capFrames: number, lastScoreEnd: number,
+ * }}
+ */
+export function prepareSoundFontSong(soundfont, notes, options = {}) {
+  const outRate = options.sampleRate ?? SF2_SAMPLE_RATE;
+  const blockSize = options.blockSize ?? SF2_BLOCK_SIZE;
+  const maxSeconds = options.maxSeconds ?? SF2_MAX_SECONDS;
+  const { signal, onSampleProgress } = options;
+
+  if (!soundfont || !Array.isArray(notes) || notes.length === 0) {
+    throw new Error('没有可合成的音符');
+  }
+
+  /**
+   * 通道控制时间线（每个通道一条 { frame, pitch, gain, vibrato } 的数组）。
+   *
+   * 渲染循环的切块点会对齐这些事件：块内音高 / 音量是常量，只有颤音 LFO 在块内连续变化。
+   * 这样弯音轮是**逐事件精确**的（不会因为 104 ms 的块被量化成台阶），
+   * 音量变化也不会在块中间「跳一下」。
+   */
+  const timelines = automationTimelines(options.controls ?? null, outRate);
+
+  /* -------------------------- sf3：先解码用到的采样 -------------------------- */
+  /**
+   * sf3（备用路径）的样本是 Vorbis 压缩的（124 MB 的 FluidR3 压到 14.6 MB），必须先解码成
+   * PCM 才能播；当前音色库是 sf2（GeneralUser GS），这段不会走。
+   * 只解这首曲子真正用到的采样：选音色 → 找 region → 拿 sampleId，通常几十段、十几 MB；
+   * 全量解码 1037 段要 100+ MB，手机直接见底。
+   *
+   * 解码要用 OfflineAudioContext（worker 里没有），所以放在主线程、在规划之前完成。
+   */
+  if (soundfont.sf3) {
+    const needed = new Set();
+    for (const note of notes) {
+      if (!Number.isFinite(note.start) || !Number.isFinite(note.end)) continue;
+      const key = Math.max(0, Math.min(127, note.note));
+      const bank = note.channel === 9 ? 128 : Math.max(0, Math.min(127, note.bank ?? 0));
+      for (const region of regionsForCached(soundfont, bank, note.program ?? 0, key, note.velocity)) {
+        needed.add(region.sample);
+      }
+    }
+    if (needed.size > 0) {
+      if (signal?.aborted) throw new Error('已取消');
+      // 动态 import：sf2（当前音色库）这条路不该把解码器也拉下来
+      return decodeAndContinue(soundfont, notes, needed, {
+        outRate,
+        blockSize,
+        maxSeconds,
+        options,
+        timelines,
+      });
+    }
+  }
+
+  return finishPreparation(soundfont, notes, { outRate, blockSize, maxSeconds, options, timelines });
+}
+
+/** sf3 分支：解码采样后再接着准备（拆函数是为了让 sf2 主路径保持同步） */
+async function decodeAndContinue(soundfont, notes, needed, context) {
+  const { decodeSamples } = await import('./soundfont-decode.js');
+  await decodeSamples(soundfont, [...needed], {
+    onProgress: context.options.onSampleProgress,
+    signal: context.options.signal,
+  });
+  if (context.options.signal?.aborted) throw new Error('已取消');
+  return finishPreparation(soundfont, notes, context);
+}
+
+/** 建音源 → 分 lane → 切块（sf2/sf3 共用） */
+function finishPreparation(soundfont, notes, { outRate, blockSize, maxSeconds, options, timelines }) {
+  const { voices, lastScoreEnd, lastNoteEnd, longestRelease } = buildVoices(soundfont, notes, outRate, {
+    signal: options.signal,
+  });
+
+  if (voices.length === 0) throw new Error('音色库里找不到这些音符对应的乐器');
+
+  // 上限按「谱面最后一个音符结束」算，不算释放尾巴与打击乐的一次性尾巴：
+  // 释放再长也不该把 3 分钟的曲子顶到 10 分钟以上
+  if (lastScoreEnd > maxSeconds) {
+    throw new Error(
+      `MIDI 长达 ${Math.round(lastScoreEnd)} 秒，超过 ${Math.round(maxSeconds / 60)} 分钟的合成上限；请作为文件发送`,
+    );
+  }
+
+  /**
+   * 终止条件不是「算好的总时长」，而是**所有音源都放完**：
+   * 采样长短、循环点、释放时间都可能在音色库里写得千奇百怪（鼓的 release 常写成「无限」），
+   * 与其估算，不如让音源自己报告死亡。`capFrames` 只是防坏数据的硬上限。
+   */
+  const capFrames = Math.max(
+    Math.round(0.5 * outRate),
+    Math.min(Math.round((lastNoteEnd + longestRelease + 1) * outRate), Math.round(maxSeconds * outRate)),
+  );
+
+  const lanePlan = planLanes(voices, { laneCount: options.laneCount });
+
+  /**
+   * 所有 lane 必须用**同一份块边界**：多核时各 worker 各算各的块，
+   * 一旦边界不一致，相加时采样就错位了（听感是「爆豆」而不是「少几个音」）。
+   */
+  const starts = planBlocks({
+    timelines,
+    capFrames,
+    blockSize,
+    minControlBlock: SF2_MIN_CONTROL_BLOCK,
+  });
+
+  const laneVoices = lanePlan.lanes.map((indices) => indices.map((index) => voices[index]));
+
+  return {
+    outRate,
+    blockSize,
+    maxSeconds,
+    timelines,
+    voices,
+    /** 完整 pcm：多核时按 worker 需要复制子集（见 buildSubsetPcm） */
+    pcm: soundfont.pcm,
+    laneCount: lanePlan.laneCount,
+    lanes: lanePlan.lanes,
+    laneVoices,
+    laneLoads: lanePlan.loads,
+    starts,
+    capFrames,
+    lastScoreEnd,
+  };
+}
+
+/** 把异常的取消统一成调用方认识的样子（actions.js 用 /已取消/ 判断「用户主动取消」） */
+function abortError() {
+  const error = new Error('已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+/**
+ * 串行执行器：在**当前线程**按块渲染所有 lane。
+ *
+ * 串行也要分块 + 让出主线程：v51 是「每 40 ms 让一次」，否则 10 分钟的曲子在主线程上
+ * 会卡住界面十几秒（进度条、取消按钮一起冻住）。
+ *
+ * 导出给 soundfont-pool.js 用（「worker 起不来 / 曲子太短」时回退串行，产物逐字节相同）。
+ */
+export function createInlineExecutor(prepared, options = {}) {
+  const engine = createLaneEngine({
+    lanes: prepared.laneVoices,
+    timelines: prepared.timelines,
+    starts: prepared.starts,
+    outRate: prepared.outRate,
+  });
+  return {
+    chunkFrames: Math.max(1152, Math.round(prepared.outRate * 0.5)),
+    async renderChunk(from, to) {
+      const totalFrames = prepared.starts[to] - prepared.starts[from];
+      const laneBuffers = prepared.laneVoices.map(() => new Float32Array(totalFrames));
+      const result = engine.renderRange(from, to, laneBuffers);
+      // 让出一次主线程：块与块之间界面还能刷新（与 v51 的 setTimeout(0) 等价）
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (options.signal?.aborted) throw abortError();
+      return { laneBuffers, lastActiveBlocks: result.lastActiveBlocks, done: result.done };
+    },
+    async dispose() {
+      /* 串行没有需要回收的线程 */
+    },
+  };
+}
+
+/** 主线程一次最多连续干多久就让出一次（毫秒）：编码 1.5 秒的块约 120 ms，不能让界面卡住 */
+const YIELD_MS = 32;
+
+/**
+ * 按准备好的计划渲染整首曲子：lane 相加 → 限幅 → `onBlock`（喂编码器）→ 进度。
+ *
+ * @param {ReturnType<typeof prepareSoundFontSong> extends Promise<infer T> ? T : ReturnType<typeof prepareSoundFontSong>} prepared
+ * @param {{ onBlock?: Function, onProgress?: Function, signal?: AbortSignal }} options
+ * @param {{ chunkFrames: number, renderChunk: Function, dispose?: Function }} executor
+ * @returns {Promise<{ durationSeconds: number, voiceCount: number, frames: number }>}
+ */
+export async function renderPreparedSong(prepared, options, executor) {
+  const { onBlock, onProgress, signal } = options;
+  const { starts, outRate, capFrames, laneCount } = prepared;
+  const chunks = planChunks(starts, executor.chunkFrames);
+
+  /** 限幅器状态跨块保持（全曲共享，必须等所有 lane 相加完再算） */
+  const limiter = { gain: 1 };
+  let endBlock = -1;
+  let emittedFrame = 0;
+  let lastProgress = -1;
+  let lastProgressAt = 0;
+  /** 上一次让出主线程的时刻（只用于「连续干满 32 ms 就让一次」） */
+  let lastYieldAt = Date.now();
+
+  const reportProgress = (force = false) => {
+    if (typeof onProgress !== 'function') return;
+    const ratio = Math.min(0.99, emittedFrame / capFrames);
+    if (!force && ratio <= lastProgress) return;
+    const now = Date.now();
+    if (!force && now - lastProgressAt < 40) return;
+    lastProgress = Math.max(lastProgress, ratio);
+    lastProgressAt = now;
+    onProgress(lastProgress);
+  };
+
+  try {
+    for (const [from, to] of chunks) {
+      if (signal?.aborted) throw abortError();
+      const result = await executor.renderChunk(from, to);
+      const chunkStart = starts[from];
+      const chunkFrames = starts[to] - chunkStart;
+
+      // ① 8 条 lane 按 lane 顺序相加（顺序固定：产物与「开了几个 worker」无关）
+      const mixed = new Float32Array(chunkFrames);
+      for (let lane = 0; lane < laneCount; lane += 1) {
+        const buffer = result.laneBuffers?.[lane];
+        if (!buffer) throw new Error(`lane ${lane} 没有返回音频数据`);
+        for (let i = 0; i < chunkFrames; i += 1) mixed[i] += buffer[i];
+      }
+
+      // ② 所有音源都放完时，这一块里「最后有声音的块」之后的部分不能发给编码器，
+      //    否则时长会比谱面长出一段静音（v51 的 while 条件等价于这个截断）
+      let stopBlock = to - 1;
+      if (result.done) {
+        endBlock = Math.max(...result.lastActiveBlocks);
+        stopBlock = Math.min(stopBlock, endBlock);
+      }
+
+      for (let block = from; block <= stopBlock; block += 1) {
+        const offset = starts[block] - chunkStart;
+        const count = starts[block + 1] - starts[block];
+        applyLimiter(mixed, offset, count, limiter);
+        onBlock?.(mixed.subarray(offset, offset + count));
+        emittedFrame = starts[block + 1];
+        // 主线程既要压 MP3 又要（串行时）混音：连续干满 YIELD_MS 就让一次，
+        // 进度条/取消按钮才不会被 100 ms 级的编码块冻住（v52 之前是每 40 ms 让一次）。
+        if (Date.now() - lastYieldAt >= YIELD_MS) {
+          lastYieldAt = Date.now();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      }
+
+      reportProgress();
+      if (result.done) break;
+    }
+  } finally {
+    await executor.dispose?.();
+  }
+
+  // 兜底：理论上 done 一定会在 capFrames 之前出现；真没出现就按最后一块算
+  if (endBlock < 0) endBlock = starts.length - 2;
+  const frames = starts[endBlock + 1];
+  if (typeof onProgress === 'function') onProgress(1);
+  return {
+    durationSeconds: frames / outRate,
+    voiceCount: prepared.voices.length,
+    frames,
+  };
+}
+
+/**
+ * 把一组 MIDI 音符渲染成音频块（**串行版**，主线程执行）。
+ *
+ * 调用方每拿到一块就喂给编码器（MP3），因此**不需要**在内存里留着整首歌的波形。
+ * 想用多核就走 soundfont-pool.js 的 `renderSoundFontSongOffThread`（产物与本函数逐字节相同）。
+ *
+ * @param {object} soundfont parseSoundFont() 的返回值
+ * @param {Array<{ start: number, end: number, channel: number, note: number,
+ *   velocity: number, program: number, bank?: number }>} notes 音符（秒），顺序不限
+ * @param {{
+ *   sampleRate?: number, maxSeconds?: number, blockSize?: number,
+ *   controls?: object|null,
+ *   onBlock?: (block: Float32Array) => void,
+ *   onProgress?: (ratio: number) => void,
+ *   onSampleProgress?: (done: number, total: number) => void,
+ *   signal?: AbortSignal,
+ * }} [options]
+ *   `controls` 是 midi.js readMidiNoteEvents() 给的通道控制曲线（弯音轮 / CC7 / CC11 /
+ *   调制轮 / 触后 / RPN 调音）。**不传就等于把弯音轮当成没发生** —— v47 及以前就是这样：
+ *   谱面上标了 bend 的曲子会整首偏音，长音的弯音 / 颤音完全听不出来。所以调用方必须传。
+ * @returns {Promise<{ durationSeconds: number, voiceCount: number, frames: number }>}
+ */
+export async function renderSoundFontSong(soundfont, notes, options = {}) {
+  const prepared = await prepareSoundFontSong(soundfont, notes, options);
+  return renderPreparedSong(prepared, options, createInlineExecutor(prepared, options));
+}

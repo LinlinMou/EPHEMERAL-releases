@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">栖鸟</string>
+
+    <!-- 启动 / 错误页 -->
+    <string name="error_title">暂时连不上栖鸟</string>
+    <string name="error_desc">请检查网络连接或站点是否可访问；网络恢复后会自动重试。</string>
+    <string name="error_retry">重新加载</string>
+    <string name="error_auto_retry">正在自动重试（第 %1$d 次）…</string>
+    <string name="error_auto_retry_exhausted">自动重试已暂停，请检查网络后点「重新加载」</string>
+
+    <!-- 通知 -->
+    <string name="notify_channel_messages_name">新消息</string>
+    <string name="notify_channel_messages_desc">私聊、群聊消息与提醒</string>
+    <string name="notify_summary_title">栖鸟</string>
+    <string name="notify_summary_text">%1$d 条新消息</string>
+    <string name="notify_dialog_title">开启通知</string>
+    <string name="notify_dialog_message">开启通知后，即使切到后台也能第一时间收到新消息提醒。</string>
+    <string name="notify_dialog_ok">去开启</string>
+    <string name="notify_dialog_later">暂不</string>
+    <string name="notify_settings_title">通知未开启</string>
+    <string name="notify_settings_message">当前收不到新消息通知。可在系统设置里为「栖鸟」打开通知权限。</string>
+    <string name="notify_settings_open">去设置</string>
+    <string name="notify_settings_later">以后再说</string>
+    <string name="notify_settings_action">通知设置</string>
+    <string name="toast_notify_denied">通知未开启，可在系统设置中开启</string>
+
+    <!-- 交互提示 -->
+    <string name="toast_download_start">开始下载：%1$s</string>
+    <string name="toast_download_failed">下载失败，请稍后重试</string>
+    <string name="toast_download_need_storage">需要存储权限才能保存文件</string>
+    <string name="toast_save_ok">已保存到「下载」：%1$s</string>
+    <string name="toast_save_failed">文件保存失败</string>
+    <string name="toast_save_too_large">文件太大（超过 200MB），已取消保存</string>
+    <string name="toast_back_again">再按一次返回键退出</string>
+    <string name="toast_external_unavailable">没有可以打开该链接的应用</string>
+    <string name="toast_permission_denied">权限被拒绝，相关功能不可用</string>
+    <string name="toast_webview_crashed">页面渲染进程异常，正在重新加载…</string>
+    <string name="file_chooser_title">选择文件</string>
+
+    <!-- 加速（节点优选） -->
+    <string name="accel_scanning">正在选择最快的节点…</string>
+    <string name="accel_scan_hint">按当前网络自动测速，最多 3 秒</string>
+    <string name="accel_switched">已切换到更快的节点：%1$s</string>
+    <!-- 测速面板实时最低延迟（v76）：还没探到成功样本 / 已有样本 -->
+    <string name="accel_best_pending">最低延迟：测量中…</string>
+    <string name="accel_best_ms">最低延迟：%1$d ms</string>
+
+    <!-- 站点刷新（v76）：页面 build 变化时询问是否重载 -->
+    <string name="site_update_title">站点已更新</string>
+    <string name="site_update_message">是否立即刷新页面？</string>
+    <string name="site_update_yes">是</string>
+    <string name="site_update_no">否</string>
+    <string name="site_update_never">不再询问</string>
+    <string name="site_update_auto">检测到站点更新，已自动刷新</string>
+    <string name="site_update_auto_hint">以后检测到站点更新会自动刷新</string>
+
+    <!-- 客户端更新（v76）：GET /api/site/download -->
+    <string name="update_title">发现新版本</string>
+    <string name="update_message_versions">当前版本 %1$s → 新版本 %2$s</string>
+    <string name="update_message_size">安装包大小：%1$s</string>
+    <string name="update_now">更新</string>
+    <string name="update_cancel">取消</string>
+    <string name="update_skip">跳过本次更新</string>
+    <string name="update_download_title">正在下载新版本 %1$s</string>
+    <string name="update_download_desc">下载完成后会打开安装程序</string>
+    <string name="update_download_started">开始下载新版本 %1$s…</string>
+    <string name="update_download_failed">下载失败，请稍后重试</string>
+    <string name="update_verify_failed">安装包校验失败，已取消安装（可稍后重试）</string>
+    <string name="update_install_permission">需要先允许「安装未知应用」，返回后会自动继续</string>
+    <string name="update_install_permission_denied">未开启「安装未知应用」，可在系统设置中开启后重新下载</string>
+    <string name="update_install_failed">没有找到安装程序，请手动打开下载好的安装包</string>
+    <!-- 后台消息送达：由用户主动查看和打开系统设置 -->
+    <string name="background_delivery_title">后台消息送达</string>
+    <string name="background_delivery_message">切到后台约 30 秒后会关闭实时连接；推送配置完成后，收到唤醒信号会通过已登录会话拉取消息。系统还会每 15 分钟或更久尝试一次联网补收，实际执行时间由 Android 决定。\n\n若消息延迟，可在电池设置中允许栖鸟后台运行。部分品牌还需在系统设置里允许“自启动”或“后台运行”；菜单名称因品牌而异，可在系统设置中搜索这些词。本说明不会自动修改任何系统设置。</string>
+    <string name="background_delivery_open_settings">打开电池优化设置</string>
+    <string name="background_delivery_later">稍后</string>
+</resources>

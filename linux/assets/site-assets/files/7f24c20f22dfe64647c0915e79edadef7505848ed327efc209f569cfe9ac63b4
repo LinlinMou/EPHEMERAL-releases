@@ -1,0 +1,142 @@
+/**
+ * 内容键：上传 / 压缩之前先算一遍「这份内容是什么」。
+ *
+ * 键的格式必须与服务端 src/media/cache.ts **逐字节一致**：
+ *
+ *   <pipeline>|<sha256 64 位小写 hex>|<sha512 128 位小写 hex>|<字节数>
+ *
+ * 为什么是两种哈希：服务端命中要求 sha256、sha512 与字节数三者同时相同。
+ * 单算法的理论碰撞（或某处把哈希截断/弄混）不会让两个人拿到对方的文件。
+ * 两个算法都是 WebCrypto 标准算法，前后端各算各的，不需要共享代码。
+ *
+ * 为什么还要 pipeline：只按「上传的那份字节」去重的话，压缩仍然要做一遍
+ * （1 分钟音频离线压 1.6 秒、5MB 照片 canvas 重编码几百毫秒），
+ * 那就谈不上「压缩前就问服务器」。pipeline 说明哈希算在**源文件**上：
+ *
+ *   raw            原样上传的字节（= 要传的那份）
+ *   img/webp1600   源图片 —— 压成 WebP（长边 1600、q 0.82）之后是什么
+ *   voice/opus20k  源音频 —— 压成 Opus 20 kbps 单声道语音条之后是什么
+ *   voice/opus24kv2 MIDI —— 合成成 WAV 再压成 Opus 24 kbps 之后是什么
+ *   voice/mp3sf2v8 MIDI —— 用 GeneralUser GS 音色库合成成 MP3 96 kbps 之后是什么
+ *
+ * 命中即「这个源文件按同一套参数压过」，直接把上次的结果发出去；
+ * 参数变了（换码率、换管线）算出来的就是另一个键，不会误用。
+ */
+
+/**
+ * 超过这个体积不做**客户端**哈希：读 64MB 进内存再算两遍哈希会把低端手机拖住。
+ * 这类文件照常上传，服务端会用自己算的 raw 键去重（只是省不掉那一次上传）。
+ */
+export const HASH_MAX_BYTES = 64 * 1024 * 1024;
+
+/** 管线标签（新增时同步服务端 src/media/cache.ts 与文档） */
+export const PIPELINE = {
+  /** 原样上传：图片不需要压缩、音频走「原音质」、普通文件 */
+  raw: 'raw',
+  /** 源图片 → canvas WebP（见 media.js prepareImage 的 maxEdge / quality） */
+  image: 'img/webp1600',
+  /**
+   * 源音频 → Opus 20 kbps 单声道语音条（recorder.js VOICE_FILE_BITS_PER_SECOND）。
+   * v22 从 `voice/opus12k` 改名而来：码率/模式变了就是另一套参数，
+   * 继续用旧标签会把 12 kbps voip 的旧产物当成命中结果复用（听感是糊的）。
+   */
+  voiceFile: 'voice/opus20k',
+  /**
+   * MIDI → 合成 WAV → Opus 24 kbps（actions.js MIDI_VOICE_BITS_PER_SECOND）。
+   * v48 升到 `voice/opus24kv2`：解析器开始把弯音轮 / 延音踏板 / 音量表情 / 触后
+   * 真正喂给合成器，同一首 MIDI 的合成结果（时长、音高、音量）都变了；
+   * 不换标签就会把旧前端合成的「整首偏音、踏板无效」的 WebM 当成命中结果复用。
+   */
+  midiVoice: 'voice/opus24kv2',
+  /**
+   * MIDI → GeneralUser GS 音色库合成 → MP3 96 kbps（actions.js MIDI_MP3_BITS_PER_SECOND）。
+   * 和 `voice/opus24kv2` 必须是两个标签：同一首 MIDI 的两套产物字节完全不同，
+   * 共用一个标签会把「快速合成的 Opus」当成高质 MP3 命中复用。
+   *
+   * v44 从 `voice/mp3sf2` 改名：合成器修了「鼓轨悬挂音符被拉成 56 秒长音」和
+   * 「密集和弦整段削波」两个 bug，旧缓存里的 MP3 是坏的，必须换个键让它失效
+   * （服务端 ContentCache 按标签命中，旧条目 7 天后自然过期）。
+   * v45 改到 v3：音色库从 GeneralUser GS 换成 FluidR3 Mono GM，产物字节完全不同。
+   * v46 改到 v4：同一份 FluidR3 换成 sf3（Vorbis 压缩样本，14.6 MB），有损解码后
+   *    的 PCM 和 sf2 不一致，缓存里的旧 MP3 一样不能用。
+   * v47 改到 v5：**换回 GeneralUser GS**（用户反馈 FluidR3 音色不对味），同时修掉
+   *    解析器的根音 bug —— 57 被当成 overridingRootKey 读，实际那是 exclusiveClass，
+   *    鼓件因此被按 (键号 − 60) 变调变慢、闭镲直接没声。修好后鼓的时长/音高全变了，
+   *    所以哪怕换回旧音色库也必须换标签。
+   * v47 再改到 v6：又查出**松键判断拿绝对帧当相对帧**（晚开始的循环音色晚松键，
+   *    弦乐尾音能多出十几秒），修好后弦乐的尾音长度全变了 —— 同一版里换了两次标签，
+   *    是因为 v5 已经发出去过。规则不变：**换音色库/换发声就换标签**。
+   * v48 改到 v7：解析器补齐了整套 MIDI 事件（弯音轮、延音/持音踏板、CC7/CC11、调制轮、
+   *    触后、RPN 调音、bank select、GM/GS/XG 复位），同一首 MIDI 的产物彻底变了：
+   *    弯音乐段音高不同、延音踏板让音变长、音量随 CC 变化。旧缓存必须失效。
+   * v52 改到 v8：混音拆成 8 条 lane（多核并行渲染），每块由「8 条 lane 按顺序相加」得到 ——
+   *    float 加法顺序变了，且限幅器在相加之后才作用于同一个采样，输出字节必然不同；
+   *    不换标签会把旧前端（单线程混音）的 MP3 当成新管线命中结果复用。
+   */
+  midiVoiceHi: 'voice/mp3sf2v8',
+};
+
+/** 同一个 Blob 对象重复算键时直接复用（pre-check 与真正上传会各算一次） */
+const memo = new WeakMap();
+
+function toHex(buffer) {
+  const view = new Uint8Array(buffer);
+  let out = '';
+  for (let i = 0; i < view.length; i += 1) out += view[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+async function digestBytes(algorithm, bytes) {
+  return toHex(await window.crypto.subtle.digest(algorithm, bytes));
+}
+
+/** WebCrypto 只在安全上下文可用（https / localhost）；不可用时整条缓存链路自动降级 */
+export function canHashFile() {
+  return (
+    typeof window !== 'undefined' &&
+    window.isSecureContext === true &&
+    typeof window.crypto?.subtle?.digest === 'function'
+  );
+}
+
+/**
+ * 算一个内容键。
+ *
+ * @param {Blob|File} source 源文件（哈希算在它的字节上，不是压缩结果上）
+ * @param {string} [pipeline] PIPELINE 里的标签；默认 raw
+ * @returns {Promise<string|null>} 键；文件为空 / 太大 / 浏览器不支持时返回 null
+ */
+export async function contentKeyOf(source, pipeline = PIPELINE.raw) {
+  if (!source || typeof source.arrayBuffer !== 'function') return null;
+  const size = Number(source.size) || 0;
+  if (size <= 0 || size > HASH_MAX_BYTES) return null;
+  if (!canHashFile()) return null;
+
+  let perPipeline = memo.get(source);
+  if (perPipeline?.has(pipeline)) return perPipeline.get(pipeline);
+
+  let bytes;
+  try {
+    bytes = await source.arrayBuffer();
+  } catch {
+    return null;
+  }
+
+  let key;
+  try {
+    const [sha256, sha512] = await Promise.all([
+      digestBytes('SHA-256', bytes),
+      digestBytes('SHA-512', bytes),
+    ]);
+    key = `${pipeline}|${sha256}|${sha512}|${size}`;
+  } catch {
+    return null;
+  }
+
+  if (!perPipeline) {
+    perPipeline = new Map();
+    memo.set(source, perPipeline);
+  }
+  perPipeline.set(pipeline, key);
+  return key;
+}

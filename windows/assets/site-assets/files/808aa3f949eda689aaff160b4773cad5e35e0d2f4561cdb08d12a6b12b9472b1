@@ -1,0 +1,71 @@
+/**
+ * 首页视图（站点 SPA 的默认路由）。
+ *
+ * 首页正文**预渲染在 public/site.html 的 `[data-view="home"]` 里**，
+ * 所以这个模块不负责生成 HTML —— 它只做「增强」：
+ *   1) 滚动渐入（IntersectionObserver；不支持或没有 JS 时内容直接可见）；
+ *   2) 挂载实时统计（stats.js：SSE + 轮询降级）；
+ *   3) 返回 cleanup，路由切走时停掉统计连接，别让后台还在偷跑。
+ *
+ * 为什么首页要预渲染而不是在这里 innerHTML 拼：
+ *   首屏 LCP、爬虫抓取、无 JS 可读性都不该依赖客户端路由。SPA 只是让
+ *   「首页 → 下载 → 文档」之间不整页刷新，不是把官网变成纯 CSR。
+ */
+
+import { mountStats } from '../stats.js';
+
+/**
+ * 滚动渐入。
+ *
+ * 首屏元素立即显示（否则 LCP 会被自己的动画拖慢）；其余元素进入视口前 12%
+ * 就开始淡入，滚到卡片时它已经淡入完了。
+ *
+ * @param {ParentNode} root
+ * @returns {() => void} cleanup
+ */
+function initReveal(root) {
+  const nodes = Array.from(root.querySelectorAll('.reveal'));
+  if (nodes.length === 0) return () => {};
+
+  if (!('IntersectionObserver' in window)) {
+    for (const node of nodes) node.classList.add('is-in');
+    return () => {};
+  }
+
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        entry.target.classList.add('is-in');
+        observer.unobserve(entry.target);
+      }
+    },
+    { rootMargin: '0px 0px -12% 0px', threshold: 0.08 },
+  );
+
+  for (const node of nodes) {
+    if (node.classList.contains('is-in')) continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.top < window.innerHeight * 0.9) node.classList.add('is-in');
+    else observer.observe(node);
+  }
+
+  return () => observer.disconnect();
+}
+
+/**
+ * 视图契约：`mount(container, ctx)` → 可选 cleanup。
+ *
+ * @param {HTMLElement} container
+ * @param {{path: string, params: Record<string, unknown>, query: Record<string, string>, role: string, navigate: (path: string) => void}} ctx
+ * @returns {() => void}
+ */
+export function mount(container, _ctx) {
+  const revealCleanup = initReveal(container);
+  const statsCleanup = mountStats(container);
+
+  return () => {
+    revealCleanup();
+    statsCleanup();
+  };
+}

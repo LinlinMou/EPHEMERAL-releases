@@ -1,0 +1,390 @@
+/* =============================================================================
+   账号安全相关样式（v5）：
+     - 密码框的眼睛按钮（登录 / 注册 / 换绑）
+     - 登录方式切换、平台能力提示
+     - 自建人机验证（PoW）总进度
+     - 设置页里的邮箱绑定面板
+   与站点既有「墨色 + 苔绿」变量体系一致，深浅主题共用同一套选择器。
+   ========================================================================== */
+
+/* ------------------------------- 输入框附加按钮 ------------------------------ */
+
+.input-affix {
+  position: relative;
+  display: flex;
+}
+
+.input-affix .input {
+  padding-right: 42px;
+}
+
+.input-eye {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-mute);
+  cursor: pointer;
+  transition: color var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out);
+}
+
+.input-eye:hover {
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 8%, transparent);
+}
+
+.input-eye:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 1px;
+}
+
+.input-eye[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+/* ------------------------------- 登录方式切换 ------------------------------ */
+
+.auth__methods {
+  display: flex;
+  gap: 6px;
+  margin: calc(var(--sp-1) * -1) 0 var(--sp-3);
+}
+
+/* 密码框下方的「忘记密码？」入口（v15） */
+.auth__helper-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: calc(var(--sp-1) * -1);
+}
+
+.auth__link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.auth__link:hover {
+  color: var(--text);
+}
+
+.auth__link:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+.auth__method {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  transition: color var(--dur-2) var(--ease-out), border-color var(--dur-2) var(--ease-out),
+    background-color var(--dur-2) var(--ease-out);
+}
+
+.auth__method:hover {
+  color: var(--text-dim);
+  border-color: var(--line-strong);
+}
+
+.auth__method[aria-selected="true"] {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+/* -------------------------------- 平台提示 -------------------------------- */
+
+.auth__notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.auth__notice svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+/* -------------------------------- 验证码行 -------------------------------- */
+
+.code-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.code-row .input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  letter-spacing: 3px;
+  font-size: var(--text-md);
+}
+
+.code-send {
+  flex: none;
+  height: 40px;
+  white-space: nowrap;
+}
+
+/* --------------------------- 人机验证（PoW）进度 --------------------------- */
+
+.pow {
+  display: grid;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px dashed var(--line-strong);
+}
+
+.pow.is-done {
+  border-style: solid;
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.pow__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.pow__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+}
+
+.pow__title svg {
+  color: var(--accent);
+}
+
+.pow__status {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  text-align: right;
+}
+
+.pow__bar {
+  display: grid;
+  grid-template-columns: 1fr 42px;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.pow__track {
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.pow__fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
+
+.pow__percent {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.pow.is-done .pow__percent {
+  color: var(--accent);
+}
+
+/* ------------------------------- 邮箱绑定面板 ------------------------------ */
+
+.email-panel {
+  display: grid;
+  gap: var(--sp-3);
+  width: 100%;
+}
+
+.email-panel__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  font-size: var(--text-sm);
+  color: var(--text-dim);
+}
+
+.email-panel__mail {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text);
+  word-break: break-all;
+}
+
+.email-panel__hint {
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  line-height: 1.6;
+}
+
+.email-panel__form {
+  display: grid;
+  gap: var(--sp-2);
+  padding-top: var(--sp-1);
+}
+
+.email-panel__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.email-panel__form[hidden] {
+  display: none !important;
+}
+
+/* ------------------------------ 修改密码面板 ------------------------------ */
+
+.password-panel {
+  display: grid;
+  gap: var(--sp-3);
+  width: 100%;
+}
+
+.password-panel__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  font-size: var(--text-sm);
+  color: var(--text-dim);
+}
+
+.password-panel__hint {
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  line-height: 1.6;
+}
+
+.password-panel__form {
+  display: grid;
+  gap: var(--sp-2);
+  padding-top: var(--sp-1);
+}
+
+.password-panel__form[hidden] {
+  display: none !important;
+}
+
+.password-panel__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.password-panel__error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in oklab, var(--danger) 26%, transparent);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.password-panel__error svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.password-panel__error[hidden] {
+  display: none !important;
+}
+
+/* ------------------------------- 注销账号面板 ------------------------------ */
+
+.deletion-panel {
+  display: grid;
+  gap: var(--sp-3);
+  width: 100%;
+}
+
+.deletion-panel__warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in oklab, var(--danger) 26%, transparent);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 1.7;
+}
+
+.deletion-panel__warn svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.deletion-panel__form {
+  display: grid;
+  gap: var(--sp-2);
+  padding-top: var(--sp-1);
+}
+
+.deletion-panel__form[hidden] {
+  display: none !important;
+}
+
+@media (max-width: 640px) {
+  .code-row {
+    flex-wrap: wrap;
+  }
+
+  .code-row .input {
+    flex: 1 1 100%;
+  }
+
+  .code-send {
+    width: 100%;
+    justify-content: center;
+  }
+}

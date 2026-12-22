@@ -1,0 +1,85 @@
+/**
+ * 人机验证（PoW）的求解 worker（module worker，零构建）。
+ *
+ * 为什么要有它：一轮求解是几十万到上百万次 SHA-256，纯 JS 全速跑会把主线程钉死几百毫秒到几秒，
+ * 期间输入框掉帧、按钮点不动、进度条也不动（因为渲染线程同样被占着）。
+ * 搬到 worker 里以后，主线程只剩「收进度、画进度条」，多核算力也终于用上了
+ * （pow.js 会按 recommendedPoolSize() 同时开几个 worker，一轮一个）。
+ *
+ * 协议（与 runtime.js 的 runWorker 对应）：
+ *   收：{ seed: string, bits: number }
+ *   发：{ type: 'progress', attempts, expected }  每 ~50ms 一条
+ *       { type: 'done', result: { nonce: string } }
+ *       { type: 'error', message: string }
+ *
+ * 注意：这里只用 pow-hash.js 的纯函数，绝不 import pow.js —— 那会把 api.js / DOM 依赖
+ * 一并拖进 worker（模块图是独立执行的）。
+ */
+
+import { sha256Bytes, leadingZeroBits } from '../pow-hash.js';
+
+const encoder = new TextEncoder();
+/** 每算这么多步看一次表：256 步约 1~2ms，进度与 CPU 开销的平衡点 */
+const CHUNK = 256;
+/** 进度上报间隔（ms）：主线程还会再按 60ms 节流，所以这里不用更密 */
+const PROGRESS_MS = 50;
+/** bits 上限：SHA-256 最多 256 位前导零，但 >64 位在浏览器里等于永远算不完，直接拒绝 */
+const MAX_BITS = 64;
+
+function now() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/** 输入校验：宁可回一条 error 让主线程降级，也不要在这里静默死循环 */
+function validate(data) {
+  if (!data || typeof data !== 'object') return 'worker 收到非法消息（不是对象）';
+  if (typeof data.seed !== 'string' || data.seed.length === 0) return 'worker 收到的 seed 无效';
+  if (!Number.isInteger(data.bits) || data.bits <= 0 || data.bits > MAX_BITS) {
+    return `worker 收到的 bits 无效（需要 1~${MAX_BITS} 的整数）`;
+  }
+  return null;
+}
+
+/** 暴力搜索：nonce 从 0 递增，找到 sha256(seed + ":" + nonce) 前导零位 >= bits 的那个 */
+function solve(seed, bits) {
+  const expected = 2 ** bits;
+  let nonce = 0;
+  let attempts = 0;
+  let lastReport = now();
+
+  for (;;) {
+    for (let step = 0; step < CHUNK; step += 1) {
+      const digest = sha256Bytes(encoder.encode(`${seed}:${nonce}`));
+      attempts += 1;
+      if (leadingZeroBits(digest) >= bits) return { nonce: String(nonce), attempts, expected };
+      nonce += 1;
+    }
+
+    const stamp = now();
+    if (stamp - lastReport >= PROGRESS_MS) {
+      lastReport = stamp;
+      self.postMessage({ type: 'progress', attempts, expected });
+    }
+  }
+}
+
+self.addEventListener('message', (event) => {
+  const problem = validate(event?.data);
+  if (problem) {
+    self.postMessage({ type: 'error', message: problem });
+    return;
+  }
+
+  const { seed, bits } = event.data;
+  try {
+    const hit = solve(seed, bits);
+    self.postMessage({ type: 'done', result: { nonce: hit.nonce } });
+  } catch (error) {
+    self.postMessage({
+      type: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+});

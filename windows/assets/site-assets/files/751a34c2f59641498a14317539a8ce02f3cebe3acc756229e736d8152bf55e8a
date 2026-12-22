@@ -1,0 +1,325 @@
+/**
+ * Token 红包外链领取页（`/red/<16 hex>`，v24）。
+ *
+ * 这是一个**独立页面**：不加载聊天壳子（main.js / store / IndexedDB），只做三件事：
+ *   1) 从 `location.pathname` 取出红包 id；
+ *   2) 有登录态 → `GET /api/redpackets/:id` 渲染公开视图，点「领取」调 claim；
+ *   3) 没登录态 → 给一个带 `?next=` 的登录入口（登录成功后回到本页）。
+ *
+ * 安全：
+ *   * 服务端发来的所有文案（备注、创建者名、模型名）一律走 textContent；
+ *   * 不缓存、不打印任何凭据；页面上永远拿不到明文 api_key（服务端只回末四位提示）。
+ *
+ * 说明：这里有一份很小的 formatTokens，和 components/red-packet.js 里的同名函数行为一致。
+ * 不复用是为了不把 actions.js / IndexedDB 那一整条聊天栈拉进这个独立页。
+ */
+
+import { ApiError, getToken, humanError, readSession } from './api.js';
+import { el, fmtFull } from './dom.js';
+import { icon } from './icons.js';
+import { claimRedPacket, getRedPacket } from './redpackets-api.js';
+import { initTheme, toggleTheme } from './theme.js';
+
+initTheme();
+
+const ID_RE = /^\/red\/([0-9a-f]{16})\/?$/;
+const STATUS_TEXT = { open: '进行中', done: '已领完', expired: '已过期', cancelled: '已撤销' };
+
+const root = document.getElementById('red-root');
+const packetId = (() => {
+  const match = ID_RE.exec(window.location.pathname);
+  return match ? match[1] : '';
+})();
+
+/** Token 数量的紧凑写法（与聊天卡片保持同一套视觉） */
+function formatTokens(value) {
+  const n = Math.max(0, Math.trunc(Number(value) || 0));
+  // 只去掉小数末尾的 0：整数部分末尾的 0 是有效位（10 万 ≠ 1 万）
+  const trimZeros = (text) => (text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text);
+  if (n >= 100_000_000) {
+    const fixed = n % 100_000_000 === 0 ? 0 : 2;
+    return `${trimZeros((n / 100_000_000).toFixed(fixed))} 亿`;
+  }
+  if (n >= 10_000) {
+    const fixed = n % 10_000 === 0 ? 0 : 1;
+    return `${trimZeros((n / 10_000).toFixed(fixed))} 万`;
+  }
+  return n.toLocaleString('zh-CN');
+}
+
+function mount(children, state) {
+  const dark = document.documentElement.getAttribute('data-theme') !== 'light';
+  const themeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'redpage__theme',
+      'data-theme-toggle': '',
+      title: dark ? '切换到浅色' : '切换到深色',
+      'aria-label': '切换深色或浅色主题',
+      onClick: (event) => {
+        toggleTheme(event);
+        const nowDark = document.documentElement.getAttribute('data-theme') !== 'light';
+        themeBtn.replaceChildren(icon(nowDark ? 'sun' : 'moon', { size: 16 }));
+        themeBtn.title = nowDark ? '切换到浅色' : '切换到深色';
+      },
+    },
+    icon(dark ? 'sun' : 'moon', { size: 16 }),
+  );
+
+  const card = el(
+    'div',
+    { class: 'redpage__card' },
+    el(
+      'div',
+      { class: 'redpage__brand' },
+      el('span', { class: 'redpage__brand-mark' }, icon('sparkles', { size: 18 })),
+      el(
+        'div',
+        { class: 'redpage__brand-text' },
+        el('div', { class: 'redpage__brand-name', text: 'Token 红包' }),
+        el('div', { class: 'redpage__brand-sub', text: '栖鸟 · EPHEMERAL' }),
+      ),
+      themeBtn,
+    ),
+    ...children.filter(Boolean),
+    el('p', {
+      class: 'redpage__foot',
+      text: '红包额度由创建者提供 · 领取后可在「Bot 设置」里绑定使用',
+    }),
+  );
+  root.replaceChildren(card);
+  root.dataset.state = state ?? '';
+}
+
+function loginHref() {
+  const here = `${window.location.pathname}${window.location.search}`;
+  return `/auth?next=${encodeURIComponent(here)}`;
+}
+
+/* -------------------------------- 各种状态 -------------------------------- */
+
+function showLoading() {
+  mount(
+    [
+      el('h1', { class: 'redpage__heading', text: '正在打开红包…' }),
+      el('p', { class: 'redpage__hint', text: '正在校验领取资格，请稍候。' }),
+    ],
+    'loading',
+  );
+}
+
+function showInvalid() {
+  mount(
+    [
+      el('span', { class: 'redpage__state-icon' }, icon('triangle-alert', { size: 24 })),
+      el('h1', { class: 'redpage__heading', text: '领取链接不完整' }),
+      el('p', {
+        class: 'redpage__hint',
+        text: '这个链接里没有有效的红包 id。请向发红包的人确认链接是否被截断。',
+      }),
+    ],
+    'invalid',
+  );
+}
+
+function showLogin({ expired = false } = {}) {
+  mount(
+    [
+      el('h1', { class: 'redpage__heading', text: '登录后领取' }),
+      el('p', {
+        class: 'redpage__hint',
+        text: expired
+          ? '登录状态已失效。重新登录后就能继续领取这个红包。'
+          : '这个红包需要登录后才能查看和领取。登录后会回到本页。',
+      }),
+      el('a', { class: 'redpage__claim', href: loginHref() }, '登录后领取'),
+      el('p', { class: 'redpage__hint redpage__hint--small', text: '还没有账号？登录页可以直接注册。' }),
+    ],
+    'login',
+  );
+}
+
+function showNotFound() {
+  mount(
+    [
+      el('span', { class: 'redpage__state-icon' }, icon('triangle-alert', { size: 24 })),
+      el('h1', { class: 'redpage__heading', text: '红包不存在' }),
+      el('p', {
+        class: 'redpage__hint',
+        text: '这个红包可能已被创建者删除，或已经过了保留期。',
+      }),
+      el('a', { class: 'redpage__claim', href: '/' }, '回到栖鸟'),
+    ],
+    'not-found',
+  );
+}
+
+function showErrorState(message) {
+  mount(
+    [
+      el('span', { class: 'redpage__state-icon' }, icon('wifi-off', { size: 24 })),
+      el('h1', { class: 'redpage__heading', text: '暂时打不开这个红包' }),
+      el('p', { class: 'redpage__hint', text: message }),
+      el(
+        'button',
+        { type: 'button', class: 'redpage__claim', onClick: () => void load() },
+        '重新加载',
+      ),
+    ],
+    'error',
+  );
+}
+
+/* --------------------------------- 红包卡 -------------------------------- */
+
+/**
+ * @param {object} packet 服务端公开视图
+ * @param {{ amount?: number, error?: string }} [options] amount = 刚领到的 token 数
+ */
+function showPacket(packet, { amount = 0, error = '' } = {}) {
+  if (!packet || typeof packet !== 'object') {
+    showNotFound();
+    return;
+  }
+  const me = String(readSession()?.user?.id ?? '');
+  const status = Object.prototype.hasOwnProperty.call(STATUS_TEXT, packet.status)
+    ? packet.status
+    : 'open';
+  const mine = Boolean(packet.creator_id) && String(packet.creator_id) === me;
+  const myClaim = packet.my_claim && typeof packet.my_claim === 'object' ? packet.my_claim : null;
+  const kindLabel = packet.kind === 'normal' ? '普通红包' : '拼手气红包';
+  const claimed = Math.max(0, Math.trunc(Number(packet.claimed) || 0));
+  const count = Math.max(0, Math.trunc(Number(packet.count) || 0));
+  const remaining = Math.max(0, Math.trunc(Number(packet.remaining) || 0));
+
+  document.title = `${kindLabel} · 栖鸟`;
+
+  const children = [
+    el(
+      'div',
+      { class: 'redpage__heading-row' },
+      el('h1', { class: 'redpage__heading', text: kindLabel }),
+      packet.exclusive ? el('span', { class: 'redpage__chip', text: '专属' }) : null,
+      el('span', { class: `redpage__chip redpage__chip--${status}`, text: STATUS_TEXT[status] }),
+    ),
+  ];
+
+  if (packet.note) children.push(el('p', { class: 'redpage__note', text: packet.note }));
+
+  children.push(
+    el(
+      'div',
+      { class: 'redpage__amount' },
+      el('span', { class: 'redpage__amount-num', text: formatTokens(packet.total_tokens) }),
+      el('span', { class: 'redpage__amount-unit', text: 'token' }),
+    ),
+    el('p', {
+      class: 'redpage__facts',
+      text: `共 ${count} 份 · 已领 ${claimed} 份 · 剩余 ${remaining} 份`,
+    }),
+  );
+
+  const metaLines = [];
+  metaLines.push(`来自 ${String(packet.creator_name || '对方')}`);
+  if (packet.expires_at) metaLines.push(`领取截止 ${fmtFull(packet.expires_at)}`);
+  metaLines.push(`授权有效 ${Math.max(1, Math.trunc(Number(packet.grant_hours) || 24))} 小时`);
+  if (Array.isArray(packet.model_scope) && packet.model_scope.length > 0) {
+    metaLines.push(`可用模型 ${packet.model_scope.join('、')}`);
+  }
+  children.push(
+    el(
+      'div',
+      { class: 'redpage__meta' },
+      ...metaLines.map((line) => el('span', { text: line })),
+    ),
+  );
+
+  if (error) children.push(el('p', { class: 'redpage__error', text: error }));
+
+  /* ------------------------------- 状态动作 ------------------------------- */
+
+  if (mine) {
+    children.push(
+      el('div', { class: 'redpage__state' },
+        el('span', { class: 'redpage__state-label', text: '这是你发出的红包' }),
+        el('span', { class: 'redpage__state-text', text: `已领 ${claimed} / ${count} 份，未领完的份额可以回到聊天里撤销。` }),
+      ),
+    );
+  } else if (myClaim) {
+    const got = Math.max(0, Math.trunc(Number(myClaim.amount) || amount));
+    children.push(
+      el(
+        'div',
+        { class: 'redpage__success' },
+        el('span', { class: 'redpage__success-label', text: '已领取' }),
+        el('span', { class: 'redpage__success-amount', text: `${formatTokens(got)} token` }),
+        el('span', {
+          class: 'redpage__success-hint',
+          text: '额度已记到你的账号，可以在「Bot 设置 → 模型来源 → Token 红包」里绑定使用。',
+        }),
+      ),
+    );
+  } else if (status === 'open' && count > claimed) {
+    const claimBtn = el('button', { type: 'button', class: 'redpage__claim' }, '领取红包');
+    claimBtn.addEventListener('click', async () => {
+      claimBtn.disabled = true;
+      claimBtn.textContent = '领取中…';
+      try {
+        const result = await claimRedPacket(packet.id, {});
+        const next = result?.packet && typeof result.packet === 'object' ? result.packet : packet;
+        showPacket(next, { amount: Number(result?.claim?.amount) || 0 });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          showLogin({ expired: true });
+          return;
+        }
+        // 409 = 已经领过 / 刚被别人领完；错误就地回显，按钮保持可点（刷新页面能看到真实状态）
+        showPacket(packet, { error: humanError(err) });
+      }
+    });
+    children.push(claimBtn);
+  } else {
+    const text =
+      status === 'cancelled'
+        ? '这个红包已被创建者撤销。'
+        : status === 'expired'
+          ? '这个红包已经过了领取截止时间。'
+          : status === 'done'
+            ? '这个红包已经领完了。'
+            : '这个红包现在不能领取。';
+    children.push(el('p', { class: 'redpage__status', text }));
+  }
+
+  mount(children, status);
+}
+
+/* --------------------------------- 加载 ---------------------------------- */
+
+async function load(silent = false) {
+  if (!packetId) {
+    showInvalid();
+    return;
+  }
+  if (!getToken()) {
+    showLogin();
+    return;
+  }
+  if (!silent) showLoading();
+  try {
+    const data = await getRedPacket(packetId);
+    showPacket(data?.packet ?? null);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      showLogin({ expired: true });
+      return;
+    }
+    if (err instanceof ApiError && err.status === 404) {
+      showNotFound();
+      return;
+    }
+    showErrorState(humanError(err));
+  }
+}
+
+void load();

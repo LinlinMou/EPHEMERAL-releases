@@ -1,0 +1,69 @@
+/**
+ * 404 视图（SPA 内的未知路由，v60）。
+ *
+ * 为什么不再静默 `navigate('/chat')`：以前打错地址会被**无提示地**丢回聊天页，
+ * 用户以为「链接没问题，只是没内容」，地址栏却在没告知的情况下被改写。
+ * 现在统一渲染一张与站点同一套视觉的空状态页，并给出可走的出口。
+ *
+ * 与独立页 `public/error.html` 的关系：
+ *   - 服务端 404（路径不在 SPA 回退范围内、/red 无效 id 等）→ error.html；
+ *   - 这里只处理「壳子已经起来了，但路由表里没有这个名字」。
+ *   两边共用 tokens.css 的令牌与文案口径，所以视觉与说法一致。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { navigate } from '../router.js';
+
+/**
+ * @param {{ path?: string }} [options]
+ */
+export function createNotFoundView(options = {}) {
+  const rawPath = String(options.path ?? '');
+  // 只回显本站路径片段，且不含查询串：避免把偶然带上的 token 印在页面上
+  const safePath = rawPath.startsWith('/') ? rawPath.split('?')[0].slice(0, 200) : '';
+
+  const actions = el(
+    'div',
+    { class: 'chat__empty-actions' },
+    el(
+      'button',
+      { type: 'button', class: 'btn btn--primary', onClick: () => navigate('/chat') },
+      icon('message-square', { size: 15 }),
+      '回到聊天',
+    ),
+    el(
+      'button',
+      { type: 'button', class: 'btn', onClick: () => navigate('/settings') },
+      icon('settings', { size: 15 }),
+      '设置',
+    ),
+    el(
+      'button',
+      { type: 'button', class: 'btn', onClick: () => navigate('/', { replace: false }) },
+      icon('leaf', { size: 15 }),
+      '官网首页',
+    ),
+  );
+
+  const root = el(
+    'section',
+    { class: 'chat', 'aria-label': '页面不存在' },
+    el(
+      'div',
+      { class: 'chat__empty' },
+      el('span', { class: 'chat__empty-mark' }, icon('circle-dashed', { size: 26 })),
+      el('h2', { text: '这里什么也没有' }),
+      el('p', {
+        text: '这个地址不在站内路由表里，可能是链接写错了，或者对应的页面已经改名/删除。',
+      }),
+      ...(safePath ? [el('p', { class: 'chat__empty-path', text: safePath })] : []),
+      actions,
+    ),
+  );
+
+  return {
+    element: root,
+    destroy() {},
+  };
+}

@@ -1,0 +1,639 @@
+/* =============================================================================
+   聚合搜索弹层（v12）—— .search-overlay
+
+   一个居中命令面板：顶部输入框 + 「用户与群」/「聊天记录」两个分段，下面是结果列表。
+   <768px 变成整屏（手机上不给浮层留边，避免键盘弹起后只剩一条缝）。
+
+   约定：
+     · 只用 tokens.css 的语义变量（--surface / --text / --text-mute / --line / --accent /
+       --r-* / --sp-* 等），深浅两套主题由 tokens 换值，这里不写任何固定颜色；
+     · 类名一律 .search-overlay__*（BEM），刻意不复用 .search —— 那个是侧边栏会话搜索；
+     · 复用 .sk（骨架）、.kbd（键位）、.scroll（悬停显形滚动条）、.sr-only 等既有工具类；
+     · 320px 宽下不产生横向溢出：所有可伸缩子项都带 min-width: 0 + 单行省略。
+   ========================================================================== */
+
+.search-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: grid;
+  place-items: center;
+  padding: var(--sp-4);
+}
+
+/* 退出动画期间不再吃指针事件，避免「已经关了还能点」 */
+.search-overlay[data-exiting="true"] {
+  pointer-events: none;
+}
+
+.search-overlay__backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  backdrop-filter: blur(3px);
+  animation: search-overlay-fade var(--dur-3) var(--ease-out) both;
+}
+
+.search-overlay[data-exiting="true"] .search-overlay__backdrop {
+  animation: search-overlay-fade-out var(--dur-2) var(--ease-out) both;
+}
+
+/* --------------------------------- 弹层壳 --------------------------------- */
+
+.search-overlay__panel {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  width: min(660px, 100%);
+  max-height: min(620px, calc(100dvh - var(--sp-7)));
+  min-height: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-xl);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+  animation: search-overlay-in var(--dur-4) var(--ease-spring) both;
+}
+
+.search-overlay[data-exiting="true"] .search-overlay__panel {
+  animation: search-overlay-out var(--dur-2) var(--ease-out) both;
+}
+
+.search-overlay__head {
+  display: grid;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-4) 0;
+}
+
+/* --------------------------------- 搜索框 --------------------------------- */
+
+.search-overlay__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 44px;
+  padding: 0 6px 0 var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out);
+}
+
+.search-overlay__bar:focus-within {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.search-overlay__bar-icon {
+  display: inline-flex;
+  color: var(--text-mute);
+  transition: color var(--dur-2) var(--ease-out);
+}
+
+.search-overlay__bar:focus-within .search-overlay__bar-icon {
+  color: var(--accent);
+}
+
+.search-overlay__input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--text-md);
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.search-overlay__input::placeholder {
+  color: var(--text-mute);
+}
+
+.search-overlay__input:focus {
+  outline: none;
+}
+
+/* 自己画了清空按钮，系统那个叉不要重复出现 */
+.search-overlay__input::-webkit-search-cancel-button,
+.search-overlay__input::-webkit-search-decoration {
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.search-overlay__clear,
+.search-overlay__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  color: var(--text-mute);
+  transition: background-color var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out);
+}
+
+.search-overlay__clear:hover,
+.search-overlay__close:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+/* 清空输入：圆形小叉，和右边「关闭弹层」的正方形叉在形状上区分开 */
+.search-overlay__clear {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--surface-3);
+}
+
+.search-overlay__clear:hover {
+  background: var(--line-strong);
+}
+
+/* 触屏：22px 的清空按钮低于 WCAG 2.5.8 的 24×24 最小可点目标 */
+@media (pointer: coarse) {
+  .search-overlay__clear {
+    width: 26px;
+    height: 26px;
+  }
+}
+
+.search-overlay__divider {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  background: var(--line);
+}
+
+/* ---------------------------------- 分段 ---------------------------------- */
+
+.search-overlay__tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+
+.search-overlay__tab {
+  min-width: 0;
+  padding: 7px 10px;
+  /* 透明描边占位：选中态只换颜色，不换盒子尺寸，避免分段跳动 */
+  border: 1px solid transparent;
+  border-radius: calc(var(--r-md) - 3px);
+  font-size: var(--text-sm);
+  color: var(--text-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-out);
+}
+
+.search-overlay__tab:hover {
+  color: var(--text);
+}
+
+.search-overlay__tab[aria-selected="true"] {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--line);
+  box-shadow: var(--shadow-1);
+  font-weight: 550;
+}
+
+/* ---------------------------------- 主体 ---------------------------------- */
+
+.search-overlay__body {
+  flex: 1;
+  min-height: 0;
+  padding: var(--sp-2) var(--sp-2) var(--sp-3);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* --------------------------------- 结果行 --------------------------------- */
+
+.search-overlay__list {
+  display: grid;
+  gap: 2px;
+}
+
+.search-overlay__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color var(--dur-2) var(--ease-out),
+    border-color var(--dur-2) var(--ease-out);
+}
+
+.search-overlay__row:hover {
+  background: var(--surface-2);
+}
+
+.search-overlay__row.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.search-overlay__row-body {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.search-overlay__row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.search-overlay__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-md);
+  font-weight: 550;
+  color: var(--text);
+}
+
+.search-overlay__tag {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--line);
+  background: var(--surface-3);
+  color: var(--text-dim);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+}
+
+.search-overlay__tag--accent {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.search-overlay__tag--exact {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--text-mute);
+}
+
+.search-overlay__row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+}
+
+.search-overlay__id {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.search-overlay__sep {
+  flex: none;
+  opacity: 0.55;
+}
+
+.search-overlay__bio {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-overlay__time {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+}
+
+.search-overlay__snippet {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-mute);
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.search-overlay__hit {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 650;
+}
+
+/* 行尾箭头：只有悬停/键盘选中时出现，平时保持安静 */
+.search-overlay__go {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent);
+  opacity: 0;
+  transform: translateX(-3px);
+  transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+}
+
+.search-overlay__row:hover .search-overlay__go,
+.search-overlay__row.is-active .search-overlay__go {
+  opacity: 1;
+  transform: none;
+}
+
+/* --------------------------------- 加载态 --------------------------------- */
+
+.search-overlay__skeleton {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+}
+
+.search-overlay__skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 7px 8px;
+}
+
+.search-overlay__skeleton-avatar {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.search-overlay__skeleton-lines {
+  display: grid;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+/* --------------------------------- 提示态 --------------------------------- */
+
+.search-overlay__notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-soft);
+  background: var(--surface-2);
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+/* 失败态：只用状态色点一下边框与图标，不整块铺红 */
+.search-overlay__notice[data-tone="danger"] {
+  border-color: color-mix(in oklab, var(--danger) 26%, var(--line-soft));
+  background: var(--danger-soft);
+}
+
+.search-overlay__notice-icon {
+  display: inline-flex;
+  flex: none;
+  margin-top: 1px;
+  color: var(--accent);
+}
+
+.search-overlay__notice[data-tone="danger"] .search-overlay__notice-icon {
+  color: var(--danger);
+}
+
+.search-overlay__notice-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.search-overlay__notice[data-tone="danger"] .search-overlay__notice-text {
+  color: var(--text-dim);
+}
+
+.search-overlay__retry {
+  flex: none;
+  margin-left: auto;
+}
+
+.search-overlay__empty {
+  display: grid;
+  justify-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-7) var(--sp-4);
+  text-align: center;
+}
+
+.search-overlay__empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  margin-bottom: var(--sp-2);
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-mute);
+}
+
+.search-overlay__empty-title {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.search-overlay__empty-desc {
+  max-width: 34ch;
+  font-size: var(--text-xs);
+  line-height: 1.65;
+  color: var(--text-mute);
+}
+
+/* ---------------------------------- 底栏 ---------------------------------- */
+
+.search-overlay__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 8px var(--sp-4);
+  border-top: 1px solid var(--line-soft);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.search-overlay__count {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.search-overlay__hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.search-overlay__hints .kbd {
+  height: 17px;
+}
+
+/* ------------------------------- 窄屏：整屏 ------------------------------- */
+
+@media (max-width: 767.98px) {
+  .search-overlay {
+    padding: 0;
+    place-items: stretch;
+  }
+
+  .search-overlay__panel {
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    animation: search-overlay-sheet-in var(--dur-4) var(--ease-out) both;
+  }
+
+  .search-overlay[data-exiting="true"] .search-overlay__panel {
+    animation: search-overlay-sheet-out var(--dur-2) var(--ease-out) both;
+  }
+
+  .search-overlay__head {
+    gap: var(--sp-2);
+    padding: var(--sp-3) var(--sp-3) 0;
+  }
+
+  .search-overlay__body {
+    padding: var(--sp-1) var(--sp-2) var(--sp-3);
+  }
+
+  /* 手机上没人用 ↑↓/Enter，键位提示只会占地方 */
+  .search-overlay__hints {
+    display: none;
+  }
+
+  .search-overlay__foot {
+    padding: 8px var(--sp-3) calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* ------------------------------ 极窄：320px ------------------------------- */
+
+@media (max-width: 380px) {
+  .search-overlay__head {
+    padding: var(--sp-2) var(--sp-2) 0;
+  }
+
+  .search-overlay__bar {
+    height: 42px;
+    padding-left: var(--sp-2);
+  }
+
+  .search-overlay__row {
+    gap: var(--sp-2);
+    padding: 7px 6px;
+  }
+
+  .search-overlay__name {
+    font-size: var(--text-sm);
+  }
+
+  .search-overlay__row-meta {
+    font-size: var(--text-2xs);
+  }
+
+  .search-overlay__bio {
+    max-width: 46vw;
+  }
+
+  .search-overlay__empty {
+    padding: var(--sp-5) var(--sp-3);
+  }
+}
+
+/* --------------------------------- 动效 ---------------------------------- */
+
+@keyframes search-overlay-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.985);
+    filter: blur(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}
+
+@keyframes search-overlay-out {
+  to {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.99);
+  }
+}
+
+@keyframes search-overlay-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes search-overlay-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes search-overlay-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes search-overlay-sheet-out {
+  to {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}

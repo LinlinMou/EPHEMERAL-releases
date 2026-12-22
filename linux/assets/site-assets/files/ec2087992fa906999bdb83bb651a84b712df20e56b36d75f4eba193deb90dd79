@@ -1,0 +1,223 @@
+/**
+ * 站点 SPA 的主题：深色 / 浅色 / 跟随系统。
+ *
+ * 与聊天端（public/assets/js/theme.js）**共用同一个 localStorage 键**
+ * `ephemeral.theme.v1`，取值也完全一致（light|dark|system）：
+ *   - 从官网切到 /chat 时不会「亮一下再变深」；
+ *   - 两个应用都监听 storage 事件，任何一个标签页切换主题，另一个实时跟随。
+ *
+ * 切换动画用 View Transitions API 做「从点击位置扩散的圆形揭示」，
+ * 不支持时退化成 380ms 的颜色过渡（CSS 里的 html[data-theme-fallback]）。
+ * prefers-reduced-motion 下两条路径都关闭动画，直接落值。
+ *
+ * 本文件不 import 聊天栈；首帧的 data-theme 已由同步经典脚本
+ * `site-theme-boot.js` 写好，这里只负责后续交互与跨标签页同步。
+ */
+
+export const THEME_KEY = 'ephemeral.theme.v1';
+
+/** 与 site.html 里两条 <meta name="theme-color"> 的 content 保持一致 */
+const THEME_COLORS = { dark: '#0a0b0c', light: '#f3f2ec' };
+
+/** 与聊天端 theme.js 保持同一个媒体查询（只问「是否浅色」，其余都是深色） */
+const LIGHT_QUERY = '(prefers-color-scheme: light)';
+
+let mediaQuery = null;
+let initialized = false;
+
+/** 当前实际生效的主题（读 <html data-theme>，不读 localStorage） */
+export function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+}
+
+/** 系统偏好（浏览器不支持 matchMedia 时按深色处理，与首帧脚本一致） */
+export function systemTheme() {
+  return window.matchMedia && window.matchMedia(LIGHT_QUERY).matches ? 'light' : 'dark';
+}
+
+/** 用户显式选择（light|dark|system，默认 system） */
+export function storedChoice() {
+  try {
+    const value = window.localStorage.getItem(THEME_KEY);
+    if (value === 'light' || value === 'dark' || value === 'system') return value;
+  } catch {
+    /* 隐私模式读不到 localStorage：按跟随系统处理 */
+  }
+  return 'system';
+}
+
+/** 把「选择」解析成「实际主题」 */
+export function resolveTheme(choice) {
+  return choice === 'system' ? systemTheme() : choice;
+}
+
+/** 是否开启了「减少动态效果」 */
+export function prefersReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function persist(choice) {
+  try {
+    window.localStorage.setItem(THEME_KEY, choice);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 同步 theme-color。壳子里有两条 <meta name="theme-color">，分别带
+ * data-theme-color="dark|light"。
+ *
+ * 为什么不用一条 meta 直接写当前颜色：站点在「手动深色」时必须让浏览器
+ * 地址栏也跟着变深，而媒体查询只能表达系统偏好。这里显式把不生效的那条
+ * 设成 media="not all"，生效的那条设成 media="all"，语义最直白。
+ */
+function syncThemeColor(theme) {
+  const metas = document.querySelectorAll('meta[name="theme-color"][data-theme-color]');
+  for (const meta of metas) {
+    const target = meta.getAttribute('data-theme-color');
+    meta.setAttribute('media', target === theme ? 'all' : 'not all');
+    if (target === theme) meta.setAttribute('content', THEME_COLORS[theme]);
+  }
+}
+
+/** 无动画地把主题写进 DOM / meta / 事件（供 storage 同步、初始化用） */
+export function applyTheme(theme, choice = storedChoice()) {
+  const root = document.documentElement;
+  root.setAttribute('data-theme', theme);
+  root.setAttribute('data-theme-src', choice === 'system' ? 'system' : 'manual');
+  syncThemeColor(theme);
+  window.dispatchEvent(new CustomEvent('themechange', { detail: { theme, choice } }));
+}
+
+/** View Transitions 的圆形揭示；返回 Promise 便于调用方等待收尾 */
+function withCircularReveal(next, origin, choice) {
+  const reduce = prefersReducedMotion();
+  if (!document.startViewTransition || reduce || document.hidden) {
+    applyTheme(next, choice);
+    if (!reduce && document.startViewTransition === undefined) {
+      // 只有「浏览器不支持 View Transitions」时才需要颜色过渡；
+      // 减少动态效果时连过渡都不要，直接落值。
+      const root = document.documentElement;
+      root.setAttribute('data-theme-fallback', 'true');
+      window.setTimeout(() => root.removeAttribute('data-theme-fallback'), 420);
+    }
+    return Promise.resolve();
+  }
+
+  const x = origin?.x ?? window.innerWidth / 2;
+  const y = origin?.y ?? window.innerHeight / 2;
+  const radius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y),
+  );
+
+  // 让 CSS 关掉 View Transition 默认的整体交叉淡入，只保留下面这圈圆形揭示
+  const root = document.documentElement;
+  root.setAttribute('data-theme-reveal', 'true');
+
+  const transition = document.startViewTransition(() => applyTheme(next, choice));
+  // `ready` / `updateCallbackDone` 在过渡被中断（后台标签页、连续切换主题）时
+  // 都会 reject；必须逐个 attach catch，否则会变成未处理的 Promise rejection。
+  transition.updateCallbackDone.catch(() => {});
+  transition.ready
+    .then(() => {
+      root.animate(
+        {
+          clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`],
+        },
+        {
+          duration: 520,
+          easing: 'cubic-bezier(.22,1,.36,1)',
+          pseudoElement: '::view-transition-new(root)',
+        },
+      );
+    })
+    .catch(() => {
+      /* 过渡失败不影响主题本身 */
+    });
+  return transition.finished
+    .catch(() => {
+      /* 过渡被浏览器中断时不再补救 */
+    })
+    .finally(() => {
+      root.removeAttribute('data-theme-reveal');
+    });
+}
+
+/**
+ * 设置主题（用户点击按钮时调用）。
+ *
+ * @param {'light'|'dark'|'system'} choice
+ * @param {{x?: number, y?: number}} [origin] 圆形扩散的圆心（一般是按钮中心）
+ */
+export function setTheme(choice, origin) {
+  const safe = choice === 'light' || choice === 'dark' || choice === 'system' ? choice : 'system';
+  persist(safe);
+  const next = resolveTheme(safe);
+  if (next === currentTheme()) {
+    // 实际颜色没变（例如从 system 切到与系统一致的显式值）：只更新来源标记，
+    // 不播动画，避免用户点一下却什么都没发生。
+    applyTheme(next, safe);
+    return Promise.resolve();
+  }
+  try {
+    return withCircularReveal(next, origin, safe);
+  } catch {
+    applyTheme(next, safe);
+    return Promise.resolve();
+  }
+}
+
+/**
+ * 图标按钮用：在深/浅之间来回切（显式覆盖系统设置）。
+ * 事件对象用来取圆心；传不了就从中线扩散。
+ */
+export function toggleTheme(event) {
+  const rect = event?.currentTarget?.getBoundingClientRect?.();
+  const origin = rect
+    ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    : undefined;
+  return setTheme(currentTheme() === 'dark' ? 'light' : 'dark', origin);
+}
+
+/** 跟随系统：只有用户选择 system 时才跟着变 */
+function followSystem() {
+  if (storedChoice() !== 'system') return;
+  const rect = document.querySelector('[data-site-theme-toggle]')?.getBoundingClientRect();
+  const origin = rect
+    ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    : undefined;
+  void withCircularReveal(systemTheme(), origin, 'system');
+}
+
+/**
+ * 启动：把首帧脚本写入的 data-theme 与 meta theme-color 对齐，并挂上
+ * 「跨标签页同步」与「系统偏好变化」两个监听。只允许调用一次。
+ */
+export function initTheme() {
+  if (initialized) return;
+  initialized = true;
+
+  const choice = storedChoice();
+  applyTheme(resolveTheme(choice), choice);
+
+  // 跨标签页 / 跨应用（/chat）同步：storage 事件只在**其它**标签页触发，
+  // 所以不会和自己的 setTheme 形成回声。
+  window.addEventListener('storage', (event) => {
+    if (event.key !== THEME_KEY) return;
+    const nextChoice =
+      event.newValue === 'light' || event.newValue === 'dark' || event.newValue === 'system'
+        ? event.newValue
+        : 'system';
+    // 站点侧收到变化时无动画落值：用户看的是别的标签页，这里再播动画只会分心
+    const next = resolveTheme(nextChoice);
+    if (next !== currentTheme()) applyTheme(next, nextChoice);
+    else applyTheme(next, nextChoice);
+  });
+
+  if (!mediaQuery) {
+    mediaQuery = window.matchMedia(LIGHT_QUERY);
+    mediaQuery.addEventListener('change', followSystem);
+  }
+}

@@ -1,0 +1,429 @@
+/**
+ * 设置页里的「邮箱绑定 / 换绑」面板。
+ *
+ * 流程（与 src/email/routes.ts 对应）：
+ *   1) 填新邮箱 -> 发送验证码（先做 N 轮 PoW，显示总进度）
+ *   2) 收到邮件里的 6 位验证码 -> 提交绑定
+ *   3) 绑定成功后邮箱立即成为「密码登录的账号」与「验证码登录的收件地址」
+ *
+ * 注册已经强制要求邮箱，所以这里不提供「解绑」，只提供换绑。
+ */
+
+import { api, getToken, humanError, writeSession } from '../api.js';
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { store } from '../store.js';
+import { toast } from '../toast.js';
+import { solvePow, progressText } from '../pow.js';
+import { createPowProgress } from './pow-progress.js';
+
+const EMAIL_RE =
+  /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+function isValidEmail(value) {
+  const trimmed = String(value ?? '').trim();
+  return trimmed.length > 0 && trimmed.length <= 254 && EMAIL_RE.test(trimmed);
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const date = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function createEmailPanel() {
+  let state = { email: null, email_verified_at: null, smtp_configured: false };
+  let loading = true;
+  let busy = false;
+  let countdownTimer = 0;
+  let resendReadyAt = 0;
+
+  const statusLine = el('div', { class: 'email-panel__status', text: '加载中…' });
+  const hintLine = el('p', { class: 'email-panel__hint', text: '' });
+
+  const emailInput = el('input', {
+    class: 'input',
+    type: 'email',
+    name: 'bind-email',
+    placeholder: '新邮箱地址',
+    autocomplete: 'email',
+    maxlength: '254',
+    'aria-label': '要绑定的邮箱',
+  });
+
+  const codeInput = el('input', {
+    class: 'input',
+    type: 'text',
+    name: 'bind-code',
+    inputmode: 'numeric',
+    autocomplete: 'one-time-code',
+    placeholder: '6 位验证码',
+    maxlength: '6',
+    'aria-label': '邮箱验证码',
+  });
+
+  /**
+   * 当前密码（v75）：换绑邮箱是敏感操作，服务端要求二次确认。
+   * 发验证码与提交绑定都要带；空值时两个按钮都禁用，避免白跑一次请求。
+   */
+  const passwordInput = el('input', {
+    class: 'input',
+    type: 'password',
+    name: 'bind-password',
+    placeholder: '当前登录密码',
+    autocomplete: 'current-password',
+    maxlength: '128',
+    'aria-label': '当前密码',
+  });
+
+  const passwordToggle = el(
+    'button',
+    {
+      type: 'button',
+      class: 'input-eye',
+      title: '显示密码',
+      'aria-label': '显示密码',
+      'aria-pressed': 'false',
+      onClick: (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const visible = passwordInput.type === 'password';
+        passwordInput.type = visible ? 'text' : 'password';
+        passwordToggle.replaceChildren(icon(visible ? 'eye-off' : 'eye', { size: 16 }));
+        passwordToggle.setAttribute('aria-pressed', visible ? 'true' : 'false');
+        passwordToggle.setAttribute('aria-label', visible ? '隐藏密码' : '显示密码');
+        passwordToggle.title = visible ? '隐藏密码' : '显示密码';
+        passwordInput.focus({ preventScroll: true });
+      },
+    },
+    icon('eye', { size: 16 }),
+  );
+
+  /** 是否已填当前密码（只有非空字符串才算；空白字符不算） */
+  function hasPassword() {
+    return passwordInput.value.trim().length > 0;
+  }
+
+  const sendBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm code-send',
+      disabled: true,
+      onClick: () => void sendCode(),
+    },
+    icon('mail', { size: 14 }),
+    el('span', { text: '获取验证码' }),
+  );
+
+  const submitBtn = el(
+    'button',
+    {
+      type: 'submit',
+      class: 'btn btn--primary btn--sm',
+      disabled: true,
+      title: '请先输入当前密码',
+      onClick: () => {},
+    },
+    icon('check', { size: 14 }),
+    '确认换绑',
+  );
+
+  const powProgress = createPowProgress({
+    onEvent: (event) => {
+      if (event.phase !== 'round' && event.phase !== 'round-done') return;
+      sendBtn.disabled = true;
+      // 只在百分比真的变了才重写按钮内容：进度事件 60ms 一次，无脑 replaceChildren 会
+      // 让按钮（连带宽度）每帧重建，code-row 里的输入框跟着一起抖。
+      const label = `验证 ${progressText(event.total)}`;
+      if (sendBtn.dataset.powLabel === label) return;
+      sendBtn.dataset.powLabel = label;
+      sendBtn.replaceChildren(
+        el('span', { class: 'btn__spin' }, icon('loader-circle', { size: 14 })),
+        el('span', { text: label }),
+      );
+    },
+  });
+
+  const form = el(
+    'form',
+    {
+      class: 'email-panel__form',
+      hidden: true,
+      onSubmit: (event) => {
+        event.preventDefault();
+        void submitBind();
+      },
+    },
+    el('div', { class: 'field' }, el('span', { class: 'field__label', text: '新邮箱' }), emailInput),
+    el(
+      'div',
+      { class: 'field' },
+      el('span', { class: 'field__label', text: '当前密码（换绑需二次确认）' }),
+      el('div', { class: 'input-affix' }, passwordInput, passwordToggle),
+    ),
+    el(
+      'div',
+      { class: 'field' },
+      el('span', { class: 'field__label', text: '邮箱验证码' }),
+      el('div', { class: 'code-row' }, codeInput, sendBtn),
+    ),
+    powProgress.element,
+    el(
+      'div',
+      { class: 'email-panel__actions' },
+      submitBtn,
+      el('button', { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => toggleForm(false) }, '取消'),
+    ),
+  );
+
+  const changeBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => toggleForm(true) },
+    icon('mail', { size: 14 }),
+    '换绑邮箱',
+  );
+
+  const root = el('div', { class: 'email-panel' }, statusLine, hintLine, el('div', { class: 'email-panel__actions' }, changeBtn), form);
+
+  /* -------------------------------- 数据层 -------------------------------- */
+
+  async function load() {
+    const token = getToken();
+    if (!token) {
+      loading = false;
+      render();
+      return;
+    }
+    try {
+      state = await api.getEmail(token);
+    } catch (err) {
+      if (err?.code !== 'unauthorized') {
+        hintLine.textContent = humanError(err);
+      }
+    } finally {
+      loading = false;
+      render();
+    }
+  }
+
+  /* -------------------------------- 渲染层 -------------------------------- */
+
+  function render() {
+    if (loading) return;
+
+    if (!state.email) {
+      statusLine.replaceChildren(
+        el('span', { class: 'badge badge--danger', text: '未绑定' }),
+        el('span', { text: '当前账号还没有绑定邮箱，绑定后才能使用邮箱验证码登录。' }),
+      );
+    } else {
+      // 注意：replaceChildren 会把 null 变成文本「null」，所以先过滤掉空节点
+      statusLine.replaceChildren(
+        ...[
+          el('span', { class: 'email-panel__mail', text: state.email }),
+          state.email_verified_at
+            ? el('span', { class: 'badge badge--accent', text: '已验证' })
+            : el('span', { class: 'badge', text: '未验证' }),
+          state.email_verified_at
+            ? el('span', { class: 'email-panel__hint', text: `验证于 ${fmtTime(state.email_verified_at)}` })
+            : el('span', { class: 'email-panel__hint', text: '配置 SMTP 后可在这里换绑并完成验证' }),
+        ].filter(Boolean),
+      );
+    }
+
+    if (!state.smtp_configured) {
+      hintLine.textContent =
+        '平台还没有配置 SMTP 发信通道（由根管理员在「管理」页配置），所以现在无法发送验证码；配置后即可换绑并验证邮箱。';
+      changeBtn.disabled = true;
+      changeBtn.title = '等待根管理员配置 SMTP';
+    } else {
+      hintLine.textContent =
+        '换绑需要一个发给新邮箱的一次性验证码；发送验证码与提交绑定都需要输入当前密码，发送验证码前还要完成人机验证。邮箱同时是密码登录的账号凭据。';
+      changeBtn.disabled = false;
+      changeBtn.title = '';
+    }
+
+    // 首次加载/换绑成功后都要把发送按钮的文字与禁用态恢复成当前状态，
+    // 否则按钮会停在「空的 DOM」上（用户看到的是两个没有文字的按钮）。
+    syncCountdown();
+    syncSubmitState();
+  }
+
+  function syncCountdown() {
+    if (!resendReadyAt) {
+      sendBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '获取验证码' }));
+      sendBtn.disabled = busy || !state.smtp_configured || !hasPassword();
+      return;
+    }
+    const left = Math.ceil((resendReadyAt - Date.now()) / 1000);
+    if (left <= 0) {
+      resendReadyAt = 0;
+      sendBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '重新发送' }));
+      sendBtn.disabled = busy || !hasPassword();
+      return;
+    }
+    sendBtn.replaceChildren(icon('clock', { size: 14 }), el('span', { text: `${left}s 后重发` }));
+    sendBtn.disabled = true;
+  }
+
+  /** 未填当前密码时禁用「确认换绑」（服务端会拒绝，没必要白跑一次请求） */
+  function syncSubmitState() {
+    const ready = hasPassword();
+    submitBtn.disabled = busy || !ready;
+    submitBtn.title = ready ? '' : '请先输入当前密码';
+  }
+
+  function startCountdown(ms) {
+    window.clearInterval(countdownTimer);
+    resendReadyAt = Date.now() + Math.max(1000, Number(ms) || 60_000);
+    syncCountdown();
+    countdownTimer = window.setInterval(() => {
+      syncCountdown();
+      if (!resendReadyAt) window.clearInterval(countdownTimer);
+    }, 1000);
+  }
+
+  function setBusy(next) {
+    busy = next;
+    emailInput.disabled = next;
+    passwordInput.disabled = next;
+    passwordToggle.disabled = next;
+    codeInput.disabled = next;
+    submitBtn.disabled = next || !hasPassword();
+    if (next) sendBtn.disabled = true;
+    else syncCountdown();
+  }
+
+  function resetPasswordField() {
+    passwordInput.value = '';
+    passwordInput.type = 'password';
+    passwordToggle.replaceChildren(icon('eye', { size: 16 }));
+    passwordToggle.setAttribute('aria-pressed', 'false');
+    passwordToggle.setAttribute('aria-label', '显示密码');
+    passwordToggle.title = '显示密码';
+    syncSubmitState();
+  }
+
+  function toggleForm(open) {
+    form.hidden = !open;
+    if (open) {
+      emailInput.value = '';
+      codeInput.value = '';
+      resetPasswordField();
+      powProgress.reset();
+      syncCountdown();
+      emailInput.focus();
+    }
+  }
+
+  // 密码一有内容就恢复两个按钮；清空则重新禁用（submit 由 syncSubmitState 管）
+  passwordInput.addEventListener('input', () => {
+    syncCountdown();
+    syncSubmitState();
+  });
+
+  /* -------------------------------- 动作层 -------------------------------- */
+
+  /** 换绑需要当前密码：本地先挡一层，服务端仍会完整校验 */
+  function requirePassword() {
+    if (hasPassword()) return true;
+    toast('请先输入当前密码', { tone: 'danger' });
+    passwordInput.focus();
+    return false;
+  }
+
+  async function sendCode() {
+    if (busy) return;
+    const token = getToken();
+    if (!token) return;
+    const email = emailInput.value.trim();
+    if (!isValidEmail(email)) {
+      toast('请填写有效的邮箱地址', { tone: 'danger' });
+      emailInput.focus();
+      return;
+    }
+    if (!requirePassword()) return;
+    const password = passwordInput.value;
+
+    setBusy(true);
+    try {
+      powProgress.reset();
+      const powResult = await solvePow({ onProgress: powProgress.handle });
+      const result = await api.sendBindCode(token, { email, password, powProof: powResult.proof });
+      startCountdown(result?.resend_after_ms);
+      toast(`验证码已发送到 ${result?.masked_email ?? email}`, { tone: 'ok', title: '请查收邮箱' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '验证码发送失败' });
+      powProgress.reset();
+      // 密码错了要立刻把焦点送回密码框（邮箱/人机验证都没问题，重试只需改密码）
+      if (err?.code === 'invalid_password' || err?.code === 'invalid_credentials') {
+        passwordInput.focus();
+        passwordInput.select?.();
+      }
+    } finally {
+      setBusy(false);
+      if (resendReadyAt) syncCountdown();
+    }
+  }
+
+  async function submitBind() {
+    if (busy) return;
+    const token = getToken();
+    if (!token) return;
+    const email = emailInput.value.trim();
+    const code = codeInput.value.trim();
+    if (!isValidEmail(email)) {
+      toast('请填写有效的邮箱地址', { tone: 'danger' });
+      emailInput.focus();
+      return;
+    }
+    if (!/^\d{6}$/.test(code)) {
+      toast('请填写 6 位邮箱验证码', { tone: 'danger' });
+      codeInput.focus();
+      return;
+    }
+    if (!requirePassword()) return;
+    const password = passwordInput.value;
+
+    setBusy(true);
+    try {
+      const data = await api.bindEmail(token, { email, code, password });
+      state = {
+        email: data.email ?? email,
+        email_verified_at: data.email_verified_at ?? Date.now(),
+        smtp_configured: state.smtp_configured,
+      };
+      // 会话里的用户信息也要同步，聊天页 / 设置页展示才一致
+      const session = store.state.session;
+      if (session?.user) {
+        session.user = { ...session.user, email: state.email, email_verified_at: state.email_verified_at };
+        writeSession(session);
+        store.emit('session');
+      }
+      // 绑定成功后不把密码留在隐藏的表单里
+      passwordInput.value = '';
+      toggleForm(false);
+      render();
+      toast(`邮箱已绑定：${state.email}`, { tone: 'ok', title: '绑定成功' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '绑定失败' });
+      if (err?.code === 'invalid_password' || err?.code === 'invalid_credentials') {
+        passwordInput.focus();
+        passwordInput.select?.();
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  void load();
+
+  return {
+    element: root,
+    destroy() {
+      window.clearInterval(countdownTimer);
+    },
+  };
+}

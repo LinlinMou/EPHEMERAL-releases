@@ -1,0 +1,107 @@
+/** 两个本地文件导出入口共用的会话多选器（原生 checkbox，支持 Tab/空格）。 */
+import { humanError } from '../api.js';
+import { storageMode } from '../db.js';
+import { el } from '../dom.js';
+import { assertHistoryOwner, readHistoryScope } from '../history-scope.js';
+
+export function createHistoryExportPicker() {
+  const selected = new Set();
+  let ownerId = null;
+  let loaded = false;
+  let busy = false;
+  let submitButton = null;
+  const status = el('p', { class: 'dialog__hint', role: 'status', text: '正在读取本机记录…' });
+  const count = el('span', { class: 'history-picker__count', 'aria-live': 'polite', text: '已选 0 个会话' });
+  const list = el('div', { class: 'history-picker__list', 'aria-label': '可导出的本机会话' });
+  const all = el('button', { type: 'button', class: 'btn btn--ghost btn--sm', disabled: true,
+    'data-history-select': 'all', onClick: () => selectAll(true) }, '全选');
+  const clear = el('button', { type: 'button', class: 'btn btn--ghost btn--sm', disabled: true,
+    'data-history-select': 'clear', onClick: () => selectAll(false) }, '清空');
+  const search = el('input', {
+    type: 'search', class: 'input history-picker__search',
+    placeholder: '搜索会话名称或号码', 'aria-label': '搜索可导出的会话',
+  });
+  function applySearch() {
+    const query = search.value.trim().toLocaleLowerCase();
+    for (const item of list.children) item.hidden = !item.dataset.search.includes(query);
+  }
+  search.addEventListener('input', applySearch);
+  const element = el('fieldset', { class: 'history-picker', 'data-history-picker': '' },
+    el('legend', { class: 'field__label', text: '选择要导出的会话（可多选）' }),
+    el('div', { class: 'history-picker__toolbar' }, count, all, clear), search, status, list);
+
+  function sync() {
+    count.textContent = `已选 ${selected.size} 个会话`;
+    if (submitButton) submitButton.disabled = !loaded || !selected.size || busy;
+  }
+  function selectAll(on) {
+    if (!loaded || element.disabled) return;
+    selected.clear();
+    for (const input of list.querySelectorAll('input')) {
+      input.checked = on;
+      if (on) selected.add(input.value);
+    }
+    sync();
+  }
+
+  const ready = readHistoryScope().then((scope) => {
+    ownerId = scope.ownerId;
+    for (const { ck, peer, messages } of scope.candidates) {
+      const kind = peer.kind === 'group' ? '群聊' : peer.kind === 'bot' ? 'Bot' : '私聊';
+      const input = el('input', { type: 'checkbox', class: 'mcache__check', value: ck,
+        'data-history-conversation': ck,
+        onChange: () => {
+          if (busy) {
+            input.checked = selected.has(ck);
+            return;
+          }
+          if (input.checked) selected.add(ck);
+          else selected.delete(ck);
+          sync();
+        } });
+      const searchable = `${peer.name || ''} ${peer.id || ''} ${kind}`.toLocaleLowerCase();
+      list.append(el('label', { class: 'history-picker__item', dataset: { search: searchable } }, input,
+        el('span', { class: 'history-picker__info' },
+          el('span', { class: 'history-picker__name', text: peer.name || `${kind} ${peer.id}` }),
+          el('span', { class: 'history-picker__detail', text: `${kind} · ${peer.kind === 'group' ? '群号' : 'UID'} ${peer.id} · ${messages} 条消息` }))));
+    }
+    applySearch();
+    loaded = true;
+    const empty = !scope.candidates.length;
+    all.disabled = clear.disabled = empty;
+    status.textContent = empty ? '本机还没有可导出的聊天记录。' :
+      '只导出所选会话在本机的消息，不会从云端补收。' +
+      (storageMode() === 'memory' ? ' 当前为临时内存存储，刷新或关闭页面后记录会丢失，请及时保存。' : '');
+    sync();
+  }).catch((err) => {
+    status.textContent = humanError(err);
+    status.setAttribute('role', 'alert');
+    sync();
+  });
+
+  return {
+    element, ready,
+    bind(dialog) {
+      dialog.panel.classList.add('history-export-dialog');
+      submitButton = dialog.panel.querySelector('button[type=submit]');
+      // 禁用按钮也必须防回车/程序化 submit；空选不得被下层误解为「全部」。
+      dialog.panel.querySelector('form').addEventListener('submit', (event) => {
+        if (!loaded || !selected.size || element.disabled) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      }, true);
+      sync();
+    },
+    selection() {
+      assertHistoryOwner(ownerId);
+      if (!loaded || !selected.size) throw new Error('请至少选择一个有本机记录的会话');
+      return { ownerId, conversationKeys: [...selected] };
+    },
+    setBusy(value) {
+      busy = Boolean(value);
+      element.disabled = busy;
+      sync();
+    },
+  };
+}

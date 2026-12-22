@@ -1,0 +1,438 @@
+/**
+ * MIDI 高质合成（SoundFont）的**线程外 / 多核**入口。
+ *
+ * 为什么单独一个文件：调用方（actions.js）只关心「给我一段 MP3」，
+ * 不应该知道 worker 协议、lane 归属、自适应阈值、降级规则这些细节。
+ *
+ * 与 midi-runtime.js（快速合成那条路）的分工：
+ *   - 快速合成是「一次算完、单个结果」→ 一个 worker，`runWorker()` 一次性交付；
+ *   - 高质合成要**边渲染边编码**（流式），worker 必须多次往返，所以这里自己管一个
+ *     常驻的小池子（渲染一次就建、结束就拆，不留后台线程占内存）。
+ *
+ * 并行方式（v52）：规划器把音符按通道/互斥组分成固定 8 条 lane（见 soundfont-plan.js），
+ * 再把 lane 分给几个 worker。**每一个块区间都必须由每个 worker 各自渲染自己那几条 lane**，
+ * 主线程收齐后按 lane 顺序相加 → 限幅 → 喂 MP3 编码器。所以：
+ *   - worker 之间没有数据依赖，多核真的在同时算；
+ *   - 相加顺序固定，产物与 worker 数无关（串行/并行逐字节相同，测试里直接对拍）；
+ *   - 主线程压 MP3 的同时 worker 已经在算下一块（预取 2 块），两个瓶颈重叠。
+ *
+ * 硬约束（和快速合成一致）：
+ *   1. 返回值与 `renderSoundFontSong()` **完全同形**（{ durationSeconds, voiceCount, frames }）；
+ *   2. 用户主动取消（AbortSignal / 已取消）必须原样抛出，不能降级重跑；
+ *   3. 还没往编码器喂过任何一块时失败 → **静默回退串行**（产物与并行逐字节相同，听不出区别）；
+ *      已经喂过数据就不能回退（会重复一段音频），直接抛错让上层降级成快速合成。
+ */
+
+import { buildSubsetPcm } from './soundfont-lane.js';
+import {
+  assignLanesToWorkers,
+  planChunks,
+  resolveRenderPlan,
+  voiceCost,
+} from './soundfont-plan.js';
+import { createInlineExecutor, prepareSoundFontSong, renderPreparedSong } from './soundfont-synth.js';
+import { detectHardware, isWorkerSupported, logRuntimeOnce } from './runtime.js';
+
+/** worker 模块地址（相对本文件解析；内部再 import 同一套 lane 引擎） */
+const SOUNDFONT_WORKER_URL = new URL('./workers/soundfont-worker.js', import.meta.url).href;
+
+/** worker 初始化超时：音色库采样要复制进 worker，几份 5~15 MB 也就几百毫秒 */
+const INIT_TIMEOUT_MS = 15000;
+
+/**
+ * 预取深度：每个 worker 同时挂着几块。1 块 ≈ 1.5 秒音频（≈ 0.26 MB/条 lane），
+ * 2 块就够让「主线程压 MP3」和「worker 算下一块」完全重叠，再多只是白占内存。
+ */
+const PREFETCH = 2;
+
+function abortError() {
+  const error = new Error('已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isAbort(error, signal) {
+  return signal?.aborted === true || error?.name === 'AbortError' || /已取消/.test(String(error?.message ?? ''));
+}
+
+/**
+ * 把「这首曲子 + 这台机器」算成一份可解释的渲染计划（**不起 worker、不渲染**）。
+ *
+ * 测试用它逐条对拍自适应规则；排障时也可以在控制台里看一眼「为什么这次没用多核」。
+ *
+ * @param {object} prepared prepareSoundFontSong() 的结果
+ * @param {object} [hardware] detectHardware() 的结果（默认现探测）
+ */
+export function describeSoundFontRender(prepared, hardware = detectHardware()) {
+  let voiceFrames = 0;
+  for (const voice of prepared.voices) voiceFrames += voiceCost(voice);
+  const totalLoad = prepared.laneLoads.reduce((sum, value) => sum + value, 0);
+  const maxLaneLoad = Math.max(0, ...prepared.laneLoads);
+  /** 只有「有音符的 lane」才值得开 worker；空 lane 直接按 0 相加（产物不变） */
+  const activeLaneCount = prepared.lanes.filter((lane) => lane.length > 0).length;
+  const plan = resolveRenderPlan({
+    cores: hardware.cores,
+    deviceMemoryGB: hardware.deviceMemoryGB,
+    workers: isWorkerSupported(),
+    laneCount: activeLaneCount,
+    voiceCount: prepared.voices.length,
+    voiceFrames,
+    totalLoad,
+    maxLaneLoad,
+    sampleRate: prepared.outRate,
+  });
+  return {
+    ...plan,
+    /** 渲染用的 lane 数（固定 8），与「开了几个 worker」是两回事 */
+    laneCount: prepared.laneCount,
+    activeLaneCount,
+    voiceFrames,
+    voiceSeconds: Number((voiceFrames / prepared.outRate).toFixed(2)),
+    lanes: prepared.lanes.map((lane, index) => ({
+      voices: lane.length,
+      load: prepared.laneLoads[index],
+    })),
+  };
+}
+
+/** 建一个 worker 并把它负责的 lane 采样塞进去；返回的 Promise 在 worker ready 时兑现 */
+function createWorkerSlot(slot, prepared) {
+  const worker = new Worker(SOUNDFONT_WORKER_URL, { type: 'module' });
+  slot.worker = worker;
+
+  const ready = new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('soundfont worker 初始化超时'));
+    }, INIT_TIMEOUT_MS);
+
+    slot.onReady = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    slot.onFailure = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+  });
+
+  const fail = (error) => {
+    // 初始化阶段由 ready 的 reject 处理；已经在渲染了就必须把整批块判失败，
+    // 否则「worker 崩了」会表现为「进度条永远不动」（v52 开发时踩过）。
+    slot.onFailure?.(error);
+    slot.onFatal?.(error);
+  };
+
+  worker.addEventListener('message', (event) => {
+    const message = event?.data;
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'ready') {
+      slot.onReady?.();
+      return;
+    }
+    if (message.type === 'error') {
+      fail(new Error(String(message.message || 'soundfont worker 执行失败')));
+      return;
+    }
+    if (message.type === 'chunk') {
+      slot.onChunk?.(message);
+    }
+  });
+  worker.addEventListener('error', (event) => {
+    fail(new Error(String(event?.message || 'soundfont worker 加载失败')));
+  });
+  worker.addEventListener('messageerror', () => {
+    fail(new Error('soundfont worker 消息无法反序列化'));
+  });
+
+  // 只搬「这个 worker 的 lane 用得到的采样」：32.3 MB × N 份会直接压垮手机
+  const groupVoices = slot.lanes.map((lane) => prepared.laneVoices[lane]);
+  const subset = buildSubsetPcm(groupVoices, prepared.pcm);
+  const message = {
+    type: 'init',
+    pcm: subset.pcm,
+    lanes: subset.lanes,
+    timelines: prepared.timelines,
+    starts: prepared.starts,
+    outRate: prepared.outRate,
+  };
+  try {
+    // pcm 是刚复制出来的独立缓冲：转移所有权，避免再复制一遍
+    worker.postMessage(message, [subset.pcm.buffer]);
+  } catch (error) {
+    worker.terminate();
+    throw error instanceof Error ? error : new Error(String(error));
+  }
+
+  return ready;
+}
+
+/**
+ * 多核执行器：每一个块区间发给**所有**还活着的 worker，每个 worker 渲染自己那几条 lane，
+ * 主线程收齐后按 lane 顺序相加。块按编号顺序交付（renderPreparedSong 是串行消费的）。
+ *
+ * @param {object} prepared
+ * @param {number[][]} lanesByWorker
+ * @param {object} plan describeSoundFontRender() 的计划
+ * @param {object} options 渲染选项（signal 用于取消）
+ */
+function createPoolExecutor(prepared, lanesByWorker, plan, options) {
+  const laneCount = prepared.laneCount;
+  const chunks = planChunks(prepared.starts, plan.chunkFrames);
+  const chunkIndexByStart = new Map();
+  chunks.forEach(([from], index) => chunkIndexByStart.set(from, index));
+
+  const slots = lanesByWorker.map((lanes) => ({
+    lanes,
+    worker: null,
+    /** 这个 worker 手上还没回结果的块数（有上限，防止把内存吃满） */
+    outstanding: 0,
+    /** 它的 lane 已经全部放完：后续块不用再发给它（它的 lane 贡献恒为 0） */
+    done: false,
+  }));
+
+  /** 块号 → { laneBuffers, lastActiveBlocks, remaining, ... } */
+  const pending = new Map();
+  let nextChunk = 0;
+  let failure = null;
+  let disposed = false;
+
+  const failAll = (error) => {
+    if (failure) return;
+    failure = error;
+    for (const [, entry] of pending) entry.reject(error);
+    pending.clear();
+  };
+
+  /**
+   * 取消要立刻生效：正在等 worker 的那一块（1.5 秒音频，算起来可能几百毫秒）
+   * 不能等它算完才响应「取消」—— 用户点了取消就该马上停。
+   */
+  const onAbort = () => failAll(abortError());
+  if (options.signal) {
+    if (options.signal.aborted) onAbort();
+    else options.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const emptyLanes = (frames) => {
+    const buffers = new Array(laneCount);
+    for (let lane = 0; lane < laneCount; lane += 1) buffers[lane] = new Float32Array(frames);
+    return buffers;
+  };
+
+  /** 发一轮：同一个块区间发给所有还活着的 worker；每个 worker 渲染自己负责的 lane */
+  const dispatchRound = (index) => {
+    const [from, to] = chunks[index];
+    const participants = slots.filter((slot) => !slot.done && slot.worker);
+    const frames = prepared.starts[to] - prepared.starts[from];
+    const entry = {
+      frames,
+      participants,
+      remaining: participants.length,
+      workersDone: 0,
+      laneBuffers: new Array(laneCount),
+      lastActiveBlocks: new Array(laneCount).fill(-1),
+      resolve: null,
+      reject: null,
+      promise: null,
+    };
+    entry.promise = new Promise((resolve, reject) => {
+      entry.resolve = resolve;
+      entry.reject = reject;
+    });
+    // 预取出去的块可能在「所有音源已放完」之后才回来（那时没人 await 它了）：
+    // 挂一个空 catch，dispose 拒绝它们时不会变成 unhandledrejection。
+    entry.promise.catch(() => undefined);
+    pending.set(index, entry);
+    nextChunk = Math.max(nextChunk, index + 1);
+
+    if (participants.length === 0) {
+      // 所有 lane 都放完了（理论上 renderPreparedSong 已经在上一个 chunk 收尾）
+      entry.remaining = 0;
+      entry.resolve({ laneBuffers: emptyLanes(frames), lastActiveBlocks: entry.lastActiveBlocks, done: true });
+      return;
+    }
+
+    for (const slot of participants) {
+      slot.outstanding += 1;
+      try {
+        slot.worker.postMessage({ type: 'render', index, from, to });
+      } catch (error) {
+        slot.outstanding -= 1;
+        failAll(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+    }
+  };
+
+  const pump = () => {
+    if (failure) return;
+    while (nextChunk < chunks.length) {
+      const active = slots.filter((slot) => !slot.done && slot.worker);
+      if (active.length === 0) return; // 全部完成：让 renderPreparedSong 自己收尾
+      // 只要还有一个 worker 手上挂着 PREFETCH 块就先不派，避免结果无限堆积在内存里
+      if (active.some((slot) => slot.outstanding >= PREFETCH)) return;
+      dispatchRound(nextChunk);
+    }
+  };
+
+  for (const slot of slots) {
+    slot.onChunk = (message) => {
+      if (slot.outstanding > 0) slot.outstanding -= 1;
+      const entry = pending.get(message.index);
+      if (!entry) return;
+
+      const buffers = Array.isArray(message.buffers) ? message.buffers : [];
+      const lastActive = Array.isArray(message.lastActiveBlocks) ? message.lastActiveBlocks : [];
+      for (let i = 0; i < slot.lanes.length; i += 1) {
+        const lane = slot.lanes[i];
+        const buffer = buffers[i];
+        if (buffer) entry.laneBuffers[lane] = new Float32Array(buffer);
+        if (Number.isInteger(lastActive[i])) entry.lastActiveBlocks[lane] = lastActive[i];
+      }
+      if (message.done === true) {
+        entry.workersDone += 1;
+        slot.done = true;
+      }
+      entry.remaining -= 1;
+      if (entry.remaining === 0) {
+        // 已经没有音符的 lane（或已经收尾的 worker 负责的 lane）按 0 处理：
+        // 与串行时「这条 lane 后面没声音」完全等价，产物逐字节一致。
+        for (let lane = 0; lane < laneCount; lane += 1) {
+          if (!entry.laneBuffers[lane]) entry.laneBuffers[lane] = new Float32Array(entry.frames);
+        }
+        const done = entry.workersDone === entry.participants.length;
+        entry.resolve({
+          laneBuffers: entry.laneBuffers,
+          lastActiveBlocks: entry.lastActiveBlocks,
+          done,
+        });
+        // 注意：结果要留在 pending 里等 renderPreparedSong 来取（预取时结果可能比消费快）；
+        // 在 renderChunk 里取走才删除 —— 早删会导致「同一块被重新派发一遍」。
+      }
+      pump();
+    };
+  }
+
+  return {
+    chunkFrames: plan.chunkFrames,
+    /** 起线程 + 塞采样；失败时抛错，由调用方决定回退 */
+    async start() {
+      const ready = [];
+      for (const slot of slots) {
+        slot.onFatal = (error) => failAll(error);
+        ready.push(createWorkerSlot(slot, prepared));
+      }
+      await Promise.all(ready);
+      pump();
+    },
+    async renderChunk(from) {
+      if (failure) throw failure;
+      const index = chunkIndexByStart.get(from);
+      if (index === undefined) throw new Error(`未知的块区间起点 ${from}`);
+      let entry = pending.get(index);
+      if (!entry) {
+        // 预取还没轮到它（正常不会发生：renderPreparedSong 是按顺序消费的）
+        dispatchRound(index);
+        entry = pending.get(index);
+        if (!entry) throw new Error(`块区间 ${from} 没有被派发`);
+      }
+      pump();
+      const result = await entry.promise;
+      pending.delete(index);
+      return result;
+    },
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        options.signal?.removeEventListener?.('abort', onAbort);
+      } catch {
+        /* ignore */
+      }
+      for (const [, entry] of pending) entry.reject(new Error('soundfont worker 已关闭'));
+      pending.clear();
+      for (const slot of slots) {
+        try {
+          slot.worker?.terminate();
+        } catch {
+          /* 已经死掉的 worker 会抛，忽略 */
+        }
+      }
+    },
+  };
+}
+
+/**
+ * 把 MIDI 音符渲染成音频块：能用多核就用多核，用不了就串行，产物完全一致。
+ *
+ * @param {object} soundfont parseSoundFont() 的返回值
+ * @param {Array<object>} notes midi.js readMidiNoteEvents() 的音符
+ * @param {{
+ *   sampleRate?: number, maxSeconds?: number, blockSize?: number,
+ *   controls?: object|null, signal?: AbortSignal,
+ *   onBlock?: (block: Float32Array) => void,
+ *   onProgress?: (ratio: number) => void,
+ *   onSampleProgress?: (done: number, total: number) => void,
+ *   onPlan?: (info: object) => void,
+ *   laneCount?: number,
+ * }} [options]
+ *   `onPlan` 会先收到一份 `describeSoundFontRender()` 的结果（并行时会多等 worker 起来的时间）。
+ * @returns {Promise<{ durationSeconds: number, voiceCount: number, frames: number }>}
+ */
+export async function renderSoundFontSongOffThread(soundfont, notes, options = {}) {
+  const prepared = await prepareSoundFontSong(soundfont, notes, options);
+  const hardware = detectHardware();
+  const info = describeSoundFontRender(prepared, hardware);
+
+  try {
+    options.onPlan?.(info);
+  } catch {
+    /* 计划回调出错不影响渲染 */
+  }
+
+  if (info.mode !== 'parallel') {
+    return renderPreparedSong(prepared, options, createInlineExecutor(prepared, options));
+  }
+
+  logRuntimeOnce();
+  // 只把「有音符的 lane」分给 worker：空 lane 由主线程按 0 相加，不白起线程
+  const usedLanes = prepared.lanes.map((_, index) => index).filter((index) => prepared.lanes[index].length > 0);
+  const lanesByWorker = assignLanesToWorkers(usedLanes.length, info.workers).map((group) =>
+    group.map((position) => usedLanes[position]),
+  );
+  const executor = createPoolExecutor(prepared, lanesByWorker, info, options);
+
+  let emittedBlocks = 0;
+  const watched = {
+    ...options,
+    onBlock: (block) => {
+      emittedBlocks += 1;
+      options.onBlock?.(block);
+    },
+  };
+
+  try {
+    await executor.start();
+    return await renderPreparedSong(prepared, watched, executor);
+  } catch (error) {
+    if (isAbort(error, options.signal)) throw abortError();
+    // 还没往编码器喂过任何数据：可以安全地退回串行（产物逐字节相同，听不出换了条路）
+    if (emittedBlocks === 0) {
+      console.debug('[soundfont] 多核渲染失败，回退主线程：', error?.message ?? error);
+      return renderPreparedSong(prepared, watched, createInlineExecutor(prepared, options));
+    }
+    throw error;
+  } finally {
+    await executor.dispose();
+  }
+}
+
+/** 仅测试/排障用：一次渲染实际开了几条 lane、几个 worker（不进生产逻辑） */
+export { createPoolExecutor as __createPoolExecutor };

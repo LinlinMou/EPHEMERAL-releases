@@ -1,0 +1,23 @@
+/* 独立静态页（/、/download、/docs、/admin/docs、404 等）与主站共用的主题引导脚本。
+   在首帧前同步读取 localStorage('ephemeral.theme.v1')，无手动设置时跟随系统 prefers-color-scheme，
+   并将 data-theme / data-theme-src 写入 <html>，避免深色模式闪白。 */
+(function () {
+  'use strict';
+
+  var KEY = 'ephemeral.theme.v1';
+  var stored = null;
+  try {
+    stored = window.localStorage.getItem(KEY);
+  } catch (err) {
+    stored = null;
+  }
+
+  var system =
+    window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  var theme = stored === 'light' || stored === 'dark' ? stored : system;
+  var src = stored === 'light' || stored === 'dark' ? 'manual' : 'system';
+
+  var root = document.documentElement;
+  root.setAttribute('data-theme', theme);
+  root.setAttribute('data-theme-src', src);
+})();

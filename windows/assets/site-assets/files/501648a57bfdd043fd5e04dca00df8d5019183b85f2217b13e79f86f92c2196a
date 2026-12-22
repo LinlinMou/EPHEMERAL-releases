@@ -1,0 +1,634 @@
+/**
+ * SoundFont 采样合成的**执行层**：建音源、逐块混音、限幅。纯 JS、零 DOM、零依赖（除了
+ * `soundfont.js` 的采样区查询），所以既能在主线程跑，也能被 worker 直接 import。
+ *
+ * 和 v51 及以前最大的区别：**混音按「通道 / 互斥组」拆成固定 8 条 lane**（见
+ * soundfont-plan.js 的 planLanes）。每条 lane 只碰自己的音源，主线程把 8 条 lane 的
+ * 结果按 lane 顺序相加 —— 这样：
+ *   1. 每条 lane 可以独立丢给一个 worker，多核就能真的摊开算（v52）；
+ *   2. 相加顺序固定，产物字节与「开了几个 worker」无关（同一台机器上串行/并行、
+ *      4 核/8 核算出来**逐字节相同**，测试里直接对拍）；
+ *   3. 串行路径走的是同一套 lane 求和，所以「worker 起不来」时退回主线程，
+ *      音频不会变样 —— 只是慢一点。
+ *
+ * 为什么 limiter 不在 lane 里做：限幅是**全曲共享的反馈**（当前增益取决于之前所有
+ * 采样），必须等 8 条 lane 相加完才能算；放进 lane 会让每个 lane 各限各的，叠起来还是削波。
+ *
+ * 为什么鼓的互斥组（闭镲掐开镲）不需要跨 lane 协调：规划器把同一个
+ * (通道, exclusiveClass) 的音源全部放进同一条 lane（见 planLanes），掐断逻辑在 lane 内部，
+ * 与 v51 的单线程行为完全一致。
+ */
+
+import { regionsFor } from './soundfont.js';
+
+/** 输出采样率：MP3 单声道 44.1 kHz 才谈得上「高质」；再高只是白烧 CPU */
+export const SF2_SAMPLE_RATE = 44100;
+
+/** 和 midi.js 一样：超过 10 分钟的 MIDI 请按文件发送（10 分钟 MP3 也要 ~7 MB） */
+export const SF2_MAX_SECONDS = 10 * 60;
+
+/** 每块样本数：1152 的整数倍，正好是 MP3 一帧的长度，省得编码器内部再切 */
+export const SF2_BLOCK_SIZE = 4608;
+
+/** 主增益：SF2 采样的绝对幅度偏小（钢琴 -18 dB 衰减是常态），抬到「手机外放能听清」 */
+const MASTER_GAIN = 1.6;
+
+/** 单个音的释放上限（秒）：SF2 里 release 常常写成 18000 timecents（「无限长」哨兵值） */
+const MAX_RELEASE_SECONDS = 3;
+
+/** 打击乐（GM 10 通道）的最长发音（秒），以及它收尾的释放时间。
+ *
+ * 鼓和镲的采样本来就自带完整衰减，**松键时间对它们没有意义**：一次军鼓触发就该是采样本身
+ * 那 0.3 秒，而不是「按住多久响多久」。有些编曲文件干脆不给鼓写 note-off，按字面执行
+ * 就是一个军鼓从 32 秒一直响到曲末 88 秒（线上反馈：「长音尾音太长、多个长音后杂乱无章」）。
+ * 所以打击乐一律按「一次性采样」处理：忽略 note-off，让采样自然放完；
+ * 只有循环采样的鼓（少数长音色）才会撞到 4 秒硬上限，然后用 0.25 秒快速收尾。
+ *
+ * 前提是**采样按原速播放**（键号 == 采样根音，见 soundfont.js 的 overridingRootKey）。
+ * v43~v46 因为读错生成器编号，鼓件被按 (键号 − 60) 变调，底鼓放慢 4 倍、桶鼓放慢 3 倍，
+ * 这 4 秒上限反而成了「兜底」，听感是整条鼓组又低又拖 —— 线上反馈的「衰减时长不对劲」。
+ */
+const PERCUSSION_MAX_SECONDS = 4;
+const PERCUSSION_RELEASE_SECONDS = 0.25;
+
+/** 互斥组（闭镲掐断开镲）的收尾时间：够短听不出拖尾，够长不出咔哒声 */
+const CHOKE_RELEASE_SECONDS = 0.02;
+
+/**
+ * 调制轮（CC1）/ 触后满量时的颤音深度（音分）与 LFO 速率。
+ *
+ * 数值和 midi.js 里的同名常量必须一致：同一个 MIDI 在「高质」和「快速」两条路线上
+ * 弯音/颤音的听感要一样，否则换个音色库就像换了个演奏者。
+ * 速率 5.5 Hz 是 GM 音源调制轮颤音的常见值；深度 ±50 音分（四分之一音）满量，
+ * 再深就不像颤音、像走音了。
+ */
+const VIBRATO_CENTS = 50;
+const VIBRATO_RATE = 5.5;
+/** 颤音每多少个样本重算一次播放速率：44.1 kHz 下 32 帧 = 0.73 ms，5.5 Hz 一个周期约 28 档 */
+const MOD_SLICE = 32;
+
+/**
+ * 控制事件切块的最小长度（帧）。
+ *
+ * 有的编曲文件把弯音/表情写成每 tick 一个点（高 PPQ 时 2~3 ms 一个），如果严格按事件切块，
+ * 每分钟音频会切出上万个小块，每块的固定开销（16 通道扫描 + 活动音源遍历 + 限幅）
+ * 会把渲染拖慢好几倍。64 帧 = 44.1 kHz 下 1.45 ms，远低于人耳对音高/音量变化的
+ * 时间分辨，所以事件最多被量化到 1.45 ms —— 听不出来，但开销有了上限。
+ */
+export const SF2_MIN_CONTROL_BLOCK = 64;
+
+/** 低于这个幅度就当这个音已经放完了（-80 dB） */
+const SILENCE = 1e-4;
+
+/**
+ * 输出限幅：峰值钉在 0.9 以内，恢复时间常数 0.35 秒。
+ *
+ * 为什么必须有：每个音源的增益是按「一个钢琴音」标定的（MASTER_GAIN），而真实编曲里
+ * 十几二十个音源同时响，逐音源相加能到 8~11 倍 —— 实测用户上传的两首曲子分别有
+ * 58% / 32% 的采样超过 1.0，全部在 MP3 编码前被硬压在 0.75~1 之间，听感就是
+ * 「糊成一片、杂乱无章」（v44 线上反馈）。这里做流式限幅：峰值瞬间压、之后缓慢放，
+ * 既不掉链子也不削波（编码器里那层软削波只当保险）。
+ */
+const LIMITER_CEILING = 0.9;
+const LIMITER_RELEASE = 1 - Math.exp(-1 / (0.35 * SF2_SAMPLE_RATE));
+
+/** 包络状态机 */
+const STATE_DELAY = 0;
+const STATE_ATTACK = 1;
+const STATE_HOLD = 2;
+const STATE_DECAY = 3;
+const STATE_SUSTAIN = 4;
+const STATE_RELEASE = 5;
+
+function centibelsToGain(centibels) {
+  return 10 ** (-centibels / 200);
+}
+
+/**
+ * 建一个「音源」：把一个音符 + 一个 SoundFont 区（region）变成可播放的播放头。
+ *
+ * @returns {object|null}
+ */
+export function createVoice(soundfont, region, note, outRate) {
+  const sample = soundfont.samples[region.sample];
+  if (!sample) return null;
+
+  const start = Math.max(0, Math.min(sample.start + region.startOffset, sample.end - 2));
+  const end = Math.max(start + 2, Math.min(sample.end + region.endOffset, soundfont.pcm.length));
+  const loopStart = Math.max(start, Math.min(sample.loopStart + region.loopStartOffset, end - 2));
+  const loopEnd = Math.max(loopStart + 2, Math.min(sample.loopEnd + region.loopEndOffset, end));
+
+  // 循环只在「采样本身允许循环」且循环点有效时启用
+  const wrap = region.loop && loopEnd - loopStart > 8;
+
+  // 音高换算：key 相对 rootKey 的半音数 × scaleTuning，再加音色自带的粗/细调（音分）
+  const semitones = ((note.key - region.rootKey) * region.scaleTuning) / 100 + region.tuneCents / 100;
+  // 采样率不同（音色库里 22050 / 32000 / 44100 混用）也要换算，否则整体音高不对
+  // 注意：这里只算「谱面音高」。弯音轮 / RPN 调音 / 颤音是**通道级、随时间变化**的，
+  // 按采样帧在 mixVoice 里乘上去（stepBase 是基准速率，不是最终速率）。
+  const stepBase = 2 ** (semitones / 12) * (sample.sampleRate / outRate);
+  if (!Number.isFinite(stepBase) || stepBase <= 0) return null;
+  // 半个采样以上的步长意味着这个音已经超出这个区的适用范围（采样会变成噪音）
+  if (stepBase > 8) return null;
+
+  // 包络时长（秒）→ 帧；按 keynumToVolEnvDecay/Hold 做键位修正（钢琴低音衰减更慢）
+  const keyOffset = (60 - note.key) * (region.keyToDecay ?? 0);
+  const decayTime = Math.max(0, region.env.decay * 2 ** (keyOffset / 1200));
+  const holdTime = Math.max(0, region.env.hold * 2 ** (((60 - note.key) * (region.keyToHold ?? 0)) / 1200));
+
+  const delayFrames = Math.round(region.env.delay * outRate);
+  const attackFrames = Math.round(region.env.attack * outRate);
+  const holdFrames = Math.round(holdTime * outRate);
+  const sustainAmp = Math.max(0, Math.min(1, region.env.sustainGain));
+
+  const attackEnd = delayFrames + attackFrames;
+  const holdEnd = attackEnd + holdFrames;
+
+  // 衰减 / 释放都按「100 dB 走完全程」的斜率算：dB 线性 → 每帧乘一个固定系数
+  const decayMul = decayTime > 0 ? 10 ** (-5 / (decayTime * outRate)) : 0;
+  const percussion = note.channel === 9;
+  const releaseTime = percussion
+    ? Math.min(PERCUSSION_RELEASE_SECONDS, region.env.release || PERCUSSION_RELEASE_SECONDS)
+    : Math.min(MAX_RELEASE_SECONDS, region.env.release);
+  const releaseMul = releaseTime > 0 ? 10 ** (-5 / (releaseTime * outRate)) : 0;
+
+  // 力度 → 幅度：按「能量」平方关系（vel 64 ≈ -12 dB），比线性更接近真实乐器
+  const velocityGain = (Math.max(1, note.velocity) / 127) ** 2;
+  // 注意 /32768：PCM16 采样是整数幅度（最大 32767），不归一化的话输出会是「几万」而不是 ±1
+  const gain = (MASTER_GAIN * velocityGain * centibelsToGain(region.attenuation)) / 32768;
+  const releaseSeconds = releaseTime;
+
+  const startFrame = Math.round(note.start * outRate);
+  /**
+   * 松键点是**歌曲绝对帧**，而 `mixVoice` 里数的是「从音源自己开始算起」的 localFrame。
+   * 两者不能直接比：v47 之前就是拿绝对帧去比相对帧，晚开始的音会晚松键 ——
+   * 一个 4.4 s 开始、16.4 s 松键的弦乐和弦，实际到 20.8 s 才进入释放段
+   * （相当于多响了「音源开始时间」那么久）。短音色（钢琴、鼓）听不出来，
+   * 循环音色（弦乐/铺底/风琴）就变成「尾音十几秒」。所以这里同时存两个：
+   * `releaseFrame` 绝对帧（只用来算整首长度），`releaseAt` 相对帧（播放时判松键）。
+   */
+  const releaseFrame = percussion
+    ? // 打击乐：忽略 note-off（一次性采样），只保留一个防死循环的硬上限
+      startFrame + Math.round(PERCUSSION_MAX_SECONDS * outRate)
+    : Math.round(Math.max(note.start + 0.03, note.end) * outRate);
+
+  return {
+    /** 采样 id：多线程渲染时按它把「这个 lane 需要的采样」搬进 worker（见 buildSubsetPcm） */
+    sampleId: region.sample,
+    pcm: soundfont.pcm,
+    startFrame,
+    releaseFrame,
+    releaseAt: Math.max(0, releaseFrame - startFrame),
+    pos: start,
+    stepBase,
+    /** 颤音 LFO 相位（跨块保持）：每个音源自己的相位，和弦里的各音不会同步到「一起抖」 */
+    lfoPhase: 0,
+    /** 每帧 LFO 相位增量（颤音速率按输出采样率换算） */
+    lfoStep: (2 * Math.PI * VIBRATO_RATE) / outRate,
+    limit: wrap ? loopEnd : end,
+    wrap,
+    loopStart,
+    loopEnd,
+    loopLen: loopEnd - loopStart,
+    gain,
+    releaseSeconds,
+    amp: 0,
+    state: STATE_DELAY,
+    localFrame: 0,
+    delayEnd: delayFrames,
+    attackEnd,
+    holdEnd,
+    attackFrames,
+    decayMul,
+    sustainAmp,
+    releaseMul,
+    reachedRelease: false,
+    // 互斥组（鼓组：闭镲掐断开镲）与所属通道 —— 只在同通道同组之间互斥
+    exclusiveClass: region.exclusiveClass ?? 0,
+    channel: note.channel ?? 0,
+    noteKey: note.key,
+  };
+}
+
+/**
+ * 把一个音源混进输出块（block 内从 outOffset 开始的 count 个样本）。
+ *
+ * @param {object} voice createVoice() 的产物
+ * @param {Float32Array} out 输出块
+ * @param {number} outOffset 从块内第几个样本开始写
+ * @param {number} count 这一块最多写多少个样本
+ * @param {{ pitch: number, gain: number, vibrato: number }|null} control
+ *   通道控制状态：音高偏移（半音，弯音轮 + RPN 调音）、增益倍数（CC7/CC11/主音量）、
+ *   颤音深度（CC1 调制轮 / 触后，0~127）。
+ *   块边界一定对齐控制事件（渲染循环会切块），所以块内只需要关心颤音 LFO。
+ * @returns {boolean} 还活着（false = 已经放完，可以从活动列表里摘掉）
+ */
+export function mixVoice(voice, out, outOffset, count, control) {
+  const {
+    pcm,
+    /**
+     * 采样副本里的「绝对坐标基准」：worker 只拿到这段采样用到的帧（见 buildSubsetPcm），
+     * 但**播放位置仍然用原始绝对帧号**，读的时候再减去基准。
+     *
+     * 为什么不在建副本时把 pos 一起平移：pos 是浮点相位累加器（每帧 `pos += step`），
+     * 平移会改变浮点数的量级，同样的加法在 1.2e7 和 1.5e3 上舍入到不同的二进制位 ——
+     * 波形会差最后几位（听不出来，但 MP3 字节完全不同，跨机器的内容去重就废了）。
+     * v52 开发时踩过：一开始平移了 pos，串行/并行产物 sha256 不一致。
+     */
+    pcmBase = 0,
+    stepBase,
+    lfoStep,
+    limit,
+    wrap,
+    loopStart,
+    loopEnd,
+    loopLen,
+    gain,
+    delayEnd,
+    attackEnd,
+    holdEnd,
+    attackFrames,
+    decayMul,
+    sustainAmp,
+    releaseMul,
+    releaseAt,
+  } = voice;
+
+  const pitch = control?.pitch ?? 0;
+  const vibrato = control?.vibrato ?? 0;
+  // 音量 / 表情 / 主音量都是「块内常量」：控制事件处切块，变化不会发生在块中间
+  const blockGain = gain * (control?.gain ?? 1);
+
+  let { pos, amp, state, localFrame, lfoPhase } = voice;
+  let index = outOffset;
+  const endIndex = outOffset + count;
+  /** 弯音轮是块内常量；颤音每 MOD_SLICE 个样本重算一次速率（不然 104 ms 一块会听成「抖」） */
+  let step = vibrato > 0 ? stepBase : stepBase * 2 ** (pitch / 12);
+
+  while (index < endIndex) {
+    const sliceEnd = vibrato > 0 ? Math.min(index + MOD_SLICE, endIndex) : endIndex;
+    if (vibrato > 0) {
+      const cents = (VIBRATO_CENTS * (vibrato / 127) * Math.sin(lfoPhase)) / 100;
+      step = stepBase * 2 ** ((pitch + cents) / 12);
+      lfoPhase += lfoStep * (sliceEnd - index);
+    }
+
+    for (; index < sliceEnd; index += 1) {
+      // ---- 包络 ----
+      if (state === STATE_DELAY) {
+        if (localFrame >= delayEnd) {
+          state = STATE_ATTACK;
+          amp = 0;
+        }
+      } else if (state === STATE_ATTACK) {
+        if (attackFrames <= 0) {
+          amp = 1;
+          state = STATE_HOLD;
+        } else if (localFrame >= attackEnd) {
+          amp = 1;
+          state = STATE_HOLD;
+        } else {
+          amp = (localFrame - delayEnd) / attackFrames;
+        }
+      } else if (state === STATE_HOLD) {
+        if (localFrame >= holdEnd) state = STATE_DECAY;
+      } else if (state === STATE_DECAY) {
+        amp *= decayMul;
+        if (amp <= sustainAmp) {
+          amp = sustainAmp;
+          state = STATE_SUSTAIN;
+        }
+      } else if (state === STATE_RELEASE) {
+        amp *= releaseMul;
+        if (amp < SILENCE) return false; // 释放完毕，这个音彻底没了
+      }
+
+      // 松键：进入释放段（延迟/起音段里松键也照常处理）。
+      // 比的是**相对帧** releaseAt：localFrame 从音源自己开始数，拿绝对帧比会晚松键（见 createVoice）。
+      if (!voice.reachedRelease && localFrame >= releaseAt) {
+        voice.reachedRelease = true;
+        if (state !== STATE_RELEASE) {
+          state = STATE_RELEASE;
+          voice.state = STATE_RELEASE;
+        }
+      }
+
+      // ---- 采样（延迟段也要推进播放头，只是听不见） ----
+      if (state !== STATE_DELAY && amp > 0) {
+        const at = pos | 0;
+        const frac = pos - at;
+        const a = pcm[at - pcmBase];
+        const b = pcm[at + 1 - pcmBase] ?? a;
+        out[index] += (a + (b - a) * frac) * amp * blockGain;
+      }
+      pos += step;
+
+      if (pos >= limit) {
+        if (!wrap) return false;
+        pos = loopStart + ((pos - loopEnd) % loopLen);
+      }
+      localFrame += 1;
+    }
+  }
+
+  voice.pos = pos;
+  voice.amp = amp;
+  voice.state = state;
+  voice.localFrame = localFrame;
+  voice.lfoPhase = lfoPhase;
+  return true;
+}
+
+/**
+ * 「区查询」带缓存：同一首歌里同一个 (bank, program, key, velocity) 会重复成千上万次，
+ * 每次都线性扫整个预设太浪费。
+ */
+const regionCache = new WeakMap();
+
+export function regionsForCached(soundfont, bank, program, key, velocity) {
+  let perFont = regionCache.get(soundfont);
+  if (!perFont) {
+    perFont = new Map();
+    regionCache.set(soundfont, perFont);
+  }
+  const cacheKey = `${bank}:${program}:${key}:${velocity}`;
+  let hit = perFont.get(cacheKey);
+  if (!hit) {
+    hit = regionsFor(soundfont, { bank, program, key, velocity });
+    perFont.set(cacheKey, hit);
+  }
+  return hit;
+}
+
+/**
+ * 把「音符（秒）」变成「音源（帧）」列表，并给出整首长度相关的统计量。
+ *
+ * 移动/抽取自 v51 的 renderSoundFontSong，语义逐字保留（音符顺序、bank 规则、
+ * 打击乐按一次性采样处理、`lastScoreEnd` 只算谱面结尾）。
+ *
+ * @param {object} soundfont parseSoundFont() 的返回值
+ * @param {Array<object>} notes midi.js readMidiNoteEvents() 的音符
+ * @param {number} outRate
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {{
+ *   voices: object[],
+ *   lastScoreEnd: number, lastNoteEnd: number, longestRelease: number,
+ * }}
+ */
+export function buildVoices(soundfont, notes, outRate, options = {}) {
+  const { signal } = options;
+  const voices = [];
+  let lastNoteEnd = 0;
+  /** 谱面上最后一个音符的结束点（不含释放/打击乐的一次性尾巴）：只用来判「是不是太长」 */
+  let lastScoreEnd = 0;
+  let longestRelease = 0;
+
+  for (let i = 0; i < notes.length; i += 1) {
+    if ((i & 255) === 0 && signal?.aborted) throw new Error('已取消');
+    const note = notes[i];
+    if (!Number.isFinite(note.start) || !Number.isFinite(note.end)) continue;
+    lastScoreEnd = Math.max(lastScoreEnd, note.end);
+    const key = Math.max(0, Math.min(127, note.note));
+    // GM：10 通道是鼓，走 bank 128 的标准鼓组；其余用 bank select（CC0）选的 bank，
+    // 缺省 0（GM 主音色）。GeneralUser GS 的变奏音色就在 bank 1~26 上。
+    const bank = note.channel === 9 ? 128 : Math.max(0, Math.min(127, note.bank ?? 0));
+    const regions = regionsForCached(soundfont, bank, note.program ?? 0, key, note.velocity);
+    for (const region of regions) {
+      const voice = createVoice(soundfont, region, { ...note, key }, outRate);
+      if (voice) {
+        voices.push(voice);
+        lastNoteEnd = Math.max(lastNoteEnd, voice.releaseFrame / outRate);
+        longestRelease = Math.max(longestRelease, voice.releaseSeconds);
+      }
+    }
+  }
+
+  // 与 v51 一致：按起点稳定排序（同一起点的保持原始插入顺序，lane 内的「后开始的音后写」靠它）
+  voices.sort((a, b) => a.startFrame - b.startFrame);
+
+  return { voices, lastScoreEnd, lastNoteEnd, longestRelease };
+}
+
+/**
+ * 建一个「lane 引擎」：持有每条 lane 的音源播放状态与通道控制游标，按预定的块边界渲染。
+ *
+ * 主线程与 worker 用的是**同一个**实现，所以串行/并行产物逐字节相同。
+ *
+ * @param {{
+ *   lanes: object[][],        // lane → 音源（每个音源自带 pcm；worker 里是采样子集的副本）
+ *   timelines: Array<Array<{ frame:number, pitch:number, gain:number, vibrato:number }>>,
+ *   starts: Int32Array,       // planBlocks() 的块边界
+ *   outRate?: number,
+ * }} options
+ */
+export function createLaneEngine({ lanes, timelines, starts, outRate = SF2_SAMPLE_RATE }) {
+  if (!Array.isArray(lanes) || lanes.length === 0) throw new Error('lane 引擎至少需要一条 lane');
+  if (!(starts instanceof Int32Array) || starts.length < 2) throw new Error('lane 引擎需要块边界');
+
+  /** 16 条通道的控制状态；每条 lane 共用同一份（块边界相同 → 状态推进也相同） */
+  const controlStates = (timelines ?? []).map((events) => ({
+    events: Array.isArray(events) ? events : [],
+    index: 0,
+    pitch: 0,
+    gain: 1,
+    vibrato: 0,
+  }));
+
+  const state = lanes.map((voices) => ({
+    voices: Array.isArray(voices) ? voices : [],
+    cursor: 0,
+    active: [],
+    /** 这条 lane 最后一次「有音在响」的块号（-1 = 还没响过） */
+    lastActiveBlock: -1,
+  }));
+
+  const blockCount = starts.length - 1;
+  const laneCount = state.length;
+
+  /** 退化到默认控制状态（音高 0 / 增益 1 / 颤音 0）—— timelines 缺失时不能崩 */
+  const controlFor = (channel) => {
+    const control = controlStates[channel];
+    if (control) return control;
+    return { pitch: 0, gain: 1, vibrato: 0 };
+  };
+
+  /**
+   * 渲染块区间 [fromBlock, toBlock)。
+   *
+   * @param {number} fromBlock
+   * @param {number} toBlock
+   * @param {Float32Array[]} outputs 每条 lane 一个输出缓冲（长度必须等于区间总帧数，已清零）
+   * @returns {{ lastActiveBlocks: number[], done: boolean }}
+   */
+  function renderRange(fromBlock, toBlock, outputs) {
+    if (!Array.isArray(outputs) || outputs.length !== laneCount) {
+      throw new Error(`lane 引擎需要 ${laneCount} 个输出缓冲`);
+    }
+    const baseFrame = starts[fromBlock];
+    const totalFrames = starts[toBlock] - baseFrame;
+    for (let lane = 0; lane < laneCount; lane += 1) {
+      if (outputs[lane].length !== totalFrames) {
+        throw new Error(`lane ${lane} 输出长度应为 ${totalFrames}`);
+      }
+    }
+
+    for (let block = fromBlock; block < toBlock; block += 1) {
+      const frame = starts[block];
+      const count = starts[block + 1] - frame;
+
+      // ① 先把「到点的控制事件」应用掉（与原实现一致：事件 <= 当前帧都算已生效）
+      for (const control of controlStates) {
+        while (control.index < control.events.length && control.events[control.index].frame <= frame) {
+          const entry = control.events[control.index];
+          control.pitch = entry.pitch;
+          control.gain = entry.gain;
+          control.vibrato = entry.vibrato;
+          control.index += 1;
+        }
+      }
+
+      // ② 每条 lane 把「这一块里开始」的音源加进活动列表（鼓组互斥组在同一 lane 内掐断）
+      for (let lane = 0; lane < laneCount; lane += 1) {
+        const item = state[lane];
+        while (item.cursor < item.voices.length && item.voices[item.cursor].startFrame < frame + count) {
+          const voice = item.voices[item.cursor];
+          if (voice.exclusiveClass > 0) {
+            const chokeMul = 10 ** (-5 / (CHOKE_RELEASE_SECONDS * outRate));
+            for (const other of item.active) {
+              if (
+                other.exclusiveClass === voice.exclusiveClass &&
+                other.channel === voice.channel &&
+                !other.reachedRelease
+              ) {
+                other.reachedRelease = true;
+                other.state = STATE_RELEASE;
+                other.releaseMul = chokeMul;
+              }
+            }
+          }
+          item.active.push(voice);
+          item.cursor += 1;
+        }
+      }
+
+      // ③ 混音：从「后开始的音」开始写（与单线程的顺序一致）
+      for (let lane = 0; lane < laneCount; lane += 1) {
+        const item = state[lane];
+        if (item.active.length === 0) continue;
+        const out = outputs[lane];
+        const outBase = frame - baseFrame;
+        for (let i = item.active.length - 1; i >= 0; i -= 1) {
+          const voice = item.active[i];
+          const outOffset = Math.max(0, voice.startFrame - frame);
+          const usable = count - outOffset;
+          if (usable <= 0) continue;
+          const alive = mixVoice(voice, out, outBase + outOffset, usable, controlFor(voice.channel));
+          if (!alive) item.active.splice(i, 1);
+        }
+        item.lastActiveBlock = block;
+      }
+    }
+
+    return {
+      lastActiveBlocks: state.map((item) => item.lastActiveBlock),
+      done: state.every((item) => item.cursor === item.voices.length && item.active.length === 0),
+    };
+  }
+
+  return {
+    laneCount,
+    blockCount,
+    /** 每条 lane 当前的活动音源数（测试/排障用） */
+    activeCounts: () => state.map((item) => item.active.length),
+    renderRange,
+  };
+}
+
+/**
+ * 按块做流式限幅（峰值瞬间压、之后缓慢放）。
+ *
+ * `state.gain` 跨块保持，必须在**所有 lane 相加之后**调用（见文件头说明）。
+ *
+ * @param {Float32Array} samples 已经相加好的（未限幅的）样本
+ * @param {number} offset 从第几个样本开始
+ * @param {number} count 处理多少个
+ * @param {{ gain: number }} state 限幅器状态（跨块、跨 lane 共享）
+ */
+export function applyLimiter(samples, offset, count, state) {
+  for (let i = 0; i < count; i += 1) {
+    const value = samples[offset + i];
+    const level = value < 0 ? -value : value;
+    if (level > 0) {
+      // 需要的瞬时增益：把这一采样压到 ceiling 以内
+      const ceilingGain = LIMITER_CEILING / level;
+      if (ceilingGain < state.gain) state.gain = ceilingGain;
+      else state.gain += (1 - state.gain) * LIMITER_RELEASE;
+      samples[offset + i] = value * state.gain;
+    }
+  }
+}
+
+/**
+ * 给一个 worker 准备「它所有 lane 用得到的那部分采样」（复制，原 pcm 不动）。
+ *
+ * 为什么不能把整份 pcm 发给每个 worker：GeneralUser GS 的 pcm 是 32.3 MB，4 个 worker
+ * 就是 129 MB —— 手机上直接见底（structed clone 还是逐字节复制）。而一首曲子真正用到的
+ * 采样通常只有几 MB。这里按 `sampleId` 取「这些音源实际会读到的帧区间」的并集，
+ * 复制成一份紧凑的 Int16Array，并把每个音源的播放位置换算成「相对这份副本」的坐标。
+ *
+ * 注意：**必须返回克隆后的音源对象**（不能改原对象）：主线程还要用它跑串行兜底，
+ * 而且同一个音源可能同时属于另一个 worker 的采样副本（坐标不同）。
+ *
+ * @param {object[][]} laneVoiceLists 该 worker 负责的每条 lane 的音源
+ * @param {Int16Array} sourcePcm 完整 pcm（soundfont.pcm）
+ * @returns {{ pcm: Int16Array, lanes: object[][] }}
+ */
+export function buildSubsetPcm(laneVoiceLists, sourcePcm) {
+  /** sampleId → { min, max }（max 是开区间，且要留 1 帧给线性插值读 `pcm[at+1]`） */
+  const needs = new Map();
+  for (const voices of laneVoiceLists) {
+    for (const voice of voices) {
+      const id = voice.sampleId;
+      // 解析器给的 sample 一定是整数下标（createVoice 用它查 soundfont.samples）；
+      // 万一不是，宁可让上层回退串行，也不要在这里算出一份错位的采样。
+      if (!Number.isInteger(id)) throw new Error(`音源缺少合法的采样编号：${String(id)}`);
+      const min = Math.max(0, Math.floor(voice.pos));
+      const max = Math.min(sourcePcm.length, Math.ceil(voice.limit) + 2);
+      const need = needs.get(id);
+      if (!need) needs.set(id, { min, max });
+      else {
+        if (min < need.min) need.min = min;
+        if (max > need.max) need.max = max;
+      }
+    }
+  }
+
+  // 按 sampleId 升序拼（确定性，且同一个乐器的采样在内存里是挨着的，缓存友好）
+  const ids = [...needs.keys()].sort((a, b) => a - b);
+  let total = 0;
+  for (const id of ids) {
+    const need = needs.get(id);
+    need.offset = total;
+    need.length = Math.max(0, need.max - need.min);
+    total += need.length;
+  }
+
+  const pcm = new Int16Array(total);
+  for (const id of ids) {
+    const need = needs.get(id);
+    if (need.length > 0) pcm.set(sourcePcm.subarray(need.min, need.min + need.length), need.offset);
+  }
+
+  const lanes = laneVoiceLists.map((voices) =>
+    voices.map((voice) => {
+      const need = needs.get(voice.sampleId);
+      // 位置保持**绝对帧号**（浮点累加不能平移，见 mixVoice 的 pcmBase 注释），
+      // 只记下「副本下标 = 绝对帧号 − pcmBase」这个基准。注意副本里这段采样是从
+      // need.offset 开始的，所以基准是 `need.min - need.offset` 而不是 `need.min`：
+      // 只有排在副本最前面（offset=0）的那段采样两者才相等 —— 单音测试会蒙对。
+      return { ...voice, pcm, pcmBase: need.min - need.offset };
+    }),
+  );
+
+  return { pcm, lanes };
+}

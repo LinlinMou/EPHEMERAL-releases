@@ -1,0 +1,183 @@
+/**
+ * 官方 Bot 的「长期记忆」API 封装（v24）。
+ *
+ * 全部挂在 `/api/bots/:id/memory` 下（只有 Bot 主人能访问，跨账号 404）：
+ *   GET    /                 概览：{ config, stats }
+ *   PATCH  /                 改配置（同一份字段；api_key 只在设置时出现，null/'' 表示清除）
+ *   GET    /items            分页检索：{ items, total }
+ *   POST   /items            新增一条记忆
+ *   PATCH  /items/:memoryId  改一条记忆
+ *   DELETE /items/:memoryId  删一条记忆
+ *   DELETE /                 清空全部
+ *   GET    /export           导出（LivingMemory 格式的 JSON 文本）
+ *   POST   /import           { content } -> { imported, skipped, errors }
+ *   POST   /test/embedding   连通性测试
+ *   POST   /test/rerank      连通性测试
+ *
+ * 为什么单独一个模块、不塞进 api.js：
+ *   api.js 是「会话 / 群 / 备份」这些核心接口的薄封装，已经很厚；记忆是一组**可选**
+ *   功能（后端也可能没开），调用方（bot-memory-panel.js）自己决定怎么降级。
+ *
+ * 安全：记忆正文只由前端用 textContent 渲染（调用方负责），本模块不碰 DOM；
+ * API Key 只在 PATCH 的一次请求体里出现，不写 localStorage、不缓存。
+ */
+
+import { ApiError, apiUrl, getToken } from './api.js';
+
+/** `/api/bots/:id/memory` —— id 一定过 encodeURIComponent（Bot 的 UID 是数字，但别赌） */
+function basePath(botId) {
+  return `/bots/${encodeURIComponent(String(botId ?? ''))}/memory`;
+}
+
+/**
+ * 统一请求：带 Bearer、同源、no-store，错误统一成 ApiError（humanError 能翻译）。
+ *
+ * @param {string} botId
+ * @param {string} [path]  `/` 之后的路径（'' 表示概览）
+ * @param {{ method?: string, body?: unknown, timeout?: number, raw?: boolean }} [options]
+ *   raw=true 时返回 `{ text, contentDisposition }`（导出接口要原始 JSON 文本）
+ */
+async function request(botId, path = '', { method = 'GET', body, timeout = 30000, raw = false } = {}) {
+  const token = getToken();
+  if (!token) {
+    throw new ApiError({ status: 401, code: 'unauthorized', message: '登录已过期，请重新登录' });
+  }
+
+  const headers = { Authorization: `Bearer ${token}` };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  let response;
+  try {
+    response = await fetch(apiUrl(`${basePath(botId)}${path}`), {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch (err) {
+    throw new ApiError({
+      code: 'network',
+      message:
+        err instanceof Error && err.name === 'AbortError'
+          ? '记忆服务响应超时，请稍后再试'
+          : '无法连接服务器，请检查网络或服务是否已启动',
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  const text = await response.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    throw new ApiError({
+      status: response.status,
+      code: data?.error ?? 'http_error',
+      message: data?.message ?? `请求失败 (${response.status})`,
+      field: data?.details?.field ?? '',
+      details: data?.details ?? null,
+    });
+  }
+
+  if (raw) {
+    return {
+      text,
+      // 服务端可能给 filename，浏览器通常只让读 content-disposition（同源下可以读）
+      contentDisposition: response.headers.get('content-disposition') ?? '',
+      data,
+    };
+  }
+  return data;
+}
+
+/* --------------------------------- 概览 ---------------------------------- */
+
+/** 读配置 + 统计；后端没实现时这里会抛 404，调用方负责降级 */
+export async function getMemoryOverview(botId) {
+  return request(botId, '', { timeout: 15000 });
+}
+
+/**
+ * 改配置（PATCH 语义：未出现的字段保持不变）。
+ * api_key 传字符串 = 设置新 Key；传 null / '' = 清除；不传 = 保持。
+ */
+export async function updateMemoryConfig(botId, patch = {}) {
+  return request(botId, '', { method: 'PATCH', body: patch, timeout: 20000 });
+}
+
+/* --------------------------------- 条目 ---------------------------------- */
+
+/** 分页 + 关键词检索（关键词为空 = 按创建时间倒序的普通列表） */
+export async function listMemories(botId, { query = '', limit = 20, offset = 0 } = {}) {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const keyword = String(query ?? '').trim();
+  if (keyword) params.set('query', keyword);
+  return request(botId, `/items?${params.toString()}`, { timeout: 20000 });
+}
+
+/** 手工新增一条记忆；payload: { content, importance?, memory_type?, topics?, key_facts? } */
+export async function createMemory(botId, payload) {
+  return request(botId, '/items', { method: 'POST', body: payload, timeout: 20000 });
+}
+
+/** 修改一条记忆（同一份字段，未出现的保持不变） */
+export async function updateMemory(botId, memoryId, patch) {
+  return request(botId, `/items/${encodeURIComponent(String(memoryId))}`, {
+    method: 'PATCH',
+    body: patch,
+    timeout: 20000,
+  });
+}
+
+export async function deleteMemory(botId, memoryId) {
+  return request(botId, `/items/${encodeURIComponent(String(memoryId))}`, {
+    method: 'DELETE',
+    timeout: 20000,
+  });
+}
+
+/* -------------------------------- 清空 / 导入导出 -------------------------------- */
+
+/** 清空这个 Bot 的全部记忆（配置与 Key 不动） */
+export async function clearMemories(botId) {
+  return request(botId, '', { method: 'DELETE', timeout: 30000 });
+}
+
+/** 导出：返回原始 JSON 文本（内容可能较大，超时放宽到 60s） */
+export async function exportMemories(botId) {
+  const result = await request(botId, '/export', { timeout: 60000, raw: true });
+  return result.text;
+}
+
+/** 导入：content 是整份 LivingMemory JSON 文本 */
+export async function importMemories(botId, content) {
+  return request(botId, '/import', {
+    method: 'POST',
+    body: { content: String(content ?? '') },
+    timeout: 90000,
+  });
+}
+
+/* --------------------------------- 连通性 -------------------------------- */
+
+/** 用**已保存**的配置测一次 embedding（服务端做真实请求） */
+export async function testMemoryEmbedding(botId) {
+  return request(botId, '/test/embedding', { method: 'POST', body: {}, timeout: 60000 });
+}
+
+/** 用**已保存**的配置测一次 rerank */
+export async function testMemoryRerank(botId) {
+  return request(botId, '/test/rerank', { method: 'POST', body: {}, timeout: 60000 });
+}

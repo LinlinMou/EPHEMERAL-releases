@@ -1,0 +1,14 @@
+/**
+ * 首屏动画已在 HTML 解析期间同步启动；模块只接管同一个 controller，不重新播放。
+ * 非标准宿主未内嵌启动层时，仍沿用原有轻量 Canvas 兜底。
+ */
+import { showPageLoading } from './components/page-loading.js';
+
+const target = document.getElementById('boot');
+export const initialBootLoading = window.__ephemeralBoot ?? (target
+  ? showPageLoading(target, '正在唤醒栖鸟…', {
+      variant: 'boot',
+      replaceTarget: true,
+      delayMs: 0,
+    })
+  : null);

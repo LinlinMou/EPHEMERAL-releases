@@ -1,0 +1,114 @@
+[
+    {
+        "tag":  "bridge-windows-v1.4.5",
+        "name":  "qiniao-bridge-1.4.5-win-portable.exe",
+        "size":  110930167,
+        "sha256":  "8ae4fa0e47d39253014955229782203a083433b534222a1fa36eb62adbbfaff6",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.5/qiniao-bridge-1.4.5-win-portable.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.5/qiniao-bridge-1.4.5-win-portable.exe"
+    },
+    {
+        "tag":  "bridge-windows-v1.4.5",
+        "name":  "qiniao-bridge-1.4.5-win-setup.exe",
+        "size":  121998732,
+        "sha256":  "5f3219442c1291ff0b18f16644ec218d307c1de154537dfef80e4f161461449f",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.5/qiniao-bridge-1.4.5-win-setup.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.5/qiniao-bridge-1.4.5-win-setup.exe"
+    },
+    {
+        "tag":  "bridge-linux-v1.4.5",
+        "name":  "qiniao-bridge-1.4.5-linux-x64.tar.gz",
+        "size":  124389419,
+        "sha256":  "ef201666f810e28560587c2ad22d014f36cf6eadc2877855cc2ec1fdede2f459",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.4.5/qiniao-bridge-1.4.5-linux-x64.tar.gz",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.4.5/qiniao-bridge-1.4.5-linux-x64.tar.gz"
+    },
+    {
+        "tag":  "bridge-windows-v1.4.3",
+        "name":  "qiniao-bridge-1.4.3-win-portable.exe",
+        "size":  110842859,
+        "sha256":  "6d48b035a7d803891abec24be54be8f5a5dd474d73a0a0f0cd31b244ba509780",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.3/qiniao-bridge-1.4.3-win-portable.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.3/qiniao-bridge-1.4.3-win-portable.exe"
+    },
+    {
+        "tag":  "bridge-windows-v1.4.3",
+        "name":  "qiniao-bridge-1.4.3-win-setup.exe",
+        "size":  121910030,
+        "sha256":  "a92b46be7fc7366f2050e9a4502e5102df74a9f3430f46dd0e2ec9774110c4e2",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.3/qiniao-bridge-1.4.3-win-setup.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.3/qiniao-bridge-1.4.3-win-setup.exe"
+    },
+    {
+        "tag":  "bridge-linux-v1.4.3",
+        "name":  "qiniao-bridge-1.4.3-linux-x64.tar.gz",
+        "size":  124355130,
+        "sha256":  "c058087eb5cd117f8b24d5bca82b59bc7454b2918415ec25b1d7b51cc2e46d9c",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.4.3/qiniao-bridge-1.4.3-linux-x64.tar.gz",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.4.3/qiniao-bridge-1.4.3-linux-x64.tar.gz"
+    },
+    {
+        "tag":  "bridge-windows-v1.3.2",
+        "name":  "qiniao-bridge-1.3.2-win-portable.exe",
+        "size":  110821867,
+        "sha256":  "ddb26fa8e3ff1c890db6642dce9c90c80fe67c9821f6f62ca3884c428f28efc0",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.2/qiniao-bridge-1.3.2-win-portable.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.2/qiniao-bridge-1.3.2-win-portable.exe"
+    },
+    {
+        "tag":  "bridge-windows-v1.3.2",
+        "name":  "qiniao-bridge-1.3.2-win-setup.exe",
+        "size":  121911894,
+        "sha256":  "60ddb470a3e9cab2e4864d6614c134523c09f6b815065a9ab840b6b10b4933b4",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.2/qiniao-bridge-1.3.2-win-setup.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.2/qiniao-bridge-1.3.2-win-setup.exe"
+    },
+    {
+        "tag":  "bridge-linux-v1.3.2",
+        "name":  "qiniao-bridge-1.3.2-linux-x64.tar.gz",
+        "size":  120413208,
+        "sha256":  "5ad2de4187e3e4b5d710abb862f44c57806387f22af8ae28a3af120b8799a6f1",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.3.2/qiniao-bridge-1.3.2-linux-x64.tar.gz",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.3.2/qiniao-bridge-1.3.2-linux-x64.tar.gz"
+    },
+    {
+        "tag":  "bridge-android-v1.3.2",
+        "name":  "qiniao-bridge-1.3.2-android.apk",
+        "size":  5101307,
+        "sha256":  "ecff32b9a35bd716aa7f6284bb256dc108ae4c8043e5a22e0f92c9489b3001b8",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-android-v1.3.2/qiniao-bridge-1.3.2-android.apk",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-android-v1.3.2/qiniao-bridge-1.3.2-android.apk"
+    },
+    {
+        "tag":  "bridge-windows-v1.3.1",
+        "name":  "qiniao-bridge-1.3.1-win-portable.exe",
+        "size":  110835875,
+        "sha256":  "40e48479cb68c4f50eb45265e1534526cb1f59ffc404bf92f694b7464742e191",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.1/qiniao-bridge-1.3.1-win-portable.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.1/qiniao-bridge-1.3.1-win-portable.exe"
+    },
+    {
+        "tag":  "bridge-windows-v1.3.1",
+        "name":  "qiniao-bridge-1.3.1-win-setup.exe",
+        "size":  121911811,
+        "sha256":  "c232997e95ad4fc64197367651df422bd7f11309900e97c268389c4bcf143679",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.1/qiniao-bridge-1.3.1-win-setup.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.3.1/qiniao-bridge-1.3.1-win-setup.exe"
+    },
+    {
+        "tag":  "bridge-linux-v1.3.1",
+        "name":  "qiniao-bridge-1.3.1-linux-x64.tar.gz",
+        "size":  120413213,
+        "sha256":  "2d8be2ea787b59c0c8a0b640533cf8b1b09d82f8a3f1e8b8cf882ce97b00d91d",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.3.1/qiniao-bridge-1.3.1-linux-x64.tar.gz",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-linux-v1.3.1/qiniao-bridge-1.3.1-linux-x64.tar.gz"
+    },
+    {
+        "tag":  "bridge-android-v1.3.0",
+        "name":  "qiniao-bridge-1.3.0-android.apk",
+        "size":  5099343,
+        "sha256":  "B4AF4AE3C09A02B0CC2D6FC52F5800A533B3155B65F62C39BC031AA069A6F024",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-android-v1.3.0/qiniao-bridge-1.3.0-android.apk",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-android-v1.3.0/qiniao-bridge-1.3.0-android.apk"
+    }
+]

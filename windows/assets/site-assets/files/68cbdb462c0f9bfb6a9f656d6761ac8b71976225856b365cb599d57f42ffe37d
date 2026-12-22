@@ -1,0 +1,300 @@
+/**
+ * 自建人机验证的浏览器端求解器（零依赖、零 CDN）。
+ *
+ * 为什么自带 SHA-256：Web Crypto 的 crypto.subtle 只在安全上下文（HTTPS / localhost）
+ * 才存在，而本项目允许内网 http://IP:port 直连；为了让「人机验证」在任何部署形态下
+ * 都能跑，这里用一个纯 JS 的 SHA-256 实现（见 pow-hash.js，约 1.5 万次/秒级别的速度足够）。
+ *
+ * 协议（与 src/platform/pow.ts 对应）：
+ *   1) POST /api/auth/pow/challenge  -> { id, rounds, bits, seeds[] }
+ *   2) 逐轮暴力搜索 nonce：sha256(seed + ":" + nonce) 的前导零位 >= bits
+ *      每轮都通过 onProgress 汇报进度（总进度、当前轮次），不冻结界面
+ *   3) POST /api/auth/pow/verify { id, nonces[] } -> { proof }
+ *   4) 之后的注册/登录/发验证码请求都带 pow_proof
+ *
+ * 进度语义：对外只暴露「总进度」total ∈ [0,1]，由「已完成轮数 + 各轮当前进度」除以总轮数得到；
+ * 单轮内按「已尝试次数 / 期望尝试次数(2^bits)」估算，单轮最多 99%（避免搜到 100% 却还在跑），
+ * 整轮完成后才把该轮计入总量；rounds 阶段总进度封顶 99%，只有最后的 done 阶段才置 100%
+ * （否则收尾时会先到 100% 再回落到 99%，进度条看起来是往回跳的）。
+ *
+ * 并行带来的一个语义变化：**`round` 不再单调**。几路 worker 抢着干活，谁先上报完全不确定，
+ * 所以「第几轮」在事件流里可能是 3 -> 1 -> 4 -> 2；UI 绝不能直接拿它当「第几次」显示，
+ * 那会每秒来回跳几十次（用户说的「抖动」）。要看「做到第几次」一律用 `done`（已完成轮数，
+ * 单调不减）；`round` 只用于日志/调试，以及在降级时定位是哪一轮要重算。
+ *
+ * v49 起求解搬到 worker：
+ *   - 一轮求解是几十万到上百万次 SHA-256，跑在主线程上会把输入框、按钮、进度条一起冻住；
+ *   - 服务端允许 1~20 轮（src/platform/pow.ts），这些轮**互不依赖**（各自 seed 独立），
+ *     天然可以并行 —— 所以按 recommendedPoolSize()（核数减一，上限 8）同时开几个 worker，
+ *     一轮一个，多核机器上做题时间近似按核数缩短；
+ *   - 轮数只有 1 也照样交给 worker：目的不是加速，而是让界面始终不冻结；
+ *   - 任何一步 worker 起不来（老浏览器、CSP、脚本 404、worker 内部报错），立刻降级回
+ *     本文件里的**主线程顺序求解**，已经算完的轮不再重算 —— 人机验证必须能走通，
+ *     宁可慢一点，也不能卡在「进度条不动」。
+ */
+
+import { api } from './api.js';
+import { leadingZeroBits, sha256Bytes } from './pow-hash.js';
+import { isWorkerSupported, logRuntimeOnce, recommendedPoolSize, runWorker } from './runtime.js';
+
+/**
+ * 保持原有导出（sha256Hex 用于自检对拍，scripts/ 与调试脚本可能直接用）。
+ * 实现已经搬到 pow-hash.js：worker 是独立的模块图，不能从 pow.js 借函数
+ * （pow.js 会 import api.js，把 DOM/状态依赖拖进 worker 只会直接报错）。
+ */
+export { leadingZeroBits, sha256Bytes, sha256Hex } from './pow-hash.js';
+
+/* ------------------------------- 求解循环 -------------------------------- */
+
+const encoder = new TextEncoder();
+/** 每算这么多步让出一次主线程，进度条与按钮动画才不会卡住 */
+const STEP_CHUNK = 1200;
+
+/** worker 模块地址（相对本文件解析；worker 内部 import 的 pow-hash.js 走固定地址） */
+const POW_WORKER_URL = new URL('./workers/pow-worker.js', import.meta.url).href;
+/** 单轮进度节流（ms）：worker 每 50ms 报一次，主线程再按 60ms 收敛一次渲染 */
+const ROUND_THROTTLE_MS = 60;
+/** 同时在飞的轮数上限：服务端 rounds 最多 20（src/platform/pow.ts），再多也没意义 */
+const MAX_PARALLEL_ROUNDS = 20;
+
+function yieldToUi() {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
+}
+
+/**
+ * 单轮求解（主线程 / 降级路径）。返回数字字符串 nonce。
+ * onProgress(attempts, expected) 在本轮搜索过程中被频繁调用（调用方自行节流）。
+ */
+async function solveRound(seed, bits, onProgress) {
+  const expected = 2 ** bits;
+  let attempts = 0;
+  let nonce = 0;
+  let lastYield = performance.now();
+
+  for (;;) {
+    for (let step = 0; step < STEP_CHUNK; step += 1) {
+      const digest = sha256Bytes(encoder.encode(`${seed}:${nonce}`));
+      attempts += 1;
+      if (leadingZeroBits(digest) >= bits) {
+        onProgress?.(attempts, expected);
+        return String(nonce);
+      }
+      nonce += 1;
+    }
+    onProgress?.(attempts, expected);
+
+    const now = performance.now();
+    if (now - lastYield > 24) {
+      lastYield = now;
+      await yieldToUi();
+    }
+  }
+}
+
+/**
+ * 总进度聚合器。
+ *
+ * 并行求解时「哪一轮先完成」是不确定的，所以不能再像顺序版那样用 `(index + ratio) / rounds`
+ * 硬算；这里记下每轮自己的进度，总进度 = (已完成轮数 + 未完成轮的进度之和) / 轮数。
+ * 另外总进度对外**单调不减**：某一轮 worker 挂了要回主线程重算时，它的进度会归零，
+ * 不做保护的话进度条会倒着走（看起来像卡死）。
+ */
+function createProgressAggregator({ rounds, bits, emit }) {
+  const safeRounds = Math.max(1, Number(rounds) || 1);
+  const ratios = new Array(safeRounds).fill(0);
+  const finished = new Array(safeRounds).fill(false);
+  let completed = 0;
+  let floor = 0;
+
+  const computeTotal = () => {
+    let sum = 0;
+    for (let i = 0; i < safeRounds; i += 1) if (!finished[i]) sum += ratios[i];
+    // 封顶 99%：100% 只由 done 阶段给出，收尾校验时进度条才不会从 100% 退回 99%
+    return Math.min(0.99, (completed + sum) / safeRounds);
+  };
+
+  /**
+   * 统一出口：把 total 夹到不低于上一次的值，再交给 onProgress。
+   * 另外固定附带 `done`（已完成轮数，单调不减）—— UI 的「第几次」只能用它，不能用 round。
+   */
+  const push = (payload) => {
+    const total = Math.max(floor, computeTotal());
+    floor = total;
+    emit({ bits, rounds: safeRounds, done: completed, ...payload, total });
+  };
+
+  return {
+    start(index) {
+      push({ phase: 'round', round: index + 1, progress: ratios[index] ?? 0 });
+    },
+    progress(index, attempts, expected) {
+      // 单轮最多 99%：搜到 100% 却还在跑会显得很怪
+      const ratio = Math.min(0.99, attempts / expected);
+      if (!(ratio > ratios[index])) return;
+      ratios[index] = ratio;
+      push({ phase: 'round', round: index + 1, progress: ratio });
+    },
+    finish(index) {
+      if (finished[index]) return;
+      finished[index] = true;
+      ratios[index] = 1;
+      completed += 1;
+      push({ phase: 'round-done', round: index + 1, progress: 1 });
+    },
+    /** 降级重算前把这一轮的进度清零（总进度本身由 floor 兜住，不会回退） */
+    reset(index) {
+      finished[index] = false;
+      ratios[index] = 0;
+    },
+  };
+}
+
+/**
+ * 完整走一遍 挑战 -> 逐轮求解 -> 换 proof。
+ *
+ * onProgress({ phase, round, rounds, done, progress, total, bits })：
+ *   phase = 'challenge' | 'round' | 'round-done' | 'verify' | 'done'
+ *   round 从 1 开始，**并行时非单调**（仅供日志/调试）；done 是已完成轮数（单调不减，UI 用它）；
+ *   progress 是该轮的 0–1 进度；total 是跨全部轮次的总进度 0–1（单调不减，100% 只在 done 出现）。
+ *
+ * 返回 { proof, expires_at, rounds, bits }。
+ */
+export async function solvePow({ onProgress } = {}) {
+  const emit = (payload) => {
+    try {
+      onProgress?.(payload);
+    } catch {
+      /* 回调出错不影响求解 */
+    }
+  };
+
+  emit({ phase: 'challenge', rounds: 0, progress: 0, total: 0 });
+  const challenge = await api.powChallenge();
+  const rounds = challenge.rounds;
+  const bits = challenge.bits;
+  emit({ phase: 'challenge', rounds, bits, progress: 1, total: 0 });
+
+  const aggregator = createProgressAggregator({ rounds, bits, emit });
+  const nonces = new Array(Number(rounds) || 0).fill(null);
+
+  /** 单轮：worker 优先，异常直接抛给调度层 */
+  const solveRoundInWorker = async (index, signal) => {
+    aggregator.start(index);
+    let lastEmit = 0;
+    const result = await runWorker(
+      POW_WORKER_URL,
+      { seed: challenge.seeds[index], bits },
+      {
+        signal,
+        onMessage: (data) => {
+          const now = performance.now();
+          if (now - lastEmit < ROUND_THROTTLE_MS) return;
+          lastEmit = now;
+          const attempts = Number(data.attempts);
+          const expected = Number(data.expected);
+          if (!Number.isFinite(attempts) || !Number.isFinite(expected) || expected <= 0) return;
+          aggregator.progress(index, attempts, expected);
+        },
+      },
+    );
+
+    const nonce = result && typeof result.nonce === 'string' ? result.nonce : null;
+    if (nonce === null) throw new Error('pow worker 没有返回有效的 nonce');
+    aggregator.finish(index);
+    return nonce;
+  };
+
+  /** 单轮：主线程顺序求解（不支持 worker / worker 失败时的降级） */
+  const solveRoundOnMainThread = async (index) => {
+    aggregator.reset(index);
+    aggregator.start(index);
+    let lastEmit = 0;
+    const nonce = await solveRound(challenge.seeds[index], bits, (attempts, expected) => {
+      const now = performance.now();
+      if (now - lastEmit < ROUND_THROTTLE_MS) return;
+      lastEmit = now;
+      aggregator.progress(index, attempts, expected);
+    });
+    aggregator.finish(index);
+    return nonce;
+  };
+
+  /**
+   * 用一组 worker 把所有轮跑完。
+   * 返回 { ok }；ok=false 表示「中途有 worker 失败」，由调用方降级（不在此处抛异常，
+   * 因为失败是预期内的分支，不是调用方的错误）。
+   */
+  const solveAllRoundsWithWorkers = async () => {
+    const limit = Math.min(recommendedPoolSize(MAX_PARALLEL_ROUNDS), rounds, MAX_PARALLEL_ROUNDS);
+    if (!(limit >= 1)) return { ok: true };
+
+    const controller = new AbortController();
+    let cursor = 0;
+    let broken = false;
+    let failure = null;
+
+    // 几路并发共同抢活：谁先空出来就领下一轮，轮数比池子大时也不会空转
+    const lane = async () => {
+      for (;;) {
+        if (broken || controller.signal.aborted) return;
+        const index = cursor;
+        cursor += 1;
+        if (index >= rounds) return;
+        try {
+          nonces[index] = await solveRoundInWorker(index, controller.signal);
+        } catch (error) {
+          if (!broken) {
+            broken = true;
+            failure = error;
+            // 一条路失败就整体降级：已经跑着的 worker 立刻终止，别再白烧 CPU
+            try {
+              controller.abort();
+            } catch {
+              /* ignore */
+            }
+          }
+          return;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(limit, rounds) }, () => lane()));
+    return broken ? { ok: false, error: failure } : { ok: true };
+  };
+
+  if (isWorkerSupported() && Number(rounds) > 0) {
+    // 能力摘要只打一次（三条重活链路共用同一个开关）
+    logRuntimeOnce();
+    try {
+      const attempt = await solveAllRoundsWithWorkers();
+      if (!attempt.ok) {
+        console.debug(
+          '[pow] worker 求解失败，降级为主线程顺序求解：',
+          attempt.error?.message ?? attempt.error,
+        );
+      }
+    } catch (error) {
+      // 调度层自身出错（理论上不会发生）：同样降级，绝不让人机验证卡死
+      console.debug('[pow] worker 调度异常，降级为主线程顺序求解：', error?.message ?? error);
+    }
+  }
+
+  // 降级 / 补漏：只跑还没拿到 nonce 的轮，已完成的轮不重算
+  for (let index = 0; index < rounds; index += 1) {
+    if (nonces[index] != null) continue;
+    nonces[index] = await solveRoundOnMainThread(index);
+  }
+
+  // 校验期间停在 99%，避免「100% 却还没拿到 proof」
+  emit({ phase: 'verify', rounds, bits, done: rounds, progress: 1, total: 0.99 });
+  const verified = await api.powVerify(challenge.id, nonces);
+  emit({ phase: 'done', rounds, bits, done: rounds, progress: 1, total: 1 });
+  return verified;
+}
+
+/** 进度百分比文案（避免浮点抖动；非法值按 0 处理） */
+export function progressText(progress) {
+  const value = Number(progress);
+  if (!Number.isFinite(value)) return '0%';
+  return `${Math.max(0, Math.min(100, Math.round(value * 100)))}%`;
+}

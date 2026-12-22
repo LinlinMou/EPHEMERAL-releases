@@ -1,0 +1,818 @@
+/* =============================================================================
+   Bot 管理面板 + 加密备份面板
+   与 settings 共用「卡片 + 行」的语言；这里只补两页独有的结构。
+   ========================================================================== */
+
+.manage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-7) var(--sp-6) var(--sp-8);
+}
+
+.manage__inner {
+  max-width: 860px;
+  margin: 0 auto;
+  display: grid;
+  /* 显式 minmax(0, 1fr)：默认的 auto 轨道按 min-content 撑宽，
+     Bot 卡片里的长串（Token 前缀 / WS 地址）会把整列顶出视口。 */
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-5);
+}
+
+.manage__head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  padding-bottom: var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+
+.manage__head h1 {
+  font-family: var(--font-display);
+  font-size: var(--text-3xl);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.manage__head p {
+  margin-top: 2px;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+}
+
+.manage__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.manage__footnote {
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  line-height: 1.7;
+}
+
+/* ------------------------------- Bot 额度 -------------------------------- */
+
+.bots__usage {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.bots__usage-main {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.bots__usage-title {
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.bots__count {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.bots__meter {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.bots__meter-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-strong));
+  transition: width var(--dur-3) var(--ease-out);
+}
+
+/* ------------------------------- Bot 分组 -------------------------------- */
+
+.bots__groups {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-5);
+  min-width: 0;
+}
+
+.bots__group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.bots__group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-1);
+  min-width: 0;
+}
+
+.bots__group-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  letter-spacing: 0.01em;
+}
+
+.bots__group-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.bots__group-hint {
+  max-width: 56ch;
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  line-height: 1.65;
+  text-align: right;
+}
+
+.bots__list {
+  display: grid;
+  /* 隐式 auto 轨道会按卡片 min-content 撑宽（长串 + 一排按钮），
+     显式 minmax(0, 1fr) 才能让「卡片不超过列表宽度」。 */
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.bots__group-empty,
+.bots__state {
+  padding: var(--sp-4);
+  border-radius: var(--r-lg);
+  border: 1px dashed var(--line);
+  background: color-mix(in oklab, var(--surface) 60%, transparent);
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+}
+
+.bots__state--error {
+  border-color: color-mix(in oklab, var(--danger) 40%, var(--line));
+  color: var(--danger);
+}
+
+/* -------------------------------- Bot 卡片 ------------------------------- */
+
+.bot-card {
+  display: grid;
+  /* 卡片自己的隐式轨道同理：min-content 会把标题行（名字 + 一排按钮）顶宽 */
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  /* 网格/弹性子项默认 min-width:auto，卡片会被内部不可断行的长串撑破 */
+  min-width: 0;
+  transition: border-color var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out);
+}
+
+.bot-card:hover {
+  border-color: var(--line-strong);
+}
+
+.bot-card__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+}
+
+.bot-card__head-main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bot-card__title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.bot-card__name {
+  font-size: var(--text-md);
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 34ch;
+}
+
+.bot-card__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+.bot-card__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  /* 与卡片同宽为止，绝不超过：长串在自己内部换行/截断 */
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bot-card__hint {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  flex: none;
+}
+
+.bot-card__hint + .bot-card__code {
+  margin-right: var(--sp-2);
+}
+
+.bot-card__code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  /* 弹性子项的默认 min-width:auto 会让 nowrap 的长串拒绝收缩，直接顶出卡片 */
+  min-width: 0;
+  max-width: min(52ch, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-card__prompt {
+  width: 100%;
+  margin-top: var(--sp-1);
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bot-card__prompt.is-empty {
+  color: var(--text-mute);
+  font-style: italic;
+}
+
+/* 类型徽标 */
+.kind-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.02em;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-mute);
+}
+
+.kind-badge--onebot {
+  color: #9db7e8;
+  border-color: rgba(122, 155, 214, 0.34);
+  background: rgba(122, 155, 214, 0.1);
+}
+
+.kind-badge--official {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+[data-theme='light'] .kind-badge--onebot {
+  color: #3f5c92;
+  border-color: rgba(63, 92, 146, 0.28);
+  background: rgba(63, 92, 146, 0.08);
+}
+
+/* ------------------------------ 创建类型选择 ----------------------------- */
+
+.kind-picker {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-2);
+}
+
+.kind-option {
+  display: grid;
+  gap: 3px;
+  padding: var(--sp-3);
+  text-align: left;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  transition: border-color var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out);
+}
+
+.kind-option:hover {
+  border-color: var(--line-strong);
+}
+
+.kind-option[aria-checked='true'] {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.kind-option__icon {
+  color: var(--accent);
+  display: inline-flex;
+}
+
+.kind-option__title {
+  font-size: var(--text-sm);
+  font-weight: 550;
+}
+
+.kind-option__desc {
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+}
+
+/* -------------------------------- 表单补充 ------------------------------- */
+
+.textarea {
+  height: auto;
+  min-height: 110px;
+  padding: 10px 12px;
+  line-height: 1.65;
+  resize: vertical;
+  font-family: var(--font-ui);
+}
+
+.field__counter {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.notice svg {
+  color: var(--accent);
+  flex: none;
+  margin-top: 1px;
+}
+
+/* ------------------------------ 一次性凭据 ------------------------------- */
+
+.secret-box {
+  display: grid;
+  gap: 5px;
+}
+
+.secret-box__label {
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+}
+
+.secret-box__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.secret-box__value {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text);
+  white-space: normal;
+  word-break: break-all;
+  user-select: all;
+}
+
+.secret-box__value.is-secret {
+  color: var(--accent-strong);
+}
+
+.dialog__hint {
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  line-height: 1.65;
+}
+
+.dialog__status {
+  color: var(--accent);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+/* -------------------------------- 加密备份 ------------------------------- */
+
+.settings__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+.backup-panel {
+  display: grid;
+  gap: var(--sp-1);
+}
+
+.backup-panel > .settings__row {
+  padding-bottom: var(--sp-2);
+}
+
+.backup-list {
+  display: grid;
+  gap: var(--sp-2);
+  padding-top: var(--sp-1);
+}
+
+.backup-list:empty {
+  display: none;
+}
+
+.backup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+
+.backup-row__main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.backup-row__title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.backup-row__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+.backup-empty {
+  display: grid;
+  justify-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-5) var(--sp-4);
+  border-radius: var(--r-md);
+  border: 1px dashed var(--line);
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.backup-empty svg {
+  color: var(--accent);
+  opacity: 0.8;
+}
+
+.backup-empty__hint {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+/* -------------------------------- 响应式 --------------------------------- */
+
+@media (max-width: 860px) {
+  .manage {
+    padding: var(--sp-5) var(--sp-4) var(--sp-7);
+  }
+
+  .bots__group-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .bots__group-hint {
+    text-align: left;
+  }
+}
+
+@media (max-width: 640px) {
+  .manage {
+    padding: 20px 12px 28px;
+  }
+
+  .manage__head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .manage__head h1 {
+    font-size: var(--text-2xl);
+  }
+
+  .manage__head-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .bot-card {
+    padding: var(--sp-3);
+  }
+
+  .bot-card__head {
+    flex-wrap: wrap;
+  }
+
+  .bot-card__actions {
+    width: 100%;
+    justify-content: flex-end;
+    /* 按钮不再挤在同一行：窄屏下换行，避免把卡片顶宽 */
+    flex-wrap: wrap;
+    min-width: 0;
+    padding-top: var(--sp-1);
+    border-top: 1px solid var(--line-soft);
+  }
+
+  .bot-card__name {
+    max-width: 100%;
+  }
+
+  /* 窄屏下长串（eim_… / ws://host/onebot/v11/ws/<id>）改为在卡片内换行，
+     比截断更可读；配合 min-width:0 任何宽度都不会横向溢出。 */
+  .bot-card__code {
+    flex: 1 1 100%;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+    text-overflow: clip;
+  }
+
+  .kind-picker {
+    grid-template-columns: 1fr;
+  }
+
+  .backup-panel > .settings__row {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .backup-panel .settings__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .backup-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .backup-row__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+/* =============================================================================
+   官方 Bot：回复配置卡片 / 关键词规则对话框
+   ========================================================================== */
+
+.bot-card__meta--official {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-3) var(--sp-4);
+  align-items: start;
+}
+
+.bot-card__config {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bot-card__config--wide {
+  grid-column: 1 / -1;
+}
+
+.bot-card__value {
+  font-size: var(--text-sm);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-card__code.is-empty {
+  color: var(--text-mute);
+  font-style: italic;
+}
+
+.rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.rule-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.rule-row.is-disabled {
+  opacity: 0.55;
+}
+
+.rule-row__main {
+  min-width: 0;
+}
+
+.rule-row__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.rule-row__keywords {
+  font-weight: 600;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.rule-row__reply {
+  margin: 4px 0 0;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rule-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.rule-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px dashed var(--line-soft);
+}
+
+.rule-form__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.rule-form__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 108px auto;
+  gap: 8px;
+  align-items: end;
+}
+
+/* 关键词输入独占一行，避免在窄对话框里被压成一条缝 */
+.rule-form__grid > .field:first-child {
+  grid-column: 1 / -1;
+}
+
+.rule-form__enabled {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 9px;
+  font-size: var(--text-sm);
+  color: var(--text-mute);
+  white-space: nowrap;
+}
+
+.rule-form__actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.rules-empty {
+  margin: 0;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+}
+
+.rules-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+.bot-command-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.bot-command-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 520px) {
+  .bot-command-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .bot-command-row .input:nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .bot-command-row .btn {
+    grid-column: 2;
+    grid-row: 1 / 3;
+  }
+}
+
+@media (max-width: 720px) {
+  .bot-card__meta--official {
+    grid-template-columns: 1fr;
+  }
+
+  .rule-form__grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}

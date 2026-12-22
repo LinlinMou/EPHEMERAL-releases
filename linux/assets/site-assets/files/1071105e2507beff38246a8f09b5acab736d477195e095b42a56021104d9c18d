@@ -1,0 +1,1693 @@
+/**
+ * 桥客户端页面（/bridge/{botId}）的前端逻辑 —— 契约见 docs/bridge-client.md §6 与 §11.4。
+ *
+ * v1.1 起页面桥接（兼容模式）已从 UI 下线，客户端是唯一接入方式；这一页只负责：
+ *   - 状态：GET /api/bridge/agent/status?bot=  每 3 秒轮询；页面不可见时暂停，可见立即拉一次；
+ *   - 日志：同一次轮询返回（最多 120 条），时间戳 + 级别色 + 等宽字体，停在底部才自动滚；
+ *   - 配对（v1.4.2）：点「在本机打开桥客户端」→ POST /api/bots/:id/bridge/pair → 展示一次性配对码
+ *           （180s 倒计时）→ location.href = deep_link（不带 mode；方向进客户端配置页）→
+ *           1.5 秒没检测到客户端就露出下载 / 手动输码兜底；
+ *   - 设备：GET /api/bots/:id/bridge/agents，DELETE …/agents/:agentId（二次确认）；
+ *   - 下载：GET /api/site/bridge（公开），按当前 UA 高亮「当前系统」；
+ *   - 直连模式（v1.4）：折叠面板里手填两条腿的 ws(s) 地址 / token / X-Self-ID，
+ *           边填边拼 `qiniao-bridge://direct?...`（契约 §2.1 / §2.6），可复制、可一键打开；
+ *           纯前端，不请求任何接口，链接只在内存里（含 token 也不落 localStorage）。
+ *
+ * 设计约束：
+ *   - 只读状态，不写任何长期凭据；配对码只存在于本页内存里，刷新即消失（契约要求「只显示这一次」）；
+ *   - 方向只是「深链预选」：客户端只在首次配对时采用，之后以客户端本地设置为准；
+ *   - 所有接口异常都降级成一句人能看懂的话，并继续提供「下载 / 手动配对」出路。
+ */
+
+import { ApiError, getToken, humanError } from './api.js';
+import { icon } from './icons.js';
+import { initTheme, toggleTheme } from './theme.js';
+
+const SESSION_REFRESH_MS = 3000;
+const PAIR_TTL_SECONDS = 180;
+const FALLBACK_DELAY_MS = 1500;
+const MAX_LOGS = 120;
+const STALE_REPORT_MS = 90000;
+const TICK_MS = 1000;
+
+/**
+ * 测试钩子（只影响「拉起客户端」这一步）。
+ *
+ * 无头浏览器没有注册 qiniao-bridge:// 协议，直接 `location.href = deep_link` 会抛
+ * 「Failed to launch …」控制台错误，把既有 UI 验收的「页面无控制台错误」断言弄脏。
+ * 带 `?bridge_test=1` 打开时改为把深链写进 `<html data-bridge-deep-link>`，
+ * 让 scripts/ui-bridge.mjs 能断言语义，而生产路径仍然是真的跳转。
+ */
+const TEST_MODE = new URLSearchParams(window.location.search).has('bridge_test');
+
+const $ = (id) => document.getElementById(id);
+
+function parseBotId() {
+  const parts = window.location.pathname.split('/').filter(Boolean);
+  return parts.length >= 2 && parts[0] === 'bridge' ? decodeURIComponent(parts[1]) : '';
+}
+
+const botId = parseBotId();
+
+const ui = {
+  botMeta: $('botMeta'),
+  themeBtn: $('bridgeThemeBtn'),
+
+  online: $('bcOnline'),
+  onlineText: $('bcOnlineText'),
+  source: $('bcSource'),
+  reportFreshness: $('bcReportFreshness'),
+  staleReportNote: $('bcStaleReportNote'),
+
+  heartbeat: $('bcHeartbeat'),
+  legs: $('bcLegs'),
+  legPlatform: $('bcLegPlatform'),
+  legPlatformText: $('bcLegPlatformText'),
+  legPlatformExtra: $('bcLegPlatformExtra'),
+  legPeer: $('bcLegPeer'),
+  legPeerLabel: $('bcLegPeerLabel'),
+  legPeerText: $('bcLegPeerText'),
+  legPeerExtra: $('bcLegPeerExtra'),
+  mode: $('bcMode'),
+  target: $('bcTarget'),
+  peerRemoteFact: $('bcPeerRemoteFact'),
+  peerRemote: $('bcPeerRemote'),
+  peerSelfFact: $('bcPeerSelfFact'),
+  peerSelf: $('bcPeerSelf'),
+  version: $('bcVersion'),
+  platform: $('bcPlatform'),
+  device: $('bcDevice'),
+  fromFrames: $('bcFromFrames'),
+  fromBytes: $('bcFromBytes'),
+  toFrames: $('bcToFrames'),
+  toBytes: $('bcToBytes'),
+  dropped: $('bcDropped'),
+  errors: $('bcErrors'),
+  statusNote: $('bcStatusNote'),
+
+  modeReverse: $('bcModeReverse'),
+  modeForward: $('bcModeForward'),
+  pairBtn: $('bcPairBtn'),
+  pairDownloadLink: $('bcPairDownloadLink'),
+  codeBox: $('bcCodeBox'),
+  code: $('bcCode'),
+  codeCopy: $('bcCodeCopy'),
+  codeTtl: $('bcCodeTtl'),
+  pairHint: $('bcPairHint'),
+  fallback: $('bcFallback'),
+  fallbackPrimary: $('bcFallbackPrimary'),
+  retryLaunch: $('bcRetryLaunch'),
+
+  // 直连模式一键配置（v1.4，契约 §2.1 / §2.6）：纯前端拼深链，不请求接口
+  direct: $('bcDirect'),
+  directPlatformUrl: $('bcDirectPlatformUrl'),
+  directPlatformUrlErr: $('bcDirectPlatformUrlErr'),
+  directPlatformToken: $('bcDirectPlatformToken'),
+  directPlatformTokenToggle: $('bcDirectPlatformTokenToggle'),
+  directPlatformSelfId: $('bcDirectPlatformSelfId'),
+  directPeerUrl: $('bcDirectPeerUrl'),
+  directPeerUrlErr: $('bcDirectPeerUrlErr'),
+  directPeerToken: $('bcDirectPeerToken'),
+  directPeerTokenToggle: $('bcDirectPeerTokenToggle'),
+  directPeerSelfId: $('bcDirectPeerSelfId'),
+  directPeerReqText: $('bcDirectPeerReqText'),
+  directModeReverse: $('bcDirectModeReverse'),
+  directModeForward: $('bcDirectModeForward'),
+  directForward: $('bcDirectForward'),
+  directQuick: $('bcDirectQuick'),
+  directQuickReverse: $('bcDirectQuickReverse'),
+  directQuickForward: $('bcDirectQuickForward'),
+  directQuickHost: $('bcDirectQuickHost'),
+  directQuickPort: $('bcDirectQuickPort'),
+  directQuickSecure: $('bcDirectQuickSecure'),
+  directQuickListen: $('bcDirectQuickListen'),
+  directQuickListenPort: $('bcDirectQuickListenPort'),
+  directQuickPreview: $('bcDirectQuickPreview'),
+  directForwardHost: $('bcDirectForwardHost'),
+  directForwardPort: $('bcDirectForwardPort'),
+  directForwardPortErr: $('bcDirectForwardPortErr'),
+  directForwardToken: $('bcDirectForwardToken'),
+  directLink: $('bcDirectLink'),
+  directCopy: $('bcDirectCopy'),
+  directOpen: $('bcDirectOpen'),
+  directClear: $('bcDirectClear'),
+  directHint: $('bcDirectHint'),
+
+  deviceCount: $('bcDeviceCount'),
+  devices: $('bcDevices'),
+  deviceNote: $('bcDeviceNote'),
+
+  downloadMeta: $('bcDownloadMeta'),
+  downloads: $('bcDownloads'),
+
+  logs: $('bcLogs'),
+  logCopy: $('bcLogCopy'),
+  logHint: $('bcLogHint'),
+  logJump: $('bcLogJump'),
+};
+
+const state = {
+  botId,
+  token: null,
+  /** 轮询定时器 / 秒级 ticker */
+  timer: null,
+  ticker: null,
+  fetching: false,
+  /** 登录失效或 bot 不存在时不再轮询 */
+  fatal: '',
+  /** 状态接口 404（服务端尚未合并）：只提示一次，不每 3 秒刷一遍 */
+  apiMissing: false,
+  status: null,
+  lastReport: null,
+  logs: [],
+  logKeys: new Set(),
+  lastLogAt: 0,
+  stickToBottom: true,
+  /** 首次配对时预选的方向（反向下默认）；只影响深链，不影响已配对客户端的本地设置 */
+  mode: 'reverse',
+  pair: {
+    busy: false,
+    code: '',
+    deepLink: '',
+    expiresAt: 0,
+    awaiting: false,
+    checkTimer: null,
+    expired: false,
+  },
+  devices: [],
+  devicesLoaded: false,
+  devicesSignature: '',
+  downloadLoaded: false,
+  downloadLinks: [],
+  downloadConfigured: false,
+  /** 直连模式面板：只在内存里保留当前生成的链接（含 token 时也不落 localStorage） */
+  direct: { link: '' },
+};
+
+/* ------------------------------- 小工具 -------------------------------- */
+
+const PLATFORM_LABEL = {
+  windows: 'Windows',
+  macos: 'macOS',
+  linux: 'Linux',
+  android: 'Android',
+  ios: 'iOS',
+  web: '网页版',
+  other: '其它',
+};
+
+const LEVEL_TEXT = { info: 'INFO', warn: 'WARN', error: 'ERROR' };
+
+/**
+ * 方向文案（契约 §11.4）：统一「正向 / 反向 + 示例」，不再写「AstrBot 专用 / MaiBot 专用」。
+ * 旧客户端上报里没有 mode 时按 reverse 处理（§11.3 的缺省回退）。
+ */
+const MODE_TEXT = { reverse: '反向', forward: '正向' };
+const MODE_EXAMPLE = { reverse: '例如 AstrBot', forward: '例如 MaiBot' };
+
+function normalizeMode(value) {
+  return value === 'forward' ? 'forward' : 'reverse';
+}
+
+function selectedMode() {
+  return ui.modeForward?.checked ? 'forward' : 'reverse';
+}
+
+/**
+ * 给深链补/换 `mode`（契约 §11.2）。
+ * 服务端 deep_link 目前只带 code/base/bot/v；方向由页面追加。字符串兜底是为了
+ * 兼容以后可能出现的、URL 解析器不接受的自定义 scheme 形态。
+ */
+function withMode(deepLink, mode) {
+  const link = String(deepLink ?? '').trim();
+  if (!link) return '';
+  const safe = normalizeMode(mode);
+  try {
+    const url = new URL(link);
+    url.searchParams.set('mode', safe);
+    return url.toString();
+  } catch {
+    const separator = link.includes('?') ? '&' : '?';
+    return `${link}${separator}mode=${encodeURIComponent(safe)}`;
+  }
+}
+
+function clock(ts) {
+  const date = new Date(Number(ts) || Date.now());
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function exactTime(ts) {
+  const date = new Date(Number(ts));
+  if (!Number.isFinite(date.getTime())) return '—';
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/** 相对时间：心跳与「最后在线」都按它显示，1 秒更新一次，不额外请求 */
+function relativeTime(ts) {
+  const value = Number(ts);
+  if (!Number.isFinite(value) || value <= 0) return '—';
+  const diff = Date.now() - value;
+  if (diff < 5000) return '刚刚';
+  const sec = Math.floor(diff / 1000);
+  if (sec < 60) return `${sec} 秒前`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分钟前`;
+  const hour = Math.floor(min / 60);
+  if (hour < 24) return `${hour} 小时前`;
+  const day = Math.floor(hour / 24);
+  if (day < 30) return `${day} 天前`;
+  return exactTime(value).slice(0, 10);
+}
+
+const numberFormat = new Intl.NumberFormat('zh-CN');
+
+function formatCount(value) {
+  const n = Number(value);
+  return numberFormat.format(Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0);
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function normalizeLevel(raw) {
+  const level = String(raw ?? '').toLowerCase();
+  if (level === 'error' || level === 'fatal' || level === 'err') return 'error';
+  if (level === 'warn' || level === 'warning') return 'warn';
+  return 'info';
+}
+
+/** 12 位 Crockford Base32 → XXXX-XXXX-XXXX（客户端接受带/不带连字符） */
+function formatPairCode(raw) {
+  const clean = String(raw ?? '')
+    .toUpperCase()
+    .replace(/[^0-9A-Z]/g, '');
+  return clean.replace(/(.{4})(?=.)/g, '$1-');
+}
+
+/** 只接受绝对 http(s)：javascript:/data: 绝不进 href */
+function safeHref(raw) {
+  try {
+    const url = new URL(String(raw));
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.toString();
+  } catch {
+    /* ignore */
+  }
+  return '';
+}
+
+/** 当前浏览器/系统的平台（用来高亮下载按钮） */
+function detectPlatform() {
+  const ua = String(navigator.userAgent || '');
+  if (/Android/i.test(ua)) return 'android';
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Macintosh|Mac OS X/i.test(ua)) return 'macos';
+  if (/Linux|X11/i.test(ua)) return 'linux';
+  return 'web';
+}
+
+/* ------------------------------- HTTP --------------------------------- */
+
+/**
+ * 轻量请求封装：拿到状态码与 JSON，非 2xx 统一抛 ApiError（沿用 api.js 的形状），
+ * 这样 `humanError()` 能直接翻译服务端错误码。
+ */
+async function request(method, path, { body, auth = true, timeout = 12000 } = {}) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  const headers = { Accept: 'application/json' };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (auth && state.token) headers.authorization = `Bearer ${state.token}`;
+
+  let response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch (err) {
+    throw new ApiError({
+      code: 'network',
+      message: err instanceof Error && err.name === 'AbortError' ? '请求超时' : '无法连接服务器，请检查网络后重试',
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  let data = null;
+  try {
+    const text = await response.text();
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    // AppError 形状：{ error: { code, message, field? } }；老接口也可能是 { error: 'code' }
+    const box = data && typeof data.error === 'object' && data.error !== null ? data.error : null;
+    const code = box ? box.code : data?.error;
+    throw new ApiError({
+      status: response.status,
+      code: typeof code === 'string' && code ? code : 'error',
+      message:
+        (box && typeof box.message === 'string' && box.message) ||
+        (typeof data?.message === 'string' && data.message) ||
+        `HTTP ${response.status}`,
+      field: box && typeof box.field === 'string' ? box.field : '',
+      details: (box && box.details) ?? data?.details ?? null,
+    });
+  }
+  return { status: response.status, data };
+}
+
+/* ------------------------------ 提示文案 ------------------------------- */
+
+/**
+ * 契约 §8.1：配对成功后引导用户去客户端的配置页（客户端会自动打开一次，这里只是兜底入口）。
+ * 深链 `qiniao-bridge://config` 只打开配置页、不改配置，可以反复点。
+ */
+const CONFIG_DEEP_LINK = 'qiniao-bridge://config';
+
+function showPairConfigEntry(visible) {
+  const box = $('bcPairConfig');
+  if (box) box.hidden = visible !== true;
+}
+function setPairHint(text, tone = '') {
+  ui.pairHint.textContent = text;
+  if (tone) ui.pairHint.dataset.tone = tone;
+  else delete ui.pairHint.dataset.tone;
+}
+
+function setStatusNote(text, tone = '') {
+  ui.statusNote.textContent = text;
+  ui.statusNote.hidden = !text;
+  if (tone) ui.statusNote.dataset.tone = tone;
+  else delete ui.statusNote.dataset.tone;
+}
+
+function setDeviceNote(text, tone = '') {
+  ui.deviceNote.textContent = text;
+  ui.deviceNote.hidden = !text;
+  if (tone) ui.deviceNote.dataset.tone = tone;
+  else delete ui.deviceNote.dataset.tone;
+}
+
+/** 把错误翻成一句能照做的中文；桥客户端接口的错误码大多来自通用 AppError */
+function describeError(err) {
+  if (!(err instanceof ApiError)) return '操作失败，请稍后重试。';
+  if (err.status === 401) return '登录态已失效，请重新登录栖鸟后再打开本页。';
+  if (err.status === 403) return '当前账号没有这个 Bot 的操作权限。';
+  if (err.status === 404) return '服务端还没有提供这个接口（404）。';
+  if (err.status === 429) return '操作太频繁了，稍等一会儿再试。';
+  if (err.code === 'pair_code_invalid') return '配对码无效或已过期，请重新生成。';
+  if (err.code === 'not_found') return 'Bot 不存在，或不属于当前登录账号。';
+  return humanError(err);
+}
+
+/* ------------------------------- 渲染 ---------------------------------- */
+
+function linkStateOf(link) {
+  switch (String(link?.state ?? '').toLowerCase()) {
+    case 'open':
+      return 'open';
+    case 'connecting':
+      return 'connecting';
+    case 'retrying':
+      return 'retrying';
+    default:
+      return 'idle';
+  }
+}
+
+function linkText(link) {
+  const linkState = linkStateOf(link);
+  if (linkState === 'retrying') {
+    const seconds = Math.max(1, Math.ceil((Number(link?.retry_in_ms) || 0) / 1000));
+    return `重连中 · ${seconds}s 后重试`;
+  }
+  if (linkState === 'open') return '已连接';
+  if (linkState === 'connecting') return '连接中…';
+  return '未连接';
+}
+
+function legTitle(link) {
+  const lastError = link && typeof link.last_error === 'string' ? link.last_error : '';
+  return lastError ? `${linkText(link)} · 最近错误：${lastError}` : linkText(link);
+}
+
+function renderLeg(row, textNode, extraNode, link, kind, targetOverride = '') {
+  const linkState = linkStateOf(link);
+  row.dataset.state = linkState;
+  textNode.textContent = linkText(link);
+  if (kind === 'peer') {
+    // 反向=AstrBot（拨出目标）；正向=监听器（本机监听地址）。
+    // 新上报把目标放在 report.target（页面优先用它），旧上报只有 links.astrbot.target。
+    const target = targetOverride || (link && typeof link.target === 'string' ? link.target : '');
+    extraNode.textContent = target || '—';
+    extraNode.title = target || '';
+  } else {
+    const retry = Number(link?.retry_in_ms) || 0;
+    const remote = link && typeof link.remote === 'string' ? link.remote : '';
+    if (linkState === 'retrying' && retry > 0) {
+      extraNode.textContent = `${Math.max(1, Math.ceil(retry / 1000))}s`;
+    } else if (remote) {
+      extraNode.textContent = remote;
+      extraNode.title = `远端 ${remote}`;
+    } else {
+      extraNode.textContent = '';
+      extraNode.title = '';
+    }
+  }
+  row.title = legTitle(link);
+}
+
+function renderHeartbeat() {
+  const last = Number(state.status?.last_report_at);
+  const hasReport = Number.isFinite(last) && last > 0;
+  // 服务端到期后保留时间戳、清空 report；以此为准，也在轮询间实时更新报告年龄。
+  const stale = hasReport && (state.status.report == null || Date.now() - last > STALE_REPORT_MS);
+  const age = hasReport ? relativeTime(last) : '—';
+  ui.heartbeat.textContent = age;
+  ui.heartbeat.title = hasReport ? `最后上报：${exactTime(last)}` : '';
+  ui.reportFreshness.dataset.state = hasReport ? (stale ? 'stale' : 'fresh') : 'unknown';
+  let summary = state.fatal || state.apiMissing ? '暂不可用' : state.status ? '暂无记录' : '检测中…';
+  if (hasReport) summary = stale ? `已过期（${age}）` : `最后更新于${age}`;
+  ui.reportFreshness.textContent = `客户端报告：${summary}`;
+  if (stale) {
+    ui.staleReportNote.textContent = state.lastReport
+      ? '超过 90 秒未收到客户端报告。下方显示最后一次上报的诊断数据。'
+      : '超过 90 秒未收到客户端报告。暂无可显示的诊断数据。';
+  }
+  ui.staleReportNote.hidden = !stale;
+}
+
+function renderStatus(payload) {
+  state.status = payload || null;
+  const incomingReport = payload?.report;
+  const lastReportAt = Number(payload?.last_report_at) || 0;
+  // 只在当前页保留服务器省略的同一份报告；时间戳变化或报告被清除时不沿用旧数据。
+  if (incomingReport && typeof incomingReport === 'object') {
+    state.lastReport = { at: lastReportAt, data: incomingReport };
+  } else if (!lastReportAt || state.lastReport?.at !== lastReportAt) {
+    state.lastReport = null;
+  }
+  const report = state.lastReport?.data ?? null;
+  const online = payload?.online === true;
+  const source = payload?.source === 'agent' ? 'agent' : payload?.source === 'page' ? 'page' : 'none';
+
+  // ---- 在线徽标 + 来源 ----
+  if (state.fatal) {
+    ui.online.dataset.state = 'unknown';
+    ui.onlineText.textContent = '—';
+  } else if (!payload) {
+    ui.online.dataset.state = 'unknown';
+    ui.onlineText.textContent = state.apiMissing ? '不可用' : '检测中…';
+  } else if (online) {
+    ui.online.dataset.state = source === 'page' ? 'page' : 'online';
+    ui.onlineText.textContent = '在线';
+  } else {
+    ui.online.dataset.state = 'offline';
+    ui.onlineText.textContent = '离线';
+  }
+  ui.source.textContent = `来源：${source === 'agent' ? '桥客户端' : source === 'page' ? '其它接入' : '无'}`;
+  ui.source.dataset.source = source;
+
+  // ---- 心跳 ----
+  renderHeartbeat();
+
+  // ---- 方向 / 目标 / 正向对端（契约 §11.3、§11.4）----
+  const links = report && typeof report.links === 'object' && report.links !== null ? report.links : {};
+  // 旧版客户端（1.0.0）不传 mode：按反向显示；没有 report 时不知道该方向，显示破折号。
+  const mode = report ? normalizeMode(report.mode) : '';
+  const target =
+    (report && typeof report.target === 'string' && report.target) ||
+    (links.astrbot && typeof links.astrbot.target === 'string' ? links.astrbot.target : '');
+  const peer = report && typeof report.peer === 'object' && report.peer !== null ? report.peer : null;
+  const peerRemote = peer && typeof peer.remote === 'string' ? peer.remote : '';
+  const peerSelf = peer && typeof peer.self_id === 'string' ? peer.self_id : '';
+
+  if (mode) {
+    ui.mode.removeAttribute('title');
+    ui.mode.textContent = MODE_TEXT[mode];
+    const example = document.createElement('span');
+    example.className = 'bc-fact__ex';
+    example.textContent = MODE_EXAMPLE[mode];
+    ui.mode.append(example);
+  } else {
+    ui.mode.textContent = '—';
+    ui.mode.title = '客户端还没有上报方向';
+  }
+  ui.target.textContent = target || '—';
+  ui.target.title = target || '';
+
+  // 正向才有「接入进来的对端」；反向时这两个字段没有意义（隐藏而不是显示两个破折号）
+  const showPeerRemote = mode === 'forward' && Boolean(peerRemote);
+  const showPeerSelf = mode === 'forward' && Boolean(peerSelf);
+  ui.peerRemoteFact.hidden = !showPeerRemote;
+  ui.peerRemote.textContent = peerRemote || '—';
+  ui.peerSelfFact.hidden = !showPeerSelf;
+  ui.peerSelf.textContent = peerSelf || '—';
+
+  // ---- 两条腿 ----
+  ui.legPeerLabel.textContent = mode ? `对端腿 · ${MODE_TEXT[mode]}` : '对端腿';
+  renderLeg(ui.legPlatform, ui.legPlatformText, ui.legPlatformExtra, links.platform, 'platform');
+  renderLeg(ui.legPeer, ui.legPeerText, ui.legPeerExtra, links.astrbot, 'peer', target);
+  if (ui.legs) {
+    const platState = linkStateOf(links.platform);
+    const peerState = linkStateOf(links.astrbot);
+    let bridgeState = 'idle';
+    if (platState === 'open' && peerState === 'open') bridgeState = 'open';
+    else if (platState === 'retrying' || peerState === 'retrying' || platState === 'connecting' || peerState === 'connecting') {
+      bridgeState = 'retrying';
+    } else if (platState === 'open' || peerState === 'open') {
+      bridgeState = 'partial';
+    }
+    ui.legs.dataset.bridgeState = bridgeState;
+  }
+
+  // ---- 客户端信息 ----
+  ui.version.textContent = report && report.version ? String(report.version) : '—';
+  ui.platform.textContent = report && report.platform ? PLATFORM_LABEL[String(report.platform)] ?? String(report.platform) : '—';
+  ui.device.textContent = report && report.device_name ? String(report.device_name) : '—';
+
+  // ---- 六个计数器 ----
+  const counters = report && typeof report.counters === 'object' && report.counters !== null ? report.counters : {};
+  ui.fromFrames.textContent = report ? formatCount(counters.from_peer_frames) : '—';
+  ui.fromBytes.textContent = report ? formatBytes(counters.from_peer_bytes) : '—';
+  ui.toFrames.textContent = report ? formatCount(counters.to_peer_frames) : '—';
+  ui.toBytes.textContent = report ? formatBytes(counters.to_peer_bytes) : '—';
+  ui.dropped.textContent = report ? formatCount(counters.dropped) : '—';
+  ui.errors.textContent = report ? formatCount(counters.errors) : '—';
+  ui.dropped.dataset.tone = Number(counters.dropped) > 0 ? 'warn' : '';
+  ui.errors.dataset.tone = Number(counters.errors) > 0 ? 'bad' : '';
+
+  // ---- 一句状态说明（只在该说的时候出现）----
+  if (state.fatal) {
+    setStatusNote(state.fatal, 'bad');
+  } else if (state.apiMissing) {
+    setStatusNote('服务端暂未提供桥客户端状态。你仍可下载客户端。', 'warn');
+  } else if (source === 'page' && online) {
+    setStatusNote(
+      '此 Bot 通过其他方式接入。请先断开其他接入，再连接桥客户端。',
+      'warn',
+    );
+  } else if (report && !online) {
+    setStatusNote(
+      '桥客户端当前未连接 Bot 网关。请检查客户端是否仍在运行。',
+      'warn',
+    );
+  } else if (!report && !lastReportAt && payload) {
+    setStatusNote('还没有客户端上报过状态。安装后，请在配对区点击「在本机打开桥客户端」。');
+  } else {
+    setStatusNote('');
+  }
+}
+
+/* ------------------------------- 日志 ---------------------------------- */
+
+function logKey(entry) {
+  return `${entry.t}|${entry.level}|${entry.msg}`;
+}
+
+/** 合并新日志：按 (t, level, msg) 去重、按时间排序、只留最近 120 条 */
+function mergeLogs(incoming) {
+  if (!Array.isArray(incoming) || incoming.length === 0) return 0;
+  let added = 0;
+  for (const raw of incoming) {
+    if (!raw || typeof raw.msg !== 'string' || raw.msg.length === 0) continue;
+    const entry = {
+      t: Number(raw.t) || Date.now(),
+      level: normalizeLevel(raw.level),
+      msg: raw.msg.slice(0, 400),
+    };
+    const key = logKey(entry);
+    if (state.logKeys.has(key)) continue;
+    state.logKeys.add(key);
+    state.logs.push(entry);
+    state.lastLogAt = Math.max(state.lastLogAt, entry.t);
+    added += 1;
+  }
+  if (added === 0) return 0;
+  state.logs.sort((a, b) => a.t - b.t);
+  if (state.logs.length > MAX_LOGS) {
+    const removed = state.logs.splice(0, state.logs.length - MAX_LOGS);
+    for (const entry of removed) state.logKeys.delete(logKey(entry));
+  }
+  return added;
+}
+
+function renderLogs({ autoScroll = false } = {}) {
+  const fragment = document.createDocumentFragment();
+  if (state.logs.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'bc-empty bc-empty--logs';
+    empty.textContent = '还没有日志：客户端连上后会把生命周期事件报到这里（不含消息正文与 Token）。';
+    fragment.append(empty);
+  } else {
+    for (const entry of state.logs) {
+      const row = document.createElement('div');
+      row.className = `bc-logs__row bc-logs__row--${entry.level}`;
+      row.dataset.level = entry.level;
+
+      const time = document.createElement('span');
+      time.className = 'bc-logs__t';
+      time.textContent = clock(entry.t);
+      time.title = exactTime(entry.t);
+
+      const level = document.createElement('span');
+      level.className = 'bc-logs__lvl';
+      level.textContent = LEVEL_TEXT[entry.level] ?? 'INFO';
+
+      const message = document.createElement('span');
+      message.className = 'bc-logs__m';
+      message.textContent = entry.msg;
+
+      row.append(time, level, message);
+      fragment.append(row);
+    }
+  }
+
+  const wasAtBottom = isLogsAtBottom();
+  ui.logs.replaceChildren(fragment);
+  if (autoScroll && state.stickToBottom) {
+    ui.logs.scrollTop = ui.logs.scrollHeight;
+  } else if (wasAtBottom) {
+    ui.logs.scrollTop = ui.logs.scrollHeight;
+  }
+  updateLogHint();
+  updateLogJump();
+}
+
+function isLogsAtBottom() {
+  return ui.logs.scrollTop + ui.logs.clientHeight >= ui.logs.scrollHeight - 24;
+}
+
+function updateLogHint() {
+  if (state.logs.length === 0) {
+    ui.logHint.textContent = '等待客户端上报…';
+    return;
+  }
+  ui.logHint.textContent = `${state.logs.length} / ${MAX_LOGS} 条 · 最后一条 ${clock(state.lastLogAt)}`;
+}
+
+function updateLogJump() {
+  const show = state.logs.length > 0 && !state.stickToBottom;
+  ui.logJump.hidden = !show;
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* 无权限时走下面的兜底 */
+  }
+  try {
+    const area = document.createElement('textarea');
+    area.className = 'bc-clip';
+    area.value = text;
+    area.setAttribute('readonly', '');
+    document.body.append(area);
+    area.select();
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function flashButton(button, text, reset) {
+  if (!button.dataset.label) button.dataset.label = button.textContent;
+  button.textContent = text;
+  window.setTimeout(() => {
+    button.textContent = reset ?? button.dataset.label ?? text;
+  }, 1600);
+}
+
+/* ------------------------------- 配对 ---------------------------------- */
+
+function currentClientOnline() {
+  return state.status?.online === true && state.status?.source === 'agent';
+}
+
+/**
+ * 切换配对方向（保留给客户端/旧书签兼容）。
+ *
+ * v1.4.2 起页面上**没有**方向选择（契约 §8.1）：方向与对端地址都在客户端的配置页里选，
+ * 深链只带 code/base/bot/v，不再追加 `&mode=`；这里只剩提示话术。
+ */
+function setMode(mode, { silent = false } = {}) {
+  const next = normalizeMode(mode);
+  state.mode = next;
+  if (state.pair.code && !state.pair.expired) {
+    if (!silent) setPairHint('方向请在客户端的配置页里切换（页面不再预选方向）。');
+  } else if (!silent) {
+    setPairHint('');
+  }
+}
+
+function renderCode() {
+  const { code, expiresAt } = state.pair;
+  if (!code) {
+    ui.codeBox.hidden = true;
+    return;
+  }
+  ui.codeBox.hidden = false;
+  ui.code.textContent = formatPairCode(code);
+  const expiredFlag = state.pair.expired ? 'true' : 'false';
+  ui.codeBox.dataset.expired = expiredFlag;
+  ui.code.dataset.expired = expiredFlag;
+  updatePairCountdown();
+}
+
+function updatePairCountdown() {
+  if (!state.pair.code) return;
+  const left = Math.max(0, Math.ceil((state.pair.expiresAt - Date.now()) / 1000));
+  ui.codeTtl.textContent = `${left}s`;
+  if (left <= 0 && !state.pair.expired) {
+    state.pair.expired = true;
+    ui.codeBox.dataset.expired = 'true';
+    ui.code.dataset.expired = 'true';
+    ui.codeCopy.disabled = true;
+    if (!currentClientOnline()) setPairHint('配对码已过期，请重新生成。', 'bad');
+  }
+}
+
+function clearFallback() {
+  ui.fallback.hidden = true;
+}
+
+function showFallback() {
+  if (!state.pair.code || state.pair.expired) return;
+  ui.fallback.hidden = false;
+  // 兜底里的主按钮 = 当前系统的下载入口（没有配置就不显示按钮，只留手动说明）
+  const fallbackLink = pickDownloadLink();
+  if (fallbackLink) {
+    ui.fallbackPrimary.hidden = false;
+    ui.fallbackPrimary.href = fallbackLink.href;
+    ui.fallbackPrimary.textContent = `下载 ${fallbackLink.label}`;
+    ui.fallbackPrimary.target = '_blank';
+    ui.fallbackPrimary.rel = 'noreferrer noopener';
+  } else {
+    ui.fallbackPrimary.hidden = true;
+    ui.fallbackPrimary.removeAttribute('href');
+  }
+  if (!currentClientOnline()) {
+    setPairHint('已生成配对码，但本机没有响应。按下面的说明手动配对。', 'warn');
+  }
+}
+
+function launchClient() {
+  const deepLink = state.pair.deepLink;
+  if (!deepLink) return;
+  if (TEST_MODE) {
+    document.documentElement.dataset.bridgeDeepLink = deepLink;
+    return;
+  }
+  try {
+    window.location.href = deepLink;
+  } catch {
+    /* 系统没注册 scheme 时浏览器会自己忽略；兜底面板会接住 */
+  }
+}
+
+function scheduleFallbackCheck() {
+  if (state.pair.checkTimer) window.clearTimeout(state.pair.checkTimer);
+  state.pair.awaiting = true;
+  state.pair.checkTimer = window.setTimeout(async () => {
+    state.pair.checkTimer = null;
+    if (currentClientOnline()) {
+      state.pair.awaiting = false;
+      setPairHint('已检测到桥客户端连接 ✓', 'ok');
+      clearFallback();
+      return;
+    }
+    // 刚好在这一刻连上的情况：再拉一次状态，避免误报「没检测到」
+    await pollStatus({ quiet: true });
+    if (currentClientOnline()) {
+      state.pair.awaiting = false;
+      setPairHint('已检测到桥客户端连接 ✓', 'ok');
+      clearFallback();
+      return;
+    }
+    state.pair.awaiting = false;
+    showFallback();
+  }, FALLBACK_DELAY_MS);
+}
+
+async function createPair() {
+  if (state.pair.busy) return;
+  if (!state.token) {
+    setPairHint('请先登录栖鸟，再回到本页生成配对码。', 'bad');
+    return;
+  }
+  state.pair.busy = true;
+  ui.pairBtn.disabled = true;
+  ui.pairBtn.classList.add('is-busy');
+  setPairHint('正在生成配对码…');
+  clearFallback();
+  try {
+    const { data } = await request('POST', `/bots/${encodeURIComponent(botId)}/bridge/pair`);
+    const code = typeof data?.code === 'string' ? data.code : '';
+    const deepLink = typeof data?.deep_link === 'string' ? data.deep_link : '';
+    if (!code) throw new ApiError({ code: 'bad_response', message: '配对接口没有返回配对码' });
+    state.pair.code = code;
+    // 契约 §8.1：深链原样使用服务端给的 code/base/bot/v（不再追加 &mode=，
+    // 方向与对端地址都在客户端配置页里选）
+    state.pair.deepLink = deepLink;
+    state.pair.expiresAt = Number(data?.expires_at) || Date.now() + PAIR_TTL_SECONDS * 1000;
+    state.pair.expired = false;
+    state.pair.awaiting = true;
+    renderCode();
+    ui.codeCopy.disabled = false;
+    setPairHint('配对码已生成，正在打开本机客户端…配对成功后客户端会自动打开配置页。');
+    launchClient();
+    scheduleFallbackCheck();
+    // 拉起后立刻拉一次状态，等客户端连上（之后由 3s 轮询接管）
+    window.setTimeout(() => void pollStatus({ quiet: true }), 600);
+  } catch (err) {
+    const text = describeError(err);
+    setPairHint(`生成配对码失败：${text}`, 'bad');
+    if (err instanceof ApiError && err.status === 401) state.fatal = '登录态已失效，请重新登录后再打开本页。';
+  } finally {
+    state.pair.busy = false;
+    ui.pairBtn.disabled = false;
+    ui.pairBtn.classList.remove('is-busy');
+  }
+}
+
+function retryLaunch() {
+  if (!state.pair.code) return;
+  if (state.pair.expired) {
+    setPairHint('配对码已过期：请先重新生成，再拉起客户端。', 'bad');
+    return;
+  }
+  launchClient();
+  setPairHint(`已再次以「${MODE_TEXT[state.mode]}」方向尝试打开桥客户端…`);
+  scheduleFallbackCheck();
+}
+
+/* --------------------------- 直连模式一键配置 ---------------------------- */
+
+/**
+ * 直连模式（契约 §2.1 的 `qiniao-bridge://direct`、§2.6 的 `manual` 配置模型）。
+ *
+ * 这里只做**纯前端**的事：把面板里的输入拼成深链、复制、拉起客户端。
+ * 不请求接口、不写服务端，也不把链接（可能含 token）写进 localStorage / sessionStorage。
+ */
+
+const DIRECT_SCHEME = 'qiniao-bridge://direct';
+
+/**
+ * 参数顺序 = 契约 §2.1 的表格顺序（`platform` → … → `v`）。
+ * 顺序本身不影响解析，但固定下来能让「复制出来的链接」和文档逐字对得上，便于排查。
+ */
+const DIRECT_PARAM_ORDER = [
+  'platform',
+  'platform_token',
+  'platform_self_id',
+  'peer',
+  'peer_token',
+  'peer_self_id',
+  'mode',
+  'forward_host',
+  'forward_port',
+  'forward_token',
+  'v',
+];
+
+/** 只接受 ws:// 与 wss://（http(s)、相对路径、其它 scheme 一律当非法，与客户端校验口径一致） */
+function isWsUrl(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return false;
+  try {
+    const url = new URL(text);
+    return url.protocol === 'ws:' || url.protocol === 'wss:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 生成深链：空值 / 未填的键直接省略（不写 `key=`），每个值 encodeURIComponent，`v` 恒为 `1`。
+ * 入参用驼峰（表单字段），输出用契约里的下划线参数名。
+ */
+function buildDirectLink(input = {}) {
+  const forward = input.mode === 'forward';
+  const values = {
+    platform: input.platform,
+    platform_token: input.platformToken,
+    platform_self_id: input.platformSelfId,
+    peer: input.peer,
+    peer_token: input.peerToken,
+    peer_self_id: input.peerSelfId,
+    // mode 缺省 reverse（契约：可省略，省略即反向）；页面显式写出，避免和客户端本地设置混淆
+    mode: forward ? 'forward' : 'reverse',
+    // 正向监听的三个参数只在正向时写；留空则由客户端沿用已存设置（不会冲掉用户设好的端口）
+    forward_host: forward ? input.forwardHost : '',
+    forward_port: forward ? input.forwardPort : '',
+    forward_token: forward ? input.forwardToken : '',
+    v: '1',
+  };
+  const query = DIRECT_PARAM_ORDER.map((key) => {
+    const text = String(values[key] ?? '').trim();
+    return text ? `${key}=${encodeURIComponent(text)}` : '';
+  }).filter(Boolean);
+  return `${DIRECT_SCHEME}?${query.join('&')}`;
+}
+
+function readDirectForm() {
+  return {
+    platform: ui.directPlatformUrl?.value ?? '',
+    platformToken: ui.directPlatformToken?.value ?? '',
+    platformSelfId: ui.directPlatformSelfId?.value ?? '',
+    peer: ui.directPeerUrl?.value ?? '',
+    peerToken: ui.directPeerToken?.value ?? '',
+    peerSelfId: ui.directPeerSelfId?.value ?? '',
+    mode: ui.directModeForward?.checked ? 'forward' : 'reverse',
+    forwardHost: ui.directForwardHost?.value ?? '',
+    forwardPort: ui.directForwardPort?.value ?? '',
+    forwardToken: ui.directForwardToken?.value ?? '',
+  };
+}
+
+/** 就地中文提示：错误挂到对应输入框下面，并同步 aria-invalid（样式与 .input[aria-invalid] 对齐） */
+function setDirectFieldError(input, errorNode, message) {
+  if (errorNode) {
+    errorNode.textContent = message;
+    errorNode.hidden = !message;
+  }
+  if (!input) return;
+  if (message) input.setAttribute('aria-invalid', 'true');
+  else input.removeAttribute('aria-invalid');
+}
+
+function setDirectHint(text, tone = '') {
+  if (!ui.directHint) return;
+  ui.directHint.textContent = text;
+  if (tone) ui.directHint.dataset.tone = tone;
+  else delete ui.directHint.dataset.tone;
+}
+
+function syncDirectModeLabel() {
+  if (!ui.directPeerReqText) return;
+  const forward = ui.directModeForward?.checked === true;
+  ui.directPeerReqText.textContent = forward ? '正向可留空' : '反向时必填';
+}
+
+/**
+ * 边填边生成：地址非法就不出链接（避免把一条客户端必然拒绝的链复制走）；
+ * 反向缺对端地址只警告、不拦（用户可能先复制去别处补）。
+ */
+function updateDirectLink() {
+  if (!ui.directLink) return;
+  const form = readDirectForm();
+  const platform = String(form.platform).trim();
+  const peer = String(form.peer).trim();
+  const platformInvalid = Boolean(platform) && !isWsUrl(platform);
+  const peerInvalid = Boolean(peer) && !isWsUrl(peer);
+
+  setDirectFieldError(
+    ui.directPlatformUrl,
+    ui.directPlatformUrlErr,
+    platformInvalid ? '必须是 ws:// 或 wss:// 开头的地址，http(s) 连不上。' : '',
+  );
+  setDirectFieldError(
+    ui.directPeerUrl,
+    ui.directPeerUrlErr,
+    peerInvalid ? '必须是 ws:// 或 wss:// 开头的地址，http(s) 连不上。' : '',
+  );
+
+  const setLink = (link) => {
+    state.direct.link = link;
+    ui.directLink.value = link;
+    if (ui.directCopy) ui.directCopy.disabled = !link;
+    if (ui.directOpen) ui.directOpen.disabled = !link;
+  };
+
+  if (!platform) {
+    setLink('');
+    setDirectHint('先填平台腿的 ws(s) 地址，链接会自动生成。');
+    return;
+  }
+  if (platformInvalid || peerInvalid || portInvalid) {
+    setLink('');
+    setDirectHint('地址不合规：只接受 ws:// 或 wss://，改好之后会自动重新生成。', 'bad');
+    return;
+  }
+
+  setLink(buildDirectLink(form));
+  const hasSecret = Boolean(String(form.platformToken).trim() || String(form.peerToken).trim());
+  if (form.mode === 'reverse' && !peer) {
+    setDirectHint('反向模式还差对端拨出地址（例如 ws://127.0.0.1:8780/ws），客户端会拒绝这条链接。', 'warn');
+  } else if (hasSecret) {
+    setDirectHint('链接已生成（含 token）：别贴到群里，用完在客户端点「清除」。', 'warn');
+  } else {
+    setDirectHint('链接已生成：点「一键打开」，或复制到装了客户端的那台机器上打开。', 'ok');
+  }
+}
+
+/**
+ * 快速配置 → 详细配置（v1.4.1）：快速只填「监听方的 IP + 端口」，这里把它拼成完整 ws 写进
+ * 上面/下面的详细输入框（单一真源），再照常生成链接。反向拼 `ws(s)://host:port/ws`；
+ * 正向只同步监听地址与端口（token 仍在详细区填）。
+ */
+function applyDirectQuick() {
+  const forward = ui.directModeForward?.checked === true;
+  const host = String(ui.directQuickHost?.value ?? '').trim();
+  const port = String(ui.directQuickPort?.value ?? '').trim();
+  const scheme = ui.directQuickSecure?.value === 'wss' ? 'wss' : 'ws';
+  if (!forward && host && port) {
+    if (ui.directPeerUrl) {
+      ui.directPeerUrl.value = `${scheme}://${host}:${port}/ws`;
+      delete ui.directPeerUrl.dataset.touched;
+    }
+  }
+  if (forward) {
+    const listen = String(ui.directQuickListen?.value ?? '').trim();
+    const listenPort = String(ui.directQuickListenPort?.value ?? '').trim();
+    if (ui.directForwardHost && listen) ui.directForwardHost.value = listen;
+    if (ui.directForwardPort && listenPort) ui.directForwardPort.value = listenPort;
+  }
+  if (ui.directQuickPreview) {
+    ui.directQuickPreview.textContent = forward
+      ? (() => {
+        const listen = String(ui.directQuickListen?.value ?? '').trim() || '127.0.0.1';
+        const listenPort = String(ui.directQuickListenPort?.value ?? '').trim();
+        const shown = listen === '0.0.0.0' || listen === 'all' ? '0.0.0.0' : listen;
+        return listenPort
+          ? `对端请连 ws://${shown === '0.0.0.0' ? '<本机 IP>' : shown}:${listenPort}`
+          : '填上本机监听 IP 与端口，对端就连这个地址';
+      })()
+      : (host && port
+        ? `将连接 ${scheme}://${host}:${port}/ws（路径固定 /ws，要改路径用详细配置）`
+        : '填上对端的 IP（或域名）与端口，会自动填出下面的 ws 地址');
+  }
+  updateDirectLink();
+}
+function toggleDirectSecret(button, input) {
+  if (!button || !input) return;
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  button.textContent = show ? '隐藏' : '显示';
+  button.setAttribute('aria-pressed', show ? 'true' : 'false');
+  button.title = show ? '隐藏 token（截图 / 录屏前记得关掉）' : '显示 token';
+}
+
+function openDirectLink() {
+  const link = state.direct.link;
+  if (!link) return;
+  if (TEST_MODE) {
+    // 与配对深链同一个测试钩子：无头浏览器没注册协议，别让它报控制台错误
+    document.documentElement.dataset.bridgeDirectLink = link;
+    setDirectHint('测试模式：没有真的跳转（链接写进了 <html data-bridge-direct-link>）。', 'warn');
+    return;
+  }
+  try {
+    window.location.href = link;
+  } catch {
+    setDirectHint('没能拉起客户端：确认已安装栖鸟桥，或复制链接手动打开。', 'bad');
+    return;
+  }
+  setDirectHint('已尝试打开桥客户端；没反应的话先在下面「下载桥客户端」。', 'warn');
+}
+
+function clearDirectForm() {
+  const fields = [
+    ui.directPlatformUrl,
+    ui.directPlatformToken,
+    ui.directPlatformSelfId,
+    ui.directPeerUrl,
+    ui.directPeerToken,
+    ui.directPeerSelfId,
+  ];
+  for (const input of fields) {
+    if (input) input.value = '';
+  }
+  for (const [button, input] of [
+    [ui.directPlatformTokenToggle, ui.directPlatformToken],
+    [ui.directPeerTokenToggle, ui.directPeerToken],
+  ]) {
+    if (input) input.type = 'password';
+    if (button) {
+      button.textContent = '显示';
+      button.setAttribute('aria-pressed', 'false');
+    }
+  }
+  if (ui.directModeReverse) ui.directModeReverse.checked = true;
+  if (ui.directModeForward) ui.directModeForward.checked = false;
+  syncDirectModeLabel();
+  updateDirectLink();
+  setDirectHint('已清空本页输入（浏览器历史里的旧链接要自己删）。', 'ok');
+  ui.directPlatformUrl?.focus();
+}
+
+function bindDirectPanel() {
+  if (!ui.directLink) return;
+  for (const input of [
+    ui.directPlatformUrl,
+    ui.directPlatformToken,
+    ui.directPlatformSelfId,
+    ui.directPeerUrl,
+    ui.directPeerToken,
+    ui.directPeerSelfId,
+  ]) {
+    input?.addEventListener('input', updateDirectLink);
+  }
+  for (const radio of [ui.directModeReverse, ui.directModeForward]) {
+    radio?.addEventListener('change', () => {
+      syncDirectModeLabel();
+      applyDirectQuick();
+      updateDirectLink();
+    });
+  }
+  // 快速配置：只填「监听方的 IP + 端口」，改动即拼出完整 ws 写进详细输入（单一真源）
+  for (const [el, event] of [
+    [ui.directQuickHost, 'input'],
+    [ui.directQuickPort, 'input'],
+    [ui.directQuickSecure, 'change'],
+    [ui.directQuickListen, 'input'],
+    [ui.directQuickListenPort, 'input'],
+  ]) {
+    if (el) el.addEventListener(event, () => applyDirectQuick());
+  }
+  ui.directPlatformTokenToggle?.addEventListener('click', () =>
+    toggleDirectSecret(ui.directPlatformTokenToggle, ui.directPlatformToken),
+  );
+  ui.directPeerTokenToggle?.addEventListener('click', () =>
+    toggleDirectSecret(ui.directPeerTokenToggle, ui.directPeerToken),
+  );
+  ui.directCopy?.addEventListener('click', async () => {
+    const link = state.direct.link;
+    if (!link) return;
+    const ok = await copyText(link);
+    flashButton(ui.directCopy, ok ? '已复制' : '复制失败', '复制链接');
+    if (ok) setDirectHint('链接已复制：注意它含 token，只在自己可控的机器上打开。', 'ok');
+    else setDirectHint('复制失败：请手动选中输入框里的链接复制（或长按全选）。', 'bad');
+  });
+  ui.directOpen?.addEventListener('click', openDirectLink);
+  ui.directClear?.addEventListener('click', clearDirectForm);
+  syncDirectModeLabel();
+  updateDirectLink();
+}
+
+/* ----------------------------- 已配对设备 ------------------------------- */
+
+function renderDevices() {
+  const list = Array.isArray(state.devices) ? state.devices : [];
+  // 服务端已改为「撤销 = 硬删除行」：列表里只会有仍然有效的设备。
+  ui.deviceCount.textContent = list.length === 0 ? '暂无' : `${list.length} 台设备`;
+
+  if (list.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'bc-empty';
+    empty.textContent = '还没有已配对的设备。生成配对码并在客户端里输入后，这里会列出它。';
+    ui.devices.replaceChildren(empty);
+    return;
+  }
+
+  const rows = list.map((agent) => {
+    const row = document.createElement('li');
+    row.className = 'bc-device';
+    row.dataset.id = String(agent?.id ?? '');
+
+    const dot = document.createElement('span');
+    dot.className = 'bc-device__dot';
+    dot.dataset.state = 'on';
+
+    const body = document.createElement('div');
+    body.className = 'bc-device__body';
+
+    const name = document.createElement('span');
+    name.className = 'bc-device__name';
+    name.textContent = String(agent?.label || agent?.device_name || '未命名设备');
+
+    const meta = document.createElement('span');
+    meta.className = 'bc-device__meta';
+    const platform = agent?.platform ? PLATFORM_LABEL[String(agent.platform)] ?? String(agent.platform) : '未知平台';
+    const version = agent?.version ? `v${String(agent.version)}` : '版本未知';
+    const prefix = `${platform} · ${version} · `;
+    const seen = agent?.last_seen_at ? `最后在线 ${relativeTime(agent.last_seen_at)}` : '从未上线';
+    meta.textContent = `${prefix}${seen}`;
+    if (agent?.last_seen_at) {
+      meta.title = `最后在线：${exactTime(agent.last_seen_at)}`;
+      // tick() 只改这段文字，不重建整行（否则每秒都会抢走按钮焦点）
+      meta.dataset.lastSeen = String(agent.last_seen_at);
+      meta.dataset.prefix = prefix;
+    }
+
+    body.append(name, meta);
+    row.append(dot, body);
+
+    // 列表里都是有效设备：每行都带撤销按钮（撤销后服务端直接删行，页面本地也立即移除）
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.className = 'btn btn--sm btn--danger bc-device__revoke';
+    revoke.textContent = '撤销';
+    revoke.addEventListener('click', () => void revokeAgent(agent));
+    row.append(revoke);
+    return row;
+  });
+  ui.devices.replaceChildren(...rows);
+}
+
+async function loadDevices() {
+  if (!state.token || state.fatal) return;
+  try {
+    const { data } = await request('GET', `/bots/${encodeURIComponent(botId)}/bridge/agents`);
+    state.devices = Array.isArray(data?.agents) ? data.agents : [];
+    state.devicesLoaded = true;
+    renderDevices();
+  } catch (err) {
+    if (state.devicesLoaded) return;
+    // 端点还没合并时，用状态响应里的 agents 兜底（契约 §4.2 会带一份）
+    const fallback = Array.isArray(state.status?.agents) ? state.status.agents : null;
+    if (fallback) {
+      state.devices = fallback;
+      renderDevices();
+      return;
+    }
+    if (err instanceof ApiError && err.status === 401) {
+      state.fatal = '登录态已失效，请重新登录后再打开本页。';
+      renderStatus(state.status);
+      return;
+    }
+    const empty = document.createElement('li');
+    empty.className = 'bc-empty';
+    empty.textContent =
+      err instanceof ApiError && err.status === 404
+        ? '服务端还没有提供设备列表接口（404）。'
+        : `读取已配对设备失败：${describeError(err)}`;
+    ui.devices.replaceChildren(empty);
+    ui.deviceCount.textContent = '—';
+  }
+}
+
+async function revokeAgent(agent) {
+  const name = String(agent?.label || agent?.device_name || '这台设备');
+  if (
+    !window.confirm(
+      `撤销「${name}」的配对？\n\n撤销后该客户端会立即断开（再连接一律 401），需要重新生成配对码才能接入。`,
+    )
+  ) {
+    return;
+  }
+  setDeviceNote('');
+  try {
+    await request('DELETE', `/bots/${encodeURIComponent(botId)}/bridge/agents/${encodeURIComponent(agent.id)}`);
+    // 服务端现在是硬删除：本地立即移除该行并提示，不等下一次轮询把列表刷回来
+    state.devices = state.devices.filter((item) => item?.id !== agent.id);
+    renderDevices();
+    setDeviceNote(`已撤销并删除「${name}」；它不会再连上这个 Bot。`, 'ok');
+    void pollStatus({ quiet: true });
+  } catch (err) {
+    setDeviceNote(`撤销失败：${describeError(err)}`, 'bad');
+  }
+}
+
+/* ------------------------------- 下载 ---------------------------------- */
+
+const PLATFORM_ICON = {
+  windows:
+    '<rect x="3" y="3" width="8.2" height="8.2" rx="1.2" fill="currentColor"/><rect x="12.8" y="3" width="8.2" height="8.2" rx="1.2" fill="currentColor"/><rect x="3" y="12.8" width="8.2" height="8.2" rx="1.2" fill="currentColor"/><rect x="12.8" y="12.8" width="8.2" height="8.2" rx="1.2" fill="currentColor"/>',
+  macos:
+    '<g transform="translate(-0.5 0.4) scale(0.96)"><path fill="currentColor" d="M15.18 4.46c.73-.89 1.22-2.12 1.09-3.36-1.05.04-2.34.7-3.09 1.58-.67.78-1.26 2.04-1.1 3.24 1.18.09 2.38-.59 3.1-1.46Z"/><path fill="currentColor" d="M18.71 12.92c-.03-2.55 2.08-3.78 2.18-3.84-1.19-1.74-3.04-1.97-3.7-2-1.56-.16-3.07.93-3.87.93-.81 0-2.04-.91-3.36-.88-1.72.03-3.31 1.01-4.19 2.55-1.8 3.12-.46 7.73 1.28 10.26.86 1.24 1.87 2.63 3.21 2.58 1.29-.05 1.78-.83 3.34-.83 1.55 0 1.99.83 3.35.8 1.39-.02 2.26-1.26 3.11-2.5.98-1.43 1.38-2.82 1.4-2.89-.03-.01-2.69-1.03-2.72-4.08Z"/></g>',
+  linux:
+    '<path fill="currentColor" fill-rule="evenodd" d="M12 2.4C9.6 2.4 8.2 4.1 8.2 6.5c0 1 .2 1.8.4 2.5C6.5 10.4 4.8 12.7 4.4 15c-.2.8.5 1.3 1.2.9l1.5-.9c-.1 2.6 1.2 4.8 3.6 5.4h2.6c2.4-.6 3.7-2.8 3.6-5.4l1.5.9c.7.4 1.4-.1 1.2-.9-.4-2.3-2.1-4.6-4.2-6 .2-.7.4-1.5.4-2.5 0-2.4-1.4-4.1-3.8-4.1Zm-1.6 2.85a.85.85 0 1 0 0 1.7.85.85 0 0 0 0-1.7Zm3.2 0a.85.85 0 1 0 0 1.7.85.85 0 0 0 0-1.7ZM10.6 7.9q1.4-.65 2.8 0-1.4 1.6-2.8 0ZM12 10.6c-2 0-3.4 2-3.4 4.6s1.4 4 3.4 4 3.4-1.4 3.4-4-1.4-4.6-3.4-4.6Z"/><path fill="currentColor" d="M6.4 21.1c0-.8 1.1-1.3 2.8-1.2 1.1.1 1.7.7 1.6 1.3-.1.6-1 .8-2.3.8-1.4 0-2.1-.4-2.1-.9Zm11.2 0c0-.8-1.1-1.3-2.8-1.2-1.1.1-1.7.7-1.6 1.3.1.6 1 .8 2.3.8 1.4 0 2.1-.4 2.1-.9Z"/>',
+  android:
+    '<path fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" d="M8.6 5.4 7.1 3M15.4 5.4 16.9 3"/><path fill="currentColor" fill-rule="evenodd" d="M6.6 9.6a5.4 5 0 0 1 10.8 0H6.6Zm3.1-3.2a.8.8 0 1 0 0 1.6.8.8 0 0 0 0-1.6Zm4.6 0a.8.8 0 1 0 0 1.6.8.8 0 0 0 0-1.6Z"/><path fill="currentColor" d="M6.6 11.2c0-.3.2-.4.5-.4h9.8c.3 0 .5.1.5.4v5.6c0 1.1-.9 1.8-1.9 1.8H8.5c-1 0-1.9-.7-1.9-1.8v-5.6Z"/><rect x="3.5" y="10.8" width="2" height="6.2" rx="1" fill="currentColor"/><rect x="18.5" y="10.8" width="2" height="6.2" rx="1" fill="currentColor"/><rect x="8.6" y="18" width="2.2" height="3.6" rx="1.1" fill="currentColor"/><rect x="13.2" y="18" width="2.2" height="3.6" rx="1.1" fill="currentColor"/>',
+  ios: '<rect x="6" y="2.2" width="12" height="19.6" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.75"/><rect x="9.6" y="4.5" width="4.8" height="1.5" rx="0.75" fill="currentColor"/><path d="M9.8 19.2h4.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+  web: '<circle cx="12" cy="12" r="8.8" fill="none" stroke="currentColor" stroke-width="1.7"/><ellipse cx="12" cy="12" rx="4" ry="8.8" fill="none" stroke="currentColor" stroke-width="1.55"/><path d="M3.5 9.2h17M3.5 14.8h17" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>',
+  other:
+    '<path d="M12 2.8 20 7.2v9.6L12 21.2 4 16.8V7.2L12 2.8Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 12 20 7.2M12 12 4 7.2M12 12v9.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+};
+
+function platformIcon(platform) {
+  const paths = PLATFORM_ICON[platform] ?? PLATFORM_ICON.other;
+  return `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${paths}</svg>`;
+}
+
+/** 当前系统的下载入口（优先 UA 命中的平台，其次第一个可用平台） */
+function pickDownloadLink() {
+  const current = detectPlatform();
+  for (const link of state.downloadLinks) {
+    const href = safeHref(link?.url);
+    if (!href) continue;
+    if (String(link.platform) === current) {
+      return { href, label: String(link.label || PLATFORM_LABEL[current] || '客户端'), platform: String(link.platform) };
+    }
+  }
+  for (const link of state.downloadLinks) {
+    const href = safeHref(link?.url);
+    if (href) {
+      return {
+        href,
+        label: String(link.label || PLATFORM_LABEL[String(link.platform)] || '客户端'),
+        platform: String(link.platform),
+      };
+    }
+  }
+  return null;
+}
+
+function renderDownload() {
+  const current = detectPlatform();
+  const links = state.downloadLinks;
+  ui.downloads.replaceChildren();
+
+  if (!state.downloadConfigured || links.length === 0) {
+    ui.downloadMeta.textContent = '未配置';
+    const empty = document.createElement('div');
+    empty.className = 'bc-empty bc-empty--download';
+    const title = document.createElement('strong');
+    title.textContent = '管理员尚未配置下载地址';
+    const hint = document.createElement('span');
+    hint.textContent =
+      '安装包由维护者托管在站外，这里只存链接。可手动输入配对码拉起已安装的客户端，或联系管理员补上下载地址。';
+    empty.append(title, hint);
+    ui.downloads.append(empty);
+    ui.pairDownloadLink.hidden = true;
+    return;
+  }
+
+  ui.pairDownloadLink.hidden = false;
+  ui.downloadMeta.textContent = `${links.length} 个平台 · 当前系统 ${PLATFORM_LABEL[current] ?? current}`;
+
+  const cards = links.map((link) => {
+    const href = safeHref(link?.url);
+    if (!href) return null;
+    const platform = String(link?.platform ?? 'other');
+    const isCurrent = platform === current;
+
+    const card = document.createElement('a');
+    card.className = 'bc-dl';
+    card.href = href;
+    card.target = '_blank';
+    card.rel = 'noreferrer noopener';
+    card.dataset.platform = platform;
+    card.dataset.current = isCurrent ? '1' : '0';
+    card.title = link?.note ? String(link.note) : `下载 ${String(link?.label ?? platform)}`;
+
+    const iconBox = document.createElement('span');
+    iconBox.className = 'bc-dl__icon';
+    // 静态 SVG 片段（本站写死），不含接口字符串
+    iconBox.innerHTML = platformIcon(platform);
+
+    const body = document.createElement('span');
+    body.className = 'bc-dl__body';
+    const label = document.createElement('span');
+    label.className = 'bc-dl__label';
+    label.textContent = String(link?.label || PLATFORM_LABEL[platform] || platform);
+    const rawVersion = typeof link?.version === 'string' ? link.version.trim() : '';
+    if (rawVersion) {
+      const ver = document.createElement('span');
+      ver.className = 'bc-dl__ver';
+      ver.textContent = /^v/i.test(rawVersion) ? rawVersion : `v${rawVersion}`;
+      label.append(ver);
+    }
+    if (isCurrent) {
+      const tag = document.createElement('em');
+      tag.className = 'bc-dl__tag';
+      tag.textContent = '当前系统';
+      label.append(tag);
+    }
+    body.append(label);
+    if (link?.note) {
+      const note = document.createElement('span');
+      note.className = 'bc-dl__note';
+      note.textContent = String(link.note);
+      body.append(note);
+    }
+
+    const go = document.createElement('span');
+    go.className = isCurrent ? 'bc-dl__go bc-dl__go--primary' : 'bc-dl__go';
+    go.textContent = isCurrent ? '下载' : '获取';
+
+    card.append(iconBox, body, go);
+    return card;
+  });
+
+  const valid = cards.filter(Boolean);
+  if (valid.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'bc-empty bc-empty--download';
+    const title = document.createElement('strong');
+    title.textContent = '管理员配置的下载地址无效';
+    const hint = document.createElement('span');
+    hint.textContent = '链接必须是以 http:// 或 https:// 开头的完整地址，请联系管理员修正。';
+    empty.append(title, hint);
+    ui.downloads.append(empty);
+    ui.pairDownloadLink.hidden = true;
+    return;
+  }
+  ui.downloads.append(...valid);
+}
+
+async function loadDownload() {
+  try {
+    const { data } = await request('GET', '/site/bridge', { auth: false });
+    state.downloadLinks = Array.isArray(data?.links) ? data.links : [];
+    state.downloadConfigured = data?.configured === true ? true : state.downloadLinks.length > 0;
+    state.downloadLoaded = true;
+    renderDownload();
+  } catch (err) {
+    state.downloadLoaded = true;
+    state.downloadLinks = [];
+    state.downloadConfigured = false;
+    ui.downloadMeta.textContent = '读取失败';
+    const empty = document.createElement('div');
+    empty.className = 'bc-empty bc-empty--download';
+    const title = document.createElement('strong');
+    title.textContent = '下载地址暂时读不到';
+    const hint = document.createElement('span');
+    hint.textContent =
+      err instanceof ApiError && err.status === 404
+        ? '服务端还没有提供下载配置接口（404）。'
+        : `稍后刷新重试；也可以让管理员检查下载配置。（${describeError(err)}）`;
+    empty.append(title, hint);
+    ui.downloads.replaceChildren(empty);
+    ui.pairDownloadLink.hidden = true;
+  }
+}
+
+/* ------------------------------- 轮询 ---------------------------------- */
+
+async function pollStatus({ quiet = false } = {}) {
+  if (state.fetching || state.fatal || state.apiMissing || !state.token) return;
+  state.fetching = true;
+  try {
+    const { data } = await request('GET', `/bridge/agent/status?bot=${encodeURIComponent(botId)}`);
+
+    const added = mergeLogs(data?.logs) + mergeLogs(data?.report?.logs);
+    renderStatus(data);
+
+    // 配对之后客户端才连上（用户手动输了码 / 拉起慢了一拍）：收起兜底，给一次成功反馈
+    if (state.pair.code && !state.pair.expired && currentClientOnline()) {
+      state.pair.awaiting = false;
+      clearFallback();
+      if (ui.pairHint.dataset.tone !== 'ok') setPairHint('已检测到桥客户端连接 ✓ 配置页会在客户端里自动打开', 'ok');
+      // 契约 §8.1：配对成功后给出「再打开配置页」的兜底入口（客户端自己也会自动打开一次）
+      showPairConfigEntry(true);
+    }
+
+    if (added > 0) renderLogs({ autoScroll: true });
+
+    // 已配对设备：状态响应里带一份完整列表（契约 §4.2），用它保持「新配对 / 别处撤销」即时可见。
+    // 撤销 = 硬删除：列表里不会再有 revoked_at 行，所以 signature 只比较 id + last_seen_at，
+    // 也不再用撤销状态判断在线/离线。
+    if (Array.isArray(data?.agents)) {
+      const signature = data.agents
+        .map((agent) => `${agent?.id ?? ''}:${agent?.last_seen_at ?? ''}`)
+        .join('|');
+      if (signature !== state.devicesSignature) {
+        state.devicesSignature = signature;
+        state.devices = data.agents;
+        state.devicesLoaded = true;
+        renderDevices();
+      }
+    }
+  } catch (err) {
+    if (!(err instanceof ApiError)) return;
+    if (err.status === 401 || err.status === 403) {
+      state.fatal =
+        err.status === 401 ? '登录态已失效，请重新登录后再打开本页。' : '当前账号没有这个 Bot 的操作权限。';
+      renderStatus(state.status);
+      return;
+    }
+    if (err.status === 404) {
+      state.apiMissing = true;
+      renderStatus(state.status);
+      return;
+    }
+    if (!quiet) {
+      setStatusNote(`状态接口暂时不可用（${describeError(err)}），正在自动重试…`, 'warn');
+    }
+  } finally {
+    state.fetching = false;
+  }
+}
+
+/* ------------------------------ 事件绑定 -------------------------------- */
+
+function tick() {
+  renderHeartbeat();
+  updatePairCountdown();
+  // 已配对设备的「最后在线」只刷新文字，不重建行（避免每秒抢焦点）
+  for (const node of ui.devices.querySelectorAll('.bc-device__meta[data-last-seen]')) {
+    const lastSeen = Number(node.dataset.lastSeen);
+    if (!Number.isFinite(lastSeen) || lastSeen <= 0) continue;
+    node.textContent = `${node.dataset.prefix ?? ''}最后在线 ${relativeTime(lastSeen)}`;
+  }
+}
+
+function bindEvents() {
+  ui.pairBtn.addEventListener('click', () => void createPair());
+  ui.retryLaunch.addEventListener('click', retryLaunch);
+
+  // 直连模式（v1.4）：纯前端拼深链，不依赖登录态与后端接口
+  bindDirectPanel();
+
+  // 契约 §8.1：页面上不再有方向选择（方向与对端地址都在客户端配置页里选）
+  ui.modeReverse?.addEventListener('change', () => setMode(selectedMode()));
+  ui.modeForward?.addEventListener('change', () => setMode(selectedMode()));
+
+  const openConfigBtn = $('bcOpenConfigBtn');
+  if (openConfigBtn) {
+    openConfigBtn.addEventListener('click', () => {
+      setPairHint('正在客户端里打开配置页；没反应就到客户端手动展开「直连模式」。', 'ok');
+      if (TEST_MODE) document.documentElement.dataset.bridgeConfigLink = CONFIG_DEEP_LINK;
+      else location.href = CONFIG_DEEP_LINK;
+    });
+  }
+
+  ui.codeCopy.addEventListener('click', async () => {
+    if (!state.pair.code) return;
+    const ok = await copyText(formatPairCode(state.pair.code));
+    if (ok) {
+      flashButton(ui.codeCopy, '已复制');
+      setPairHint('配对码已复制：在客户端里选「手动输入配对码」粘贴即可（方向在客户端的配置页选）。', 'ok');
+    } else {
+      setPairHint('复制失败：请手动选中上面的配对码再复制。', 'bad');
+    }
+  });
+
+  ui.logCopy.addEventListener('click', async () => {
+    if (state.logs.length === 0) {
+      ui.logHint.textContent = '暂无可复制的日志';
+      return;
+    }
+    const text = state.logs
+      .map((entry) => `${exactTime(entry.t)} ${LEVEL_TEXT[entry.level] ?? 'INFO'} ${entry.msg}`)
+      .join('\n');
+    const ok = await copyText(text);
+    flashButton(ui.logCopy, ok ? '已复制' : '复制失败', '复制日志');
+    ui.logHint.textContent = ok
+      ? `已复制 ${state.logs.length} 条日志`
+      : '复制失败：浏览器拒绝了剪贴板访问';
+  });
+
+  ui.logJump.addEventListener('click', () => {
+    state.stickToBottom = true;
+    ui.logs.scrollTop = ui.logs.scrollHeight;
+    updateLogJump();
+  });
+
+  ui.logs.addEventListener('scroll', () => {
+    state.stickToBottom = isLogsAtBottom();
+    updateLogJump();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    // 页面重新可见：立刻拉一次，别让用户先盯 3 秒旧状态。
+    // 之前因为接口 404 停掉的轮询也在这里给一次重试机会（服务端可能刚上线）。
+    state.apiMissing = false;
+    void pollStatus({ quiet: true });
+    if (!state.downloadLoaded) void loadDownload();
+    if (!state.devicesLoaded) void loadDevices();
+  });
+}
+
+/* -------------------------------- 启动 --------------------------------- */
+
+function showLoginNeeded() {
+  ui.online.dataset.state = 'unknown';
+  ui.onlineText.textContent = '未登录';
+  ui.source.textContent = '来源：—';
+  ui.reportFreshness.textContent = '客户端报告：登录后查看';
+  ui.reportFreshness.dataset.state = 'unknown';
+  const login = document.createElement('a');
+  login.href = `/auth?next=${encodeURIComponent(`/bridge/${encodeURIComponent(botId)}`)}`;
+  login.textContent = '登录 / 注册';
+  ui.statusNote.replaceChildren('登录后可查看连接状态和配对设备。 ', login);
+  ui.statusNote.hidden = false;
+  ui.statusNote.dataset.tone = 'warn';
+  const empty = document.createElement('li');
+  empty.className = 'bc-empty';
+  empty.textContent = '登录后这里会列出已配对的设备。';
+  ui.devices.replaceChildren(empty);
+  ui.deviceCount.textContent = '—';
+  ui.pairBtn.disabled = true;
+  setPairHint('登录后才能生成配对码。', 'warn');
+}
+
+function boot() {
+  if (!botId) {
+    setPairHint('URL 不正确：应为 /bridge/{botId}', 'bad');
+    return;
+  }
+
+  // 主题：与站点其它页面一致（theme-boot 已在首帧前定好，这里只接上切换按钮）
+  initTheme();
+  if (ui.themeBtn) {
+    const syncThemeBtn = () => {
+      const dark = document.documentElement.getAttribute('data-theme') !== 'light';
+      ui.themeBtn.replaceChildren(icon(dark ? 'sun' : 'moon', { size: 17 }));
+      ui.themeBtn.title = dark ? '切换到浅色' : '切换到深色';
+    };
+    syncThemeBtn();
+    ui.themeBtn.addEventListener('click', (event) => {
+      toggleTheme(event);
+      syncThemeBtn();
+    });
+  }
+  if (ui.botMeta) ui.botMeta.textContent = `Bot ${botId}`;
+
+  bindEvents();
+  setMode(state.mode, { silent: true });
+  // 下载区是公开接口：没登录也先把「去哪儿下载」显示出来
+  void loadDownload();
+  renderLogs();
+
+  state.token = getToken();
+  if (!state.token) {
+    showLoginNeeded();
+    return;
+  }
+
+  void loadDevices();
+  void pollStatus();
+
+  state.timer = window.setInterval(() => {
+    if (document.hidden) return; // 页面不可见时暂停轮询，可见时由 visibilitychange 立刻补一次
+    void pollStatus();
+  }, SESSION_REFRESH_MS);
+  state.ticker = window.setInterval(tick, TICK_MS);
+}
+
+boot();

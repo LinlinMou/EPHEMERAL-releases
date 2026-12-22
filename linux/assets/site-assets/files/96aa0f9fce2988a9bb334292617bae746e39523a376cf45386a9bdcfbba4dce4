@@ -1,0 +1,98 @@
+/**
+ * 头像：优先显示用户/群上传的图片（/api/avatars/...），没有图片时回退到
+ * 按 id/昵称哈希生成的稳定双色渐变（不请求任何外部图片）。
+ *
+ * 图片加载失败（404 / 被删除 / 网络断开）时会自动移除 img，露出渐变回退，
+ * 因此调用方永远不需要自己处理 onerror，也不会出现「破图」图标。
+ */
+
+import { el, avatarColors } from '../dom.js';
+import { icon } from '../icons.js';
+import { presenceBadge } from '../presence.js';
+
+function initialOf(name) {
+  const text = String(name ?? '').trim();
+  if (!text) return '·';
+  const first = Array.from(text)[0];
+  return /[a-zA-Z]/.test(first) ? first.toUpperCase() : first;
+}
+
+/**
+ * @param {{
+ *   name?: string,
+ *   seed?: string,
+ *   kind?: 'user'|'bot'|'system'|'group',
+ *   size?: 'sm'|'md'|'lg'|'self',
+ *   title?: string,
+ *   src?: string,
+ *   showBadge?: boolean,   // 仅 bot：主人关掉角标时传 false（不画 BOT 小标）
+ * }} options
+ */
+export function avatar(options = {}) {
+  const name = options.name ?? '';
+  const seed = options.seed ?? name ?? 'anon';
+  const size = options.size ?? 'md';
+  const colors = avatarColors(seed);
+  const kind = options.kind ?? 'user';
+
+  const node = el('span', {
+    class: [
+      'avatar',
+      `avatar--${size}`,
+      kind === 'system' ? 'avatar--system' : '',
+      kind === 'group' ? 'avatar--group' : '',
+    ]
+      .filter(Boolean)
+      .join(' '),
+    style: { '--av-a': colors.a, '--av-b': colors.b },
+    'aria-hidden': 'true',
+  });
+
+  const fallback = el('span', { class: 'avatar__fallback' });
+  if (kind === 'system') {
+    fallback.append(icon('leaf', { size: size === 'lg' ? 28 : size === 'sm' ? 15 : 18, stroke: 1.6 }));
+  } else if (kind === 'group') {
+    // 群不用首字：一圈同心环 + 群名首字，和「个人头像」在同一套设计语言里区分开
+    fallback.append(el('span', { class: 'avatar__ring', 'aria-hidden': 'true' }));
+    fallback.append(el('span', { class: 'avatar__initial', text: initialOf(name) }));
+    fallback.append(el('span', { class: 'avatar__kind', title: '群聊' }, icon('users', { size: 9 })));
+  } else {
+    fallback.append(el('span', { class: 'avatar__initial', text: initialOf(name) }));
+  }
+  node.append(fallback);
+
+  if (options.src) {
+    const img = el('img', {
+      class: 'avatar__img',
+      src: options.src,
+      alt: '',
+      loading: 'lazy',
+      decoding: 'async',
+      // 长按保护第 1/2 层的标签级兜底（详见 longpress.js）
+      draggable: 'false',
+    });
+    img.addEventListener('error', () => {
+      img.remove();
+      node.classList.remove('avatar--image');
+    });
+    node.append(img);
+    node.classList.add('avatar--image');
+  }
+
+  // Bot 角标：Bot 主人可以在资料里关掉（服务端仍然如实标记 from_kind='bot'）
+  if (kind === 'bot' && options.showBadge !== false) {
+    node.append(el('span', { class: 'avatar__kind', title: 'Bot' }, icon('bot', { size: 9 })));
+  }
+
+  if (options.title) node.title = options.title;
+  return node;
+}
+
+/** 头像 + 状态徽标（在线绿点 / 离开黄月 / 忙碌红减 / 隐身灰环）；群不显示状态点 */
+export function avatarWithPresence(options = {}) {
+  const wrap = el('span', { class: 'session__avatar' }, avatar(options));
+  if (options.state && options.kind !== 'group') {
+    wrap.append(presenceBadge(options.state));
+  }
+  return wrap;
+}

@@ -1,0 +1,388 @@
+/**
+ * 触控端「到边界后继续拖动」的非线性阻尼过度滚动 + 松手回弹。
+ *
+ * 只影响手指触控，桌面端零改动：
+ *   - 监听器只在 `(hover: none) and (pointer: coarse)` 匹配时挂载；一旦媒体查询
+ *     变成桌面（接鼠标 / 转桌面模式），立刻卸载并清掉内联样式；
+ *   - 只监听 touchstart / touchmove / touchend / touchcancel，**完全不监听**
+ *     wheel / keydown / pointermove，所以鼠标滚轮、触控板、键盘（Arrow / PageDown /
+ *     Space）和滚动条拖动的行为与改动前完全一致；
+ *   - touchmove 必须 `{ passive: false }`，但只有「已经到边界 + 继续向外拖」的那一帧
+ *     才 preventDefault；正常可滚动区间一个事件都不拦。
+ *
+ * 作用对象（滚动根节点）：本项目的 `html/body` 是 100% + overflow:hidden、`.app` 是
+ * 100dvh 的固定骨架，真正滚动的是各路由内部的**页面级容器**（见 layout.css / user.css /
+ * management.css / admin.css）：
+ *   .chat__scroll（消息流）/ .sessions（会话列表）/ .settings（设置、会话设置、Bug、
+ *   建议、媒体缓存）/ .manage（Bot 管理）/ .admin（平台管理）/ .user-page（用户主页）/
+ *   .auth__panel（登录页表单列）。
+ * 这些都是「固定头部/底部 + 中间滚动」结构，header / composer / 底部 dock 都是滚动容器的
+ * **兄弟节点**，所以把 transform 加在滚动容器自身即可只移动滚动内容，不会带着固定层一起动；
+ * 不包新 DOM、不改 scrollTop，保持现有滚动容器结构。
+ *
+ * 嵌套滚动 / 特殊交互的排除：
+ *   - touchstart 时从 target 往上走到滚动根，路径里只要存在**可纵向滚动的子元素**
+ *     （代码块、成员列表、富文本里的横向表格等），整轮放弃；
+ *   - 表单控件（input/textarea/select/contenteditable）与显式 `data-touch-overscroll="off"`
+ *     直接放行；
+ *   - 消息左滑引用（message-list.js）与会话行左滑（session-list.js）是横向手势：
+ *     这里先做方向锁定，横向不处理；它们锁定后会在 touchmove 里 preventDefault，
+ *     本模块检测到 `event.defaultPrevented` 会立刻退出，绝不抢手势；
+ *   - 弹层 / 抽屉 / 搜索浮层 / 动态 / 图片查看器不在这份根选择器里，天然不接管。
+ *
+ * 手感参数（要调只改这里）：
+ *   maxPull  最大阻尼位移（px，80~140 都合理）；
+ *   strength 阻尼强度（px，120~200；越大越「松」，越接近线性）；
+ *            位移 = maxPull * (1 - exp(-rawDistance / strength))，天然渐近饱和；
+ *   duration 回弹时长（ms，280~360）；easing 回弹曲线。
+ */
+const TOUCH_MEDIA = '(hover: none) and (pointer: coarse)';
+
+const CONFIG = {
+  /** 最大阻尼位移（px）——指数曲线只会无限接近、不会超过它 */
+  maxPull: 110,
+  /** 阻尼强度（px）——越大越松 */
+  strength: 150,
+  /** 松手回弹时长（ms） */
+  duration: 320,
+  /** 回弹缓动 */
+  easing: 'cubic-bezier(.22, 1, .36, 1)',
+  /** 方向锁定阈值：小于这个位移先不判定横/纵 */
+  directionSlop: 8,
+};
+
+/** 页面级滚动容器白名单（子选择器/嵌套容器故意不在这里） */
+const ROOT_SELECTOR = [
+  '.chat__scroll',
+  '.sessions',
+  '.settings',
+  '.manage',
+  '.admin',
+  '.user-page',
+  '.auth__panel',
+].join(', ');
+
+/** 这些目标上的拖动有原生语义（选词/控件/显式排除），不接管 */
+const SKIP_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  '[contenteditable="true"]',
+  'video',
+  'audio',
+  '[data-touch-overscroll="off"]',
+].join(', ');
+
+/** 拖动中给根节点加的类（配合 CSS 的 will-change，结束后移除） */
+const ACTIVE_CLASS = 'is-touch-overscrolling';
+
+/** 嵌套滚动检测最多向上走多少层（防御异常深的 DOM） */
+const MAX_NESTED_DEPTH = 32;
+
+/** @type {MediaQueryList | null} */
+let touchMedia = null;
+/** @type {{ root: HTMLElement, startX: number, startY: number, startTop: number,
+ *           axis: null | 'x' | 'y', active: boolean,
+ *           original: null | { transform: string, transition: string, willChange: string } } | null} */
+let gesture = null;
+/** 正在回弹的根节点（同一时间只允许一个；新手势真正落在滚动容器上时才收尾） */
+/** @type {{ root: HTMLElement, original: { transform: string, transition: string,
+ *           willChange: string }, timer: number,
+ *           onTransitionEnd: (event: TransitionEvent) => void } | null} */
+let settle = null;
+let mounted = false;
+let installed = false;
+
+/* ------------------------------- 阻尼与样式 ------------------------------- */
+
+/** 非线性阻尼：rawDistance 越大越费力，位移渐近 maxPull */
+function damp(rawDistance) {
+  return CONFIG.maxPull * (1 - Math.exp(-rawDistance / CONFIG.strength));
+}
+
+function captureInline(root) {
+  return {
+    transform: root.style.transform,
+    transition: root.style.transition,
+    willChange: root.style.willChange,
+  };
+}
+
+function restoreInline(root, original) {
+  root.style.transform = original.transform;
+  root.style.transition = original.transition;
+  root.style.willChange = original.willChange;
+  root.classList.remove(ACTIVE_CLASS);
+}
+
+/** 跟手阶段：关掉 transition，直接写 transform（不用 scrollTop 造假滚动） */
+function applyPull(current, offsetY) {
+  if (!current.original) current.original = captureInline(current.root);
+  current.root.classList.add(ACTIVE_CLASS);
+  current.root.style.transition = 'none';
+  current.root.style.transform = `translate3d(0, ${offsetY.toFixed(2)}px, 0)`;
+}
+
+/** 立即收掉位移（不播回弹），用于反向拖回边界内 / 页面隐藏 / 卸载 */
+function releasePull(current) {
+  if (!current.original) return;
+  restoreInline(current.root, current.original);
+  current.original = null;
+  current.active = false;
+}
+
+/**
+ * 松手回弹：transition 回 0，transitionend 或兜底定时器到点后把
+ * transform / transition / will-change 全部还原成拖动前的内联值，避免残留。
+ */
+function settleBack(current) {
+  if (!current.original) return;
+  finishSettle();
+
+  const record = {
+    root: current.root,
+    original: current.original,
+    timer: 0,
+    onTransitionEnd: null,
+  };
+  record.onTransitionEnd = (event) => {
+    if (event.target !== record.root || event.propertyName !== 'transform') return;
+    finishSettle(record);
+  };
+
+  const root = record.root;
+  root.classList.add(ACTIVE_CLASS);
+  root.style.transition = `transform ${CONFIG.duration}ms ${CONFIG.easing}`;
+  root.style.transform = 'translate3d(0, 0, 0)';
+  root.addEventListener('transitionend', record.onTransitionEnd);
+  // 兜底：根节点被隐藏 / 移出文档时 transitionend 不触发，不能让内联样式留在 DOM 上
+  record.timer = window.setTimeout(() => finishSettle(record), CONFIG.duration + 120);
+  settle = record;
+}
+
+function finishSettle(record = settle) {
+  if (!record || settle !== record) return;
+  settle = null;
+  window.clearTimeout(record.timer);
+  record.root.removeEventListener('transitionend', record.onTransitionEnd);
+  restoreInline(record.root, record.original);
+}
+
+/* ------------------------------- 手势判定 -------------------------------- */
+
+/** 从 target 到根节点之间是否有可纵向滚动的子元素（有则本轮不接管） */
+function hasNestedScroller(target, root) {
+  let node = target;
+  let depth = 0;
+  while (node && node !== root && depth < MAX_NESTED_DEPTH) {
+    if (node.nodeType === 1) {
+      const style = window.getComputedStyle(node);
+      if (
+        (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay') &&
+        node.scrollHeight > node.clientHeight + 1
+      ) {
+        return true;
+      }
+    }
+    node = node.parentElement;
+    depth += 1;
+  }
+  return false;
+}
+
+function abortGesture(instant = false) {
+  const current = gesture;
+  gesture = null;
+  if (!current || !current.active) return;
+  if (instant) releasePull(current);
+  else settleBack(current);
+}
+
+/* -------------------------------- 事件处理 -------------------------------- */
+
+function onTouchStart(event) {
+  // 多指（缩放/双指滑动）一律不接管，也别把原生手势拦掉
+  if (!event.touches || event.touches.length > 1) {
+    abortGesture();
+    return;
+  }
+  // 防御：万一上一轮没收到 touchend（切后台、系统手势等），先把残留位移收干净
+  if (gesture) abortGesture(true);
+
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  if (target.closest(SKIP_SELECTOR)) return;
+
+  const root = target.closest(ROOT_SELECTOR);
+  if (!(root instanceof HTMLElement)) return;
+  if (hasNestedScroller(target, root)) return;
+
+  // 新手势确实落在滚动容器上：上一轮回弹立即收尾，避免两段 transform 打架。
+  // 放在 target/root 判定之后，点输入框、按钮时不会打断正在进行的回弹动画。
+  finishSettle();
+
+  const touch = event.touches[0];
+  const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+  gesture = {
+    root,
+    // 记录起手时的滚动位置：后续用「起手位置 - 手指位移」推算出理论滚动位置，
+    // 超出 [0, maxScroll] 的部分才是真正要阻尼的过滚距离。
+    // clamp 一下：iOS 原生回弹期间 scrollTop 可能为负，别把负值当基准放大位移。
+    startX: touch.clientX,
+    startY: touch.clientY,
+    startTop: Math.min(Math.max(root.scrollTop, 0), maxScroll),
+    axis: null,
+    active: false,
+    original: null,
+  };
+}
+
+function onTouchMove(event) {
+  if (!gesture) return;
+
+  // 第二根手指落下：这轮触摸不再算过滚，回弹收场
+  if (!event.touches || event.touches.length !== 1) {
+    abortGesture();
+    return;
+  }
+  // 消息左滑引用 / 会话行左滑等已经抢走手势（它们会在 touchmove 里 preventDefault）
+  if (event.defaultPrevented) {
+    abortGesture();
+    return;
+  }
+
+  const touch = event.touches[0];
+  const dx = touch.clientX - gesture.startX;
+  const dy = touch.clientY - gesture.startY;
+
+  // 方向锁定：横向滑动完全不处理；纵向才继续
+  if (!gesture.axis) {
+    if (Math.abs(dx) < CONFIG.directionSlop && Math.abs(dy) < CONFIG.directionSlop) return;
+    gesture.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+  }
+  if (gesture.axis !== 'y') return;
+
+  const root = gesture.root;
+  const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+  const theoreticalTop = gesture.startTop - dy;
+
+  /**
+   * 必须用**当前真实 scrollTop**再确认一次边界，不能只看理论位置：
+   * 如果手指从中间快速一甩，单个 touchmove 的位移可能直接越过边界，
+   * 此时理论位置已经越界、但浏览器还没来得及把可滚动区间滚完。
+   * 若在这一帧就 preventDefault，会把「中间 → 边界」这段正常滚动吞掉，
+   * 松手后又回到原位，表现为「没滚动却弹了一下」。
+   * 所以先放行这一帧让原生滚动贴住边界，下一帧仍在边界上再接管。
+   */
+  const atTop = root.scrollTop <= 0;
+  const atBottom = root.scrollTop + root.clientHeight >= root.scrollHeight - 1;
+
+  let rawDistance = 0;
+  let sign = 0;
+  if (atTop && theoreticalTop < 0) {
+    // 手指下拉越过顶部
+    rawDistance = -theoreticalTop;
+    sign = 1;
+  } else if (atBottom && theoreticalTop > maxScroll) {
+    // 手指上推越过底部
+    rawDistance = theoreticalTop - maxScroll;
+    sign = -1;
+  }
+
+  if (rawDistance <= 0) {
+    // 又拖回可滚动区间：立刻收掉位移，让原生滚动接管后续（不在这里 preventDefault）
+    if (gesture.active) releasePull(gesture);
+    return;
+  }
+
+  // 浏览器已经进入不可取消的滚动态（少数内核）时不硬来，避免和原生滚动叠加
+  if (!event.cancelable) {
+    abortGesture(true);
+    return;
+  }
+
+  // 只有「边界 + 向外」才拦默认行为；正常滚动区间完全不拦
+  event.preventDefault();
+  gesture.active = true;
+  const offsetY = sign * damp(rawDistance);
+  applyPull(gesture, offsetY);
+}
+
+function onTouchEnd(event) {
+  if (!gesture) return;
+  // 还有手指按着（多指），等全部抬起或交给多指分支
+  if (event.touches && event.touches.length > 0) {
+    if (event.touches.length > 1) abortGesture();
+    return;
+  }
+  const current = gesture;
+  gesture = null;
+  if (!current.active) return;
+  settleBack(current);
+}
+
+function onTouchCancel() {
+  abortGesture();
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState !== 'hidden') return;
+  // 页面切走时不要留动画和 transform；直接瞬断
+  abortGesture(true);
+  finishSettle();
+}
+
+function onPageHide() {
+  abortGesture(true);
+  finishSettle();
+}
+
+/* -------------------------------- 生命周期 -------------------------------- */
+
+function mount() {
+  if (mounted) return;
+  mounted = true;
+  document.addEventListener('touchstart', onTouchStart, { passive: true });
+  // 必须非被动：边界 + 向外拖的那一帧要 preventDefault
+  document.addEventListener('touchmove', onTouchMove, { passive: false });
+  document.addEventListener('touchend', onTouchEnd, { passive: true });
+  document.addEventListener('touchcancel', onTouchCancel, { passive: true });
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pagehide', onPageHide);
+}
+
+function unmount() {
+  if (!mounted) return;
+  mounted = false;
+  document.removeEventListener('touchstart', onTouchStart);
+  document.removeEventListener('touchmove', onTouchMove);
+  document.removeEventListener('touchend', onTouchEnd);
+  document.removeEventListener('touchcancel', onTouchCancel);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  window.removeEventListener('pagehide', onPageHide);
+  abortGesture(true);
+  finishSettle();
+}
+
+/**
+ * 安装入口（幂等）。必须在登录后的全局绑定阶段调用一次：
+ * 桌面端匹配不上媒体查询，只会留下一个 change 监听，不会挂任何 touch 监听。
+ */
+export function initTouchOverscroll() {
+  if (installed) return;
+  installed = true;
+
+  touchMedia = window.matchMedia(TOUCH_MEDIA);
+  const onChange = () => {
+    if (touchMedia?.matches) mount();
+    else unmount();
+  };
+  if (typeof touchMedia.addEventListener === 'function') {
+    touchMedia.addEventListener('change', onChange);
+  } else if (typeof touchMedia.addListener === 'function') {
+    // 老 Safari（< 14）只有 addListener
+    touchMedia.addListener(onChange);
+  }
+
+  if (touchMedia.matches) mount();
+}

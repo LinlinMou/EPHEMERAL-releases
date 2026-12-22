@@ -1,0 +1,264 @@
+/**
+ * 站点 SPA 的导航：粘性毛玻璃、手机端折叠菜单、主题按钮、登录态。
+ *
+ * 两条硬约束：
+ *   1) **绝不 import 聊天栈**（api.js / db.js / store.js / config.js 都不行）。
+ *      这里只读 localStorage 里的会话（`ephemeral.session.v1`，与聊天端是
+ *      同一个键），需要刷新头像版本时才发一个 `/api/auth/me`；
+ *   2) 任何一步失败都静默降级：拿不到登录态就当未登录，绝不抛错、绝不挡正文。
+ *
+ * 登录态的四个钩子沿用旧站（ui-v28-shell 等回归脚本依赖）：
+ *   [data-auth-entry]     未登录「登录」→ /auth（已登录隐藏）
+ *   [data-primary-entry]  主 CTA：「进入聊天」→ /chat（已登录变「继续聊天」）
+ *   [data-user-chip]      已登录头像 chip；内部 .nav-user__name / .nav-user__initial
+ *   [data-nav-panel]      手机端折叠菜单（hidden 控制）+ [data-nav-toggle]
+ */
+
+import { clearSession, readSession } from './api.js';
+import { currentTheme, toggleTheme } from './theme.js';
+
+const ICON_SUN =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+const ICON_MOON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+
+/* ------------------------------- 主题按钮 ------------------------------- */
+
+function syncThemeButton() {
+  const button = document.querySelector('[data-site-theme-toggle]');
+  if (!button) return;
+  const dark = currentTheme() === 'dark';
+  // 深色时显示太阳（点击去浅色），浅色时显示月亮 —— 与聊天端一致
+  button.innerHTML = dark ? ICON_SUN : ICON_MOON;
+  button.title = dark ? '切换到浅色' : '切换到深色';
+  button.setAttribute('aria-label', button.title);
+}
+
+function initThemeButton() {
+  const button = document.querySelector('[data-site-theme-toggle]');
+  if (!button) return;
+  syncThemeButton();
+  button.addEventListener('click', (event) => {
+    void toggleTheme(event);
+  });
+  // 主题可能被 storage（另一个标签页 / /chat）改变，图标要跟着走
+  window.addEventListener('themechange', syncThemeButton);
+}
+
+/* -------------------------------- 登录态 -------------------------------- */
+
+function initialOf(name) {
+  const text = String(name ?? '').trim();
+  if (!text) return '·';
+  const first = Array.from(text)[0];
+  return /[a-zA-Z]/.test(first) ? first.toUpperCase() : first;
+}
+
+/** 头像：优先接口图，失败退回首字渐变（绝不出现破图） */
+function avatarNode(user) {
+  const id = String(user?.id ?? '');
+  const version = Number(user?.avatar_updated_at) || 0;
+  if (id && version) {
+    const img = document.createElement('img');
+    img.className = 'nav-user__img';
+    img.alt = '';
+    img.decoding = 'async';
+    img.src = `/api/avatars/user/${encodeURIComponent(id)}?v=${encodeURIComponent(String(version))}`;
+    img.addEventListener(
+      'error',
+      () => {
+        const fallback = document.createElement('span');
+        fallback.className = 'nav-user__initial';
+        fallback.textContent = initialOf(user?.username);
+        img.replaceWith(fallback);
+      },
+      { once: true },
+    );
+    return img;
+  }
+  const fallback = document.createElement('span');
+  fallback.className = 'nav-user__initial';
+  fallback.textContent = initialOf(user?.username);
+  return fallback;
+}
+
+function ensureChip() {
+  const cta = document.querySelector('.s-nav__cta');
+  if (!cta) return null;
+  let chip = cta.querySelector('[data-user-chip]');
+  if (chip) return chip;
+  chip = document.createElement('a');
+  chip.className = 'nav-user';
+  chip.dataset.userChip = '';
+  chip.href = '/chat';
+  const primary = cta.querySelector('[data-primary-entry]');
+  cta.insertBefore(chip, primary ?? null);
+  return chip;
+}
+
+/**
+ * 把登录态画到导航上。
+ * @param {{id?: string, username?: string, avatar_updated_at?: number}|null} user
+ */
+export function applyAuthState(user) {
+  const authEntry = document.querySelector('[data-auth-entry]');
+  const primary = document.querySelector('[data-primary-entry]');
+  const cta = document.querySelector('.s-nav__cta');
+  const loggedIn = Boolean(user && user.id);
+
+  if (authEntry) {
+    if (loggedIn) authEntry.setAttribute('hidden', '');
+    else authEntry.removeAttribute('hidden');
+  }
+  if (primary) {
+    primary.textContent = loggedIn ? '继续聊天' : '进入聊天';
+  }
+
+  // 登录后收起导航里文字版「在线聊天」：同一屏不该有两个都跳 /chat 的入口
+  for (const link of document.querySelectorAll(
+    '.s-nav__links a[href="/chat"], [data-nav-panel] a[href="/chat"]',
+  )) {
+    link.hidden = loggedIn;
+  }
+
+  const chip = cta ? ensureChip() : null;
+  if (chip) {
+    if (!loggedIn) {
+      chip.remove();
+    } else {
+      const name = String(user.username ?? '');
+      chip.replaceChildren(avatarNode(user));
+      if (name) {
+        const label = document.createElement('span');
+        label.className = 'nav-user__name';
+        label.textContent = name;
+        chip.append(label);
+      }
+      chip.title = name ? `${name} · 打开在线聊天` : '打开在线聊天';
+      chip.setAttribute('aria-label', chip.title);
+    }
+  }
+
+  // 手机端折叠菜单里那条「登录」也同步，避免两处说法不一致
+  const mobileAuth = document.querySelector('[data-nav-panel] a[data-mobile-auth]');
+  if (mobileAuth) {
+    if (loggedIn) {
+      mobileAuth.textContent = '继续聊天';
+      mobileAuth.setAttribute('href', '/chat');
+    } else {
+      mobileAuth.textContent = '登录';
+      mobileAuth.setAttribute('href', '/auth');
+    }
+  }
+}
+
+/** 先用本地会话画一遍（毫秒级，不阻塞首屏），再用 /api/auth/me 校正 */
+async function syncAuth() {
+  const session = readSession();
+  if (!session) {
+    applyAuthState(null);
+    return;
+  }
+  applyAuthState(session.user ?? null);
+  try {
+    const response = await fetch('/api/auth/me', {
+      credentials: 'omit',
+      headers: { Accept: 'application/json', Authorization: `Bearer ${session.token}` },
+    });
+    if (response.status === 401 || response.status === 403) {
+      // Token 已失效（改密 / 过期 / 账号没了）：按未登录处理，并把死会话清掉
+      clearSession();
+      applyAuthState(null);
+      return;
+    }
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data?.user) applyAuthState(data.user);
+  } catch {
+    // 断网：保留本地判断，不影响阅读
+  }
+}
+
+/* -------------------------------- 折叠菜单 ------------------------------- */
+
+function initMenu() {
+  const toggle = document.querySelector('[data-nav-toggle]');
+  const panel = document.querySelector('[data-nav-panel]');
+  if (!toggle || !panel) return;
+
+  const setOpen = (open) => {
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    // 用 hidden 属性（配合 CSS 的 [hidden]{display:none!important}）而不是内联
+    // display：内联样式会和媒体查询打架，桌面端「永远收起」也会变得难解释。
+    panel.hidden = !open;
+  };
+
+  // 初始状态以 DOM 上的 hidden 为准（HTML 里就是收起状态）
+  setOpen(!panel.hidden);
+
+  toggle.addEventListener('click', () => {
+    setOpen(toggle.getAttribute('aria-expanded') !== 'true');
+  });
+
+  // 点了链接就收起：手机端菜单是覆盖式的，不收起会挡住目标内容
+  panel.addEventListener('click', (event) => {
+    if (event.target instanceof Element && event.target.closest('a')) setOpen(false);
+  });
+
+  // Esc 收起（键盘用户不该被一个遮住半屏的面板困住）
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+      setOpen(false);
+      toggle.focus();
+    }
+  });
+
+  // 回到桌面宽度时收起：否则旋转屏幕后 panel 的 hidden 状态是「开着」的
+  window.addEventListener('resize', () => {
+    if (window.innerWidth >= 960) setOpen(false);
+  });
+}
+
+/* --------------------------------- 粘性 --------------------------------- */
+
+function initSticky() {
+  const nav = document.querySelector('[data-site-nav]');
+  if (!nav) return;
+  let ticking = false;
+  const update = () => {
+    nav.dataset.stuck = window.scrollY > 8 ? 'true' : 'false';
+    ticking = false;
+  };
+  update();
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (ticking) return;
+      ticking = true;
+      window.requestAnimationFrame(update);
+    },
+    { passive: true },
+  );
+}
+
+/* -------------------------------- 启动 ---------------------------------- */
+
+/** 站点点导航启动：年份、主题按钮、折叠菜单、粘性、登录态。只调用一次。 */
+export function initNav() {
+  const year = document.querySelector('[data-year]');
+  if (year) year.textContent = String(new Date().getFullYear());
+
+  initThemeButton();
+  initMenu();
+  initSticky();
+  void syncAuth();
+
+  // 另一个标签页登录 / 退出时（storage 事件只在其它标签页触发）刷新头像
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'ephemeral.session.v1') void syncAuth();
+  });
+
+  // 留给回归脚本的信号：导航已接好事件（module 是 deferred 的，光看到 DOM
+  // 解析到 [data-nav-toggle] 不代表已经能点）
+  document.documentElement.dataset.siteNav = 'ready';
+}

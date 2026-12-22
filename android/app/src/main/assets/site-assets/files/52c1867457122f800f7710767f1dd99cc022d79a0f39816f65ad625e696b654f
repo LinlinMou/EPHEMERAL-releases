@@ -1,0 +1,399 @@
+/**
+ * 我的戳一戳设置（v75.3）：前缀 ≤5 码点 / 后缀 ≤20 码点 + 实时预览。
+ *
+ * 展示模板（与服务端 `src/pokes/service.ts#composePokeText` 一致）：
+ *
+ *     [发起者] [被戳方配置的前缀] [被戳方][的][被戳方配置的后缀]
+ *
+ *   · 前缀是**动作**，由被戳方配置，缺省「戳了戳」（可以填「拍了拍」「踢了踢」）；
+ *   · 后缀是**被戳方的文案**，接在目标名字后面，所以模板强制补一个「的」；
+ *     后缀留空时连「的」一起不出现（「张三 戳了戳 你」，不是「张三 戳了戳 你的」）；
+ *   · 用户自己以「的」开头时不再重复（见 poke-text.js 的 sanitizePokeSuffix）。
+ *   · 预览按**别人的视角**显示「张三 戳了戳 你」/「张三 戳了戳 这个 Bot」，
+ *     不再显示「你 戳了戳 对方」——设置的是**别人戳你时**看到的文案。
+ *
+ * 谁保存到哪：
+ *   · 用户 scope → `PATCH /api/friends/settings`，字段 `poke_prefix` / `poke_text`
+ *     （服务端 `UserSetting`，换设备后仍在）；
+ *   · Bot scope → `PATCH /api/bots/:id/settings`，同样的两个字段，仅 Bot 主人可写。
+ *
+ * v75.3：Bot 的 `poke_prefix` 已经进 `api.updateBotSettings` 白名单，用户/Bot 两条
+ * 保存路径都走统一的 api 封装，不再各写一份 fetch。
+ *
+ * 约定：**所有用户可见文本都走 textContent**（本模块不出现 innerHTML）。
+ */
+
+import { ApiError, api, getToken, humanError } from '../api.js';
+import { el } from '../dom.js';
+import { toast } from '../toast.js';
+import {
+  DEFAULT_POKE_PREFIX,
+  POKE_PREFIX_MAX,
+  POKE_SUFFIX_MAX,
+  composePokePreview,
+  sanitizePokePrefix,
+  sanitizePokeSuffix,
+} from '../poke-text.js';
+
+/* ------------------------------- 样式自注入 ------------------------------- */
+
+/**
+ * poke.css 只服务戳一戳相关 UI，按需加载即可（与 red-packet.js / space.js 同款做法）。
+ * 如果 index.html 已经挂了同一个文件，这里不会再插第二个。
+ */
+let styleReady = false;
+function ensurePokeStyle() {
+  if (styleReady) return;
+  styleReady = true;
+  try {
+    if (document.querySelector('link[href$="/poke.css"], link[href*="/poke.css?"]')) return;
+    document.head.append(
+      el('link', { rel: 'stylesheet', href: '/assets/css/poke.css', 'data-poke-style': 'true' }),
+    );
+  } catch {
+    /* 极端环境（无 head）下静默降级：功能仍然可用，只是没有专属配色 */
+  }
+}
+
+/* --------------------------------- 工具 --------------------------------- */
+
+function settingsOf(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  return raw.settings && typeof raw.settings === 'object' ? raw.settings : raw;
+}
+
+function toText(value) {
+  return typeof value === 'string' ? value : '';
+}
+
+/* ------------------------------- 卡片构建 ------------------------------- */
+
+/**
+ * 卡片本体（内部用；导出的是 `createPokeSettingsCard` 的 `element`）。
+ *
+ * @param {{ scope?: 'user'|'bot', botId?: string|null,
+ *           onSaved?: (values: { prefix: string, suffix: string, scope: string, botId: string|null }) => void,
+ *           onChange?: (values: object) => void }} options
+ */
+function buildPokeCard({ scope = 'user', botId = null, onSaved = null, onChange = null } = {}) {
+  ensurePokeStyle();
+
+  const isBot = scope === 'bot';
+  const scopeId = isBot ? String(botId ?? '') : '';
+  /** 预览必须是「别人戳你/Bot」的视角，而不是「你戳别人」 */
+  const previewActor = '张三';
+  const previewTarget = isBot ? '这个 Bot' : '你';
+
+  const prefixInput = el('input', {
+    class: 'input poke-card__input',
+    type: 'text',
+    placeholder: DEFAULT_POKE_PREFIX,
+    'aria-label': `戳一戳的前缀（动作，最多 ${POKE_PREFIX_MAX} 个字）`,
+    autocomplete: 'off',
+    spellcheck: false,
+    // 不用 maxlength：它按 UTF-16 单元算，emoji 会被腰斩（见 sanitizePokePrefix）
+    inputmode: 'text',
+  });
+
+  const suffixInput = el('input', {
+    class: 'input poke-card__input',
+    type: 'text',
+    placeholder: '例如：脑门（可选）',
+    'aria-label': `被戳时的后缀（最多 ${POKE_SUFFIX_MAX} 个字）`,
+    autocomplete: 'off',
+    spellcheck: false,
+    inputmode: 'text',
+  });
+
+  const prefixCount = el('span', { class: 'poke-card__count', text: `0/${POKE_PREFIX_MAX}` });
+  const suffixCount = el('span', { class: 'poke-card__count', text: `0/${POKE_SUFFIX_MAX}` });
+  const sentence = el('span', { class: 'poke-card__sentence' });
+  const preview = el(
+    'p',
+    { class: 'poke-card__preview' },
+    el('span', {
+      class: 'poke-card__preview-label',
+      text: isBot ? '他人戳此 Bot 时' : '他人戳你时',
+    }),
+    sentence,
+  );
+  const legacyHint = el('span', { class: 'poke-card__hint', text: '' });
+  const status = el('span', { class: 'poke-card__status', role: 'status', 'aria-live': 'polite' });
+
+  const saveBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--primary poke-card__save',
+      onClick: () => {
+        void save().catch(() => {});
+      },
+    },
+    '保存',
+  );
+
+  const resetPrefix = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm poke-card__reset',
+      title: `恢复默认「${DEFAULT_POKE_PREFIX}」`,
+      onClick: () => {
+        prefixInput.value = '';
+        refresh();
+        prefixInput.focus?.();
+      },
+    },
+    '恢复默认',
+  );
+
+  const actions = el('div', { class: 'poke-card__actions' }, saveBtn);
+
+  const element = el(
+    'div',
+    { class: 'poke-card', dataset: { scope: isBot ? 'bot' : 'user', botId: scopeId || undefined } },
+    el(
+      'div',
+      { class: 'poke-card__field' },
+      el(
+        'div',
+        { class: 'poke-card__label-row' },
+        el('span', { class: 'poke-card__label', text: '动作前缀' }),
+        prefixCount,
+      ),
+      el('div', { class: 'poke-card__input-row' }, prefixInput, resetPrefix),
+    ),
+    el(
+      'div',
+      { class: 'poke-card__field' },
+      el(
+        'div',
+        { class: 'poke-card__label-row' },
+        el('span', { class: 'poke-card__label', text: '显示后缀' }),
+        suffixCount,
+      ),
+      suffixInput,
+    ),
+    el('p', {
+      class: 'poke-card__description',
+      text: `动作前缀最多 ${POKE_PREFIX_MAX} 个字，留空时使用「${DEFAULT_POKE_PREFIX}」。后缀最多 ${POKE_SUFFIX_MAX} 个字，显示在名称之后；留空时不显示「的」。`,
+    }),
+    preview,
+    legacyHint,
+    actions,
+    status,
+  );
+
+  /* ------------------------------- 实时预览 ------------------------------- */
+
+  function values() {
+    return {
+      prefix: sanitizePokePrefix(prefixInput.value),
+      suffix: sanitizePokeSuffix(suffixInput.value),
+      scope: isBot ? 'bot' : 'user',
+      botId: isBot ? scopeId : null,
+    };
+  }
+
+  function refresh() {
+    const { prefix, suffix } = values();
+
+    // 超长就地截断（按码点），并把截断后的值写回输入框 —— 用户能直观看到「只吃 5 个字」
+    if (Array.from(prefixInput.value).length > POKE_PREFIX_MAX || sanitizePokePrefix(prefixInput.value) !== prefixInput.value.trim()) {
+      const caret = prefixInput.selectionStart ?? prefixInput.value.length;
+      prefixInput.value = prefix;
+      try {
+        prefixInput.setSelectionRange(Math.min(caret, prefix.length), Math.min(caret, prefix.length));
+      } catch {
+        /* ignore */
+      }
+    }
+    if (Array.from(suffixInput.value).length > POKE_SUFFIX_MAX || sanitizePokeSuffix(suffixInput.value) !== suffixInput.value.trim()) {
+      const caret = suffixInput.selectionStart ?? suffixInput.value.length;
+      suffixInput.value = suffix;
+      try {
+        suffixInput.setSelectionRange(Math.min(caret, suffix.length), Math.min(caret, suffix.length));
+      } catch {
+        /* ignore */
+      }
+    }
+
+    prefixCount.textContent = `${Array.from(prefix).length}/${POKE_PREFIX_MAX}`;
+    suffixCount.textContent = `${Array.from(suffix).length}/${POKE_SUFFIX_MAX}`;
+    prefixCount.dataset.full = Array.from(prefix).length >= POKE_PREFIX_MAX ? 'true' : 'false';
+    suffixCount.dataset.full = Array.from(suffix).length >= POKE_SUFFIX_MAX ? 'true' : 'false';
+
+    // 纯文本：预览里不渲染任何用户内容成 HTML
+    sentence.textContent = composePokePreview(prefix, suffix, {
+      actor: previewActor,
+      target: previewTarget,
+    });
+    sentence.dataset.suffix = suffix ? 'true' : 'false';
+
+    // v27 的旧短语（「拍了拍你并递上咖啡」）在新模板下会读成「你的拍了拍…」，提醒重填
+    legacyHint.textContent = /^(拍了拍|戳了戳|戳了)/.test(suffix)
+      ? '后缀将显示在名称之后；以动作词开头可能造成语义重复，建议调整。'
+      : '';
+  }
+
+  prefixInput.addEventListener('input', refresh);
+  suffixInput.addEventListener('input', refresh);
+
+  /* -------------------------------- 存取 -------------------------------- */
+
+  function setValues(next) {
+    if (!next || typeof next !== 'object') return;
+    prefixInput.value = sanitizePokePrefix(next.prefix ?? next.poke_prefix ?? next.pokePrefix ?? '');
+    suffixInput.value = sanitizePokeSuffix(next.suffix ?? next.poke_text ?? next.pokeText ?? '');
+    refresh();
+  }
+
+  function setBusy(busy) {
+    saveBtn.disabled = busy;
+    saveBtn.classList.toggle('is-busy', busy);
+    prefixInput.disabled = busy;
+    suffixInput.disabled = busy;
+    resetPrefix.disabled = busy;
+  }
+
+  async function load() {
+    const token = getToken();
+    if (!token) {
+      status.textContent = '登录已过期，请重新登录';
+      status.dataset.tone = 'danger';
+      return false;
+    }
+    if (isBot && !scopeId) {
+      status.textContent = '缺少 Bot ID';
+      status.dataset.tone = 'danger';
+      return false;
+    }
+    status.dataset.tone = 'muted';
+    status.textContent = '正在读取…';
+    try {
+      const raw = isBot ? await api.botSettings(token, scopeId) : await api.friendSettings(token);
+      const settings = settingsOf(raw);
+      prefixInput.value = sanitizePokePrefix(settings.poke_prefix ?? settings.pokePrefix ?? '');
+      suffixInput.value = sanitizePokeSuffix(settings.poke_text ?? settings.pokeText ?? '');
+      refresh();
+      status.textContent = '';
+      return true;
+    } catch (err) {
+      status.textContent = humanError(err);
+      status.dataset.tone = 'danger';
+      return false;
+    }
+  }
+
+  /**
+   * 保存。
+   * @param {{ quiet?: boolean }} [options] quiet = 由调用方（对话框）负责展示错误，这里只抛
+   * @returns {Promise<{ prefix: string, suffix: string }>}
+   */
+  async function save({ quiet = false } = {}) {
+    const token = getToken();
+    if (!token) {
+      const err = new ApiError({ code: 'unauthorized', message: '登录已过期，请重新登录' });
+      if (!quiet) toast(err.message, { tone: 'danger', title: '保存失败' });
+      throw err;
+    }
+    if (isBot && !scopeId) {
+      const err = new Error('缺少 Bot ID，无法保存');
+      if (!quiet) toast(err.message, { tone: 'danger', title: '保存失败' });
+      throw err;
+    }
+
+    const { prefix, suffix } = values();
+    setBusy(true);
+    status.dataset.tone = 'muted';
+    status.textContent = '正在保存…';
+
+    try {
+      let savedRaw;
+      if (isBot) {
+        savedRaw = await api.updateBotSettings(token, scopeId, {
+          pokePrefix: prefix || null,
+          pokeText: suffix || null,
+        });
+      } else {
+        savedRaw = await patchUserPokeSettings(token, { prefix, suffix });
+      }
+
+      const saved = settingsOf(savedRaw);
+      // 服务端回包是权威值（可能做了 trim/清空），回填一次，避免「输入框和库里不一致」
+      if (saved.poke_prefix !== undefined || saved.pokePrefix !== undefined) {
+        prefixInput.value = sanitizePokePrefix(saved.poke_prefix ?? saved.pokePrefix ?? '');
+      }
+      if (saved.poke_text !== undefined || saved.pokeText !== undefined) {
+        suffixInput.value = sanitizePokeSuffix(saved.poke_text ?? saved.pokeText ?? '');
+      }
+      refresh();
+
+      status.dataset.tone = 'ok';
+      status.textContent = '已保存';
+      const payload = { prefix, suffix, scope: isBot ? 'bot' : 'user', botId: isBot ? scopeId : null };
+      onSaved?.(payload);
+      onChange?.(payload);
+      if (!quiet) toast('戳一戳文案已保存', { tone: 'ok' });
+      return payload;
+    } catch (err) {
+      const message = humanError(err);
+      status.dataset.tone = 'danger';
+      status.textContent = message;
+      if (!quiet) toast(message, { tone: 'danger', title: '保存失败' });
+      throw err instanceof Error ? err : new Error(message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function setShowActions(show) {
+    actions.hidden = !show;
+  }
+
+  refresh();
+
+  return { element, values, setValues, refresh, load, save, setBusy, setShowActions };
+}
+
+/**
+ * 用户 scope 的保存。
+ *
+ * 走 `api.updateFriendSettings`（它把 body 原样透传）。老服务端还不认 `poke_prefix`
+ * 时会 400（`details.field = 'poke_prefix'`）—— 这种情况下退回「只存后缀」，
+ * 并明确告诉用户前缀没存上，而不是把整次保存判失败。
+ */
+async function patchUserPokeSettings(token, { prefix, suffix }) {
+  const body = { poke_text: suffix || null, poke_prefix: prefix || null };
+  try {
+    return await api.updateFriendSettings(token, body);
+  } catch (err) {
+    const unknownPrefix =
+      err instanceof ApiError &&
+      (err.status === 400 || err.status === 422) &&
+      String(err.field || err.details?.field || '') === 'poke_prefix';
+    if (!unknownPrefix) throw err;
+    toast('当前服务端不支持自定义前缀，仅保存后缀', { tone: 'warn', title: '前缀未保存' });
+    return api.updateFriendSettings(token, { poke_text: suffix || null });
+  }
+}
+
+/**
+ * 设置卡片：可直接嵌进设置页（F2/F3 的会话设置 / 账号设置）。
+ *
+ * @param {{
+ *   scope?: 'user'|'bot',
+ *   botId?: string|null,
+ *   onSaved?: (values: { prefix: string, suffix: string, scope: string, botId: string|null }) => void,
+ *   onChange?: (values: object) => void,
+ * }} [options]
+ *   scope   'user' = 我自己的戳一戳设置；'bot' = 我名下的某个 Bot（仅主人可写）
+ *   botId   scope='bot' 时必填
+ *   onSaved 保存成功后的回调（用于让外层刷新）
+ * @returns {HTMLElement} 卡片 DOM（挂载后自动读取一次当前值）
+ */
+export function createPokeSettingsCard({ scope = 'user', botId = null, onSaved = null, onChange = null } = {}) {
+  const card = buildPokeCard({ scope, botId, onSaved, onChange });
+  void card.load();
+  return card.element;
+}

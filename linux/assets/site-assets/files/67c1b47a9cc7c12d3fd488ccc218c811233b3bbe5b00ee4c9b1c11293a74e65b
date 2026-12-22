@@ -1,0 +1,101 @@
+/**
+ * 戳一戳展示文案（v27）：`[发起者] [前缀] [目标][的][后缀]`
+ *
+ * 正常路径**不用这里**：服务端在 `poke` 帧里给了按「本机视角」拼好的 `summary`
+ * （自己那一槽是「你」），前端直接用。这个模块只做兜底——帧里没有 `summary`
+ * （老服务端、或字段被裁掉）时按同一套规则重算一遍。
+ *
+ * 规则必须与 `src/pokes/service.ts` 的 `composePokeText()` 逐字一致：
+ *   - 前缀来自被戳方配置的 `target_prefix`；为空 → 默认「戳了戳」；
+ *   - 后缀来自被戳方配置的 `target_text`；为空 → 连「的」一起省略；非空 → 强制补「的」，
+ *     但用户自己已经写了「的」开头就不重复；
+ *   - 名字槽位命中自己 → 「你」；
+ *   - 两个槽位都剥掉控制字符与能改变阅读顺序的不可见字符。
+ *   - 发起者的临时文案（旧 `frame.text`）一律忽略。
+ *
+ * 单独成模块的原因：`actions.js` 只做调度，这条规则要能被单独断言
+ * （`scripts/ui-poke.mjs` 直接 `import('/assets/js/poke-text.js')` 跑用例表）。
+ */
+
+export const DEFAULT_POKE_PREFIX = '戳了戳';
+
+// 与 src/pokes/service.ts 的 INVISIBLE_RE 同值；不动 ZWJ/ZWNJ（emoji 组合与波斯文要用）
+// eslint-disable-next-line no-control-regex
+const INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** 展示前的纯文本兜底：去掉控制字符/方向符并 trim */
+export function plainPokeText(value) {
+  return String(value ?? '')
+    .replace(INVISIBLE_RE, '')
+    .trim();
+}
+
+/** 拼一句：`actor prefix target[的][suffix]` */
+export function composePokeText(actor, target, prefix, suffix) {
+  const body = `${actor} ${plainPokeText(prefix) || DEFAULT_POKE_PREFIX} ${target}`;
+  const tail = plainPokeText(suffix);
+  if (!tail) return body;
+  return tail.startsWith('的') ? `${body}${tail}` : `${body}的${tail}`;
+}
+
+/** 按「本机视角」拼：from/target 命中自己时显示「你」 */
+export function pokeSummary(frame, selfId) {
+  const fromId = String(frame?.from ?? '');
+  const targetId = String(frame?.target_id ?? '');
+  const actor = selfId && fromId === selfId ? '你' : String(frame?.from_name ?? '') || '有人';
+  const target =
+    selfId && targetId === selfId ? '你' : String(frame?.target_name ?? '') || '对方';
+  return composePokeText(actor, target, frame?.target_prefix, frame?.target_text);
+}
+
+/** 优先用服务端拼好的 summary；没有才兜底 */
+export function pokeSummaryFromFrame(frame, selfId) {
+  if (typeof frame?.summary === 'string' && frame.summary) return frame.summary;
+  return pokeSummary(frame, selfId);
+}
+
+/* ------------------------- 自定义文案（v75，设置面板共用） ------------------------- */
+
+/** 前缀（动作）上限：与 src/pokes/service.ts 的 POKE_PREFIX_MAX_CHARS 同值 */
+export const POKE_PREFIX_MAX = 5;
+/** 后缀（被戳文案）上限：与 UserSetting / BotSetting 的 poke_text 校验同值 */
+export const POKE_SUFFIX_MAX = 20;
+
+/**
+ * 按**码点**截断。
+ * 不能用 `maxlength`：它按 UTF-16 单元算，一个 emoji 占 2，用户会「只能输一半」。
+ */
+export function clampPokeCodepoints(value, max) {
+  return Array.from(String(value ?? '')).slice(0, Math.max(0, max)).join('');
+}
+
+/** 前缀输入：去控制字符 + trim + ≤5 码点；空串表示用默认「戳了戳」 */
+export function sanitizePokePrefix(value) {
+  return clampPokeCodepoints(plainPokeText(value), POKE_PREFIX_MAX);
+}
+
+/**
+ * 后缀输入：去控制字符 + trim + ≤20 码点。
+ *
+ * 额外的「的的」防线：模板会强制补一个「的」，用户自己再以「的」开头时不再重复；
+ * 但如果用户手输「的的脑门」，拼出来就成了「你的的脑门」。这里把**开头连续的「的」**
+ * 收敛成一个（只动开头，正文里的「的」一个字都不碰）。
+ */
+export function sanitizePokeSuffix(value) {
+  const text = clampPokeCodepoints(plainPokeText(value), POKE_SUFFIX_MAX);
+  return text.replace(/^的+/, '的');
+}
+
+/**
+ * 设置面板的实时预览：按「我 / 对方」两个视角角色拼一遍，
+ * 规则与服务端 `composePokeText()` 完全一致（`的` 只在后缀非空时出现）。
+ *
+ * 最后一步是**展示层兜底**：万一发起者昵称本身以「的」结尾，拼出来会出现「的的」，
+ * 预览里收敛掉（真正的展示文案由服务端拼，见 pokes/service.ts）。
+ */
+export function composePokePreview(prefix, suffix, { actor = '你', target = '对方' } = {}) {
+  return composePokeText(actor, target, sanitizePokePrefix(prefix), sanitizePokeSuffix(suffix)).replace(
+    /的的/g,
+    '的',
+  );
+}

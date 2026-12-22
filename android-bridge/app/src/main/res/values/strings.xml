@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">栖鸟桥</string>
+    <string name="title">栖鸟桥</string>
+    <string name="subtitle">OneBot 转接 · 前台常驻</string>
+
+    <string name="status_title">状态</string>
+    <string name="label_device">设备</string>
+    <string name="label_mode">方向</string>
+    <string name="label_platform">平台腿</string>
+    <string name="label_peer">对端腿</string>
+    <string name="unpaired">未配对</string>
+
+    <!-- v1.1 方向 -->
+    <string name="direction_title">方向</string>
+    <string name="mode_reverse">反向</string>
+    <string name="mode_forward">正向</string>
+    <string name="direction_hint">反向：本机连接 AstrBot 的反向 WS 服务端【例如：AstrBot】；正向：本机监听端口，等 MaiBot 这类客户端连入【例如：MaiBot】。切换方向或修改设置后，若正在运行会自动重建对端腿。</string>
+    <string name="peer_url_hint">上游地址（反向）</string>
+    <string name="peer_url_helper">例如 ws://127.0.0.1:8780/ws；手机连电脑时改成电脑内网 IP</string>
+    <string name="peer_url_save">保存上游地址</string>
+    <string name="listen_host_hint">监听地址（正向）</string>
+    <string name="listen_host_helper">默认 127.0.0.1；填 0.0.0.0 或 all 允许局域网连入；也可填本机网卡 IPv4</string>
+    <string name="listen_port_hint">监听端口（正向）</string>
+    <string name="listen_port_helper">对端（MaiBot）用 本机 IP:端口 连进来；默认 8781</string>
+    <string name="peer_token_hint">对端 Token（可选）</string>
+    <string name="peer_token_helper">监听 0.0.0.0 时必填；对端用 Authorization: Bearer 或 ?access_token= 携带</string>
+    <string name="listen_save">保存监听设置</string>
+
+    <!-- v1.4.1 快速配置（对端腿的字段化输入；不新增存储） -->
+    <string name="manual_editor_quick">快速配置</string>
+    <string name="manual_editor_detail">详细配置</string>
+    <string name="manual_quick_host_hint">对端监听 IP 或域名</string>
+    <string name="manual_quick_host_helper">例如 192.168.1.10 或 astrbot.example.com（不要带 ws:// 前缀）</string>
+    <string name="manual_quick_port_hint">端口</string>
+    <string name="manual_quick_port_helper">1–65535；反向默认 8780，正向默认 8781</string>
+    <string name="manual_quick_scheme_ws">ws</string>
+    <string name="manual_quick_scheme_wss">wss</string>
+    <string name="manual_quick_peer_token_hint">Token（对端要求时填，可选）</string>
+    <string name="manual_quick_listen_host_hint">本机监听 IP</string>
+    <string name="manual_quick_listen_host_helper">默认 127.0.0.1；0.0.0.0/all 监听所有网卡；也可填本机网卡 IPv4（例如 192.168.1.5）</string>
+    <string name="manual_quick_listen_token_hint">桥 Token（可选，对端连入时校验）</string>
+
+    <!-- v1.4.0 直连模式（manual，契约 docs/handoff/v89-bridge-direct.md §2） -->
+    <string name="manual_title">直连模式</string>
+    <string name="manual_switch">启用</string>
+    <string name="manual_hint">绕过配对，直接按手填地址连接两条腿。Token 只保存不回显，留空表示不修改。</string>
+    <string name="manual_platform_label">平台腿（本机拨出去）</string>
+    <string name="manual_platform_url_hint">平台地址（ws:// 或 wss://）</string>
+    <string name="manual_platform_url_helper">例如 wss://qiniao.us.ci/onebot/v11/ws/20260926</string>
+    <string name="manual_platform_token_hint">平台 Token（可选）</string>
+    <string name="manual_peer_label">对端腿（反向拨出去；正向由对端连入）</string>
+    <string name="manual_peer_url_hint">对端地址（ws:// 或 wss://）</string>
+    <string name="manual_peer_url_helper">例如 ws://127.0.0.1:8780/ws；正向时不需要</string>
+    <string name="manual_peer_token_hint">对端 Token（可选）</string>
+    <string name="manual_self_id_hint">X-Self-ID（可选）</string>
+    <string name="manual_platform_self_id_helper">留空回退配对 Bot ID；都没有则不发送该头</string>
+    <string name="manual_peer_self_id_helper">留空回退平台 selfId → 配对 Bot ID → 不发送</string>
+    <string name="manual_apply">应用并连接</string>
+    <string name="manual_clear">清除</string>
+    <string name="manual_device">直连模式</string>
+
+    <!-- v1.4.2 接入向导（契约 docs/handoff/v89-bridge-direct.md §8.3） -->
+    <string name="wizard_title">接入向导</string>
+    <string name="wizard_tab_astrbot">AstrBot</string>
+    <string name="wizard_tab_maibot">MaiBot</string>
+    <string name="wizard_copy">复制</string>
+    <string name="wizard_label_connect">将连接</string>
+    <string name="wizard_label_listen">对端请连</string>
+    <string name="wizard_target_empty">（先在上面填对端地址）</string>
+    <string name="wizard_listen_empty">（先在上面填监听 IP 与端口）</string>
+    <string name="wizard_astrbot_steps">① 在 AstrBot 控制台启用 aiocqhttp 适配器，并让它以「反向 WS 服务端」监听；一个实例（一个端口）只接一个客户端。\n② 把它的监听端口填到上面的快速配置：对端监听 IP 填 AstrBot 所在机器（同机填 127.0.0.1）。\n③ AstrBot 设了 access token 就填进 token：本桥会自动带 Authorization 与 X-Self-ID，不用手写请求头。</string>
+    <string name="wizard_maibot_steps">① 先把方向切成「对端连本机」，本机就会监听一个端口。\n② 在 MaiBot 的 OneBot v11 客户端里填下面的地址；跨机器时把 IP 换成本机局域网地址。\n③ 本桥设了 token 时，MaiBot 侧要带 Authorization: Bearer &lt;token&gt;；对外暴露时记得放行防火墙端口。</string>
+    <string name="wizard_astrbot_token_default">token：未设置</string>
+    <string name="wizard_maibot_token_default">token：未设置</string>
+    <string name="wizard_self_id_default">X-Self-ID：留空回退配对 Bot ID</string>
+
+    <string name="pair_title">配对</string>
+    <string name="pair_base_hint">平台地址</string>
+    <string name="pair_code_hint">配对码 XXXX-XXXX-XXXX</string>
+    <string name="pair_helper">在桥页面点「生成配对码」，只显示一次（180 秒内有效）</string>
+    <string name="pair_action">配对</string>
+    <string name="pair_deeplink_hint">也可以从手机浏览器打开桥页面的「在本机打开桥客户端」，会自动填入配对码与平台地址。</string>
+
+    <string name="action_start">开始</string>
+    <string name="action_stop">停止</string>
+    <string name="action_repair">重新配对</string>
+    <string name="action_battery">电池优化白名单</string>
+
+    <string name="logs_title">日志</string>
+    <string name="logs_empty">暂无日志</string>
+
+    <string name="notif_channel_name">中继状态</string>
+    <string name="notif_channel_desc">栖鸟桥常驻通知（两条链路状态）</string>
+    <string name="notif_title">栖鸟桥运行中</string>
+    <string name="notif_action_stop">停止</string>
+    <string name="notif_action_open">打开</string>
+
+    <string name="battery_title">保持后台运行</string>
+    <string name="battery_message">Android 会休眠后台应用。把栖鸟桥加入电池优化白名单可以显著减少断连；不加入也能用，只是部分 ROM 会在息屏后掐断连接。</string>
+    <string name="battery_go">去设置</string>
+    <string name="battery_later">以后再说</string>
+
+    <string name="repair_title">重新配对</string>
+    <string name="repair_message">将通知服务端删除本设备的配对记录，并清除本机凭据、停止中继。之后需要重新生成配对码。若服务端暂时不可达，本地仍会解除，但桥页面的设备列表可能仍显示这台设备（可稍后在桥页面撤销）。</string>
+    <string name="repair_confirm">清除配对</string>
+    <string name="cancel">取消</string>
+
+    <!-- v1.3.0 站点自动更新（契约 docs/handoff/v76-client-update.md §3） -->
+    <string name="update_title">发现新版本</string>
+    <string name="update_body_versions">当前版本 %1$s → 新版本 %2$s</string>
+    <string name="update_body_size">安装包大小：%1$s</string>
+    <string name="update_body_note">更新说明：%1$s</string>
+    <string name="update_go">更新</string>
+    <string name="update_skip">跳过本次更新</string>
+    <string name="update_retry">重试</string>
+    <string name="update_download_title">正在下载栖鸟桥更新</string>
+    <string name="update_download_desc">栖鸟桥 %1$s 安装包</string>
+    <string name="update_downloading">已开始下载新版本，完成后会提示安装</string>
+    <string name="update_failed_title">更新未完成</string>
+    <string name="update_download_failed">下载失败，请检查网络后重试</string>
+    <string name="update_verify_failed">安装包校验失败（大小或 SHA-256 不一致），已删除，请稍后重试</string>
+    <string name="update_install_failed">无法启动安装程序，请稍后重试</string>
+    <string name="update_permission_need">请允许「安装未知应用」，返回后会自动继续安装</string>
+    <string name="update_permission_denied">未开启「安装未知应用」权限，稍后可在系统设置中开启再更新</string>
+</resources>

@@ -1,0 +1,188 @@
+/* =============================================================================
+   站点 SPA — 动效层
+   -----------------------------------------------------------------------------
+   原则（与聊天端 motion.css 一致）：
+     - 只动 transform / opacity / filter（合成层友好），不动 width/height；
+     - 进入用 ease-out + 轻微位移，克制、不抢内容；
+     - 主题切换的圆形揭示由 theme.js 用 WAAPI 写在 ::view-transition-new(root)，
+       这里只负责「关掉 View Transition 默认的整页交叉淡入」；
+     - 路由切换用 View Transitions 的默认交叉淡入；不支持时退化为
+       .site-main--enter 的 CSS 动画；
+     - prefers-reduced-motion 下全部关闭，只保留即时状态变化。
+   ========================================================================== */
+
+/* ------------------------------ 滚动渐入 -------------------------------- */
+
+.reveal {
+  opacity: 0;
+  transform: translateY(14px);
+  transition:
+    opacity var(--dur-4) var(--ease-out),
+    transform var(--dur-4) var(--ease-out);
+  will-change: opacity, transform;
+}
+
+.reveal.is-in {
+  opacity: 1;
+  transform: none;
+}
+
+/**
+ * 没有 JS 时不能把正文锁在 opacity:0。
+ *
+ * `@media (scripting: none)` 是浏览器自己给的信号（不依赖任何脚本先跑起来），
+ * 比「先加 no-js 类再删」可靠 —— 后者在模块脚本 deferred 执行前会先白闪一帧。
+ */
+@media (scripting: none) {
+  .reveal {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ------------------------------- 路由切换 -------------------------------- */
+
+@keyframes site-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 不支持 View Transitions 时的降级：router.js 给 main 加 320ms 的 class */
+.site-main--enter .view {
+  animation: site-view-in var(--dur-3) var(--ease-out) both;
+}
+
+/**
+ * View Transitions：
+ *   - 路由切换走浏览器默认的交叉淡入（只调时长/缓动，保持轻量）；
+ *   - 主题切换时 theme.js 会给 <html> 加 data-theme-reveal，这里把默认动画
+ *     关掉，只留下它自己注入的圆形 clip-path 揭示。
+ */
+::view-transition-old(root) {
+  animation-duration: 180ms;
+  animation-timing-function: var(--ease-out);
+}
+
+::view-transition-new(root) {
+  animation-duration: 260ms;
+  animation-timing-function: var(--ease-out);
+}
+
+:root[data-theme-reveal="true"]::view-transition-old(root),
+:root[data-theme-reveal="true"]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+/* ------------------------- 主题切换的降级颜色过渡 ------------------------- */
+
+html[data-theme-fallback="true"] body,
+html[data-theme-fallback="true"] .s-nav,
+html[data-theme-fallback="true"] .s-nav__panel,
+html[data-theme-fallback="true"] .s-foot,
+html[data-theme-fallback="true"] .card,
+html[data-theme-fallback="true"] .s-stat,
+html[data-theme-fallback="true"] .metric,
+html[data-theme-fallback="true"] .entry,
+html[data-theme-fallback="true"] .faq__item,
+html[data-theme-fallback="true"] .legal__list > li,
+html[data-theme-fallback="true"] .download-band,
+html[data-theme-fallback="true"] .hero__facts li,
+html[data-theme-fallback="true"] .pill,
+html[data-theme-fallback="true"] .preview__window,
+html[data-theme-fallback="true"] .page-head,
+html[data-theme-fallback="true"] .s-stats {
+  transition:
+    background-color 380ms var(--ease-out),
+    color 380ms var(--ease-out),
+    border-color 380ms var(--ease-out);
+}
+
+/* ------------------------------ 统计脉动 -------------------------------- */
+
+@keyframes site-live-pulse {
+  0% {
+    opacity: 0.5;
+    transform: scale(0.7);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(2.1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.1);
+  }
+}
+
+.s-live-dot[data-state="live"]::after {
+  animation: site-live-pulse 2.2s var(--ease-out) infinite;
+}
+
+/* --------------------------- 预览里的「正在输入」 -------------------------- */
+
+@keyframes site-typing {
+  0%,
+  60%,
+  100% {
+    opacity: 0.28;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+.preview__typing i {
+  animation: site-typing 1.2s infinite ease-in-out;
+}
+
+.preview__typing i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.preview__typing i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+/* --------------------------- 尊重「减少动态效果」 -------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .reveal {
+    opacity: 1;
+    transform: none;
+  }
+
+  .btn:hover,
+  .card:hover,
+  .entry:hover {
+    transform: none;
+  }
+
+  .s-live-dot[data-state="live"]::after {
+    animation: none;
+    opacity: 0.25;
+  }
+
+  /* 没有动画时，圆形揭示的「新快照」必须可交互（否则整页会被冻结） */
+  :root[data-theme-reveal="true"]::view-transition-old(root),
+  :root[data-theme-reveal="true"]::view-transition-new(root) {
+    animation: none;
+  }
+}

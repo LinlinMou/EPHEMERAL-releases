@@ -1,0 +1,1588 @@
+/**
+ * 本地存储层（IndexedDB）。
+ *
+ * 这是本项目**唯一**的聊天历史来源：服务端没有历史查询接口，只在收件人离线时加密暂存
+ * 待收消息最多 7 天（ACK 后只记确认时间，保留到到期以便换设备补收）。因此这里有两条约束：
+ *   1) 收到消息必须先成功写入本地，再发 message.ack —— 否则「已收到」的状态会失真；
+ *   2) 自己的消息先写本地 + outbox，再走网络，断线重连后由 outbox 补发。
+ *
+ * 对象仓库：
+ *   peers     会话（会话键 ck、对方 id、昵称、最后一条预览、未读数）
+ *   messages  消息（id 为服务端 id 或本地 local:<clientMsgId>）
+ *   outbox    待发送队列（keyPath = clientMsgId，天然幂等）
+ *   kv        杂项键值（自己上次的状态等）
+ *   mediaMeta 媒体缓存索引（v2：图片/语音/文件落到本机后的元数据，不含字节）
+ *   mediaBlobs 媒体缓存字节（v2：id -> Blob，与 mediaMeta 同键）
+ *
+ * ── 会话键（v3，见 conversation.js）────────────────────────────────────────
+ * 群号与 UID 是两个独立号池、允许重号，所以**存储键不能是裸号码**：
+ *   peers 的主键是 `ck`：群 = `group:<群号>`，人/Bot = 裸 UID。
+ *   messages / outbox / mediaMeta 里的 `peerId` 存的也是 ck（字段名沿用历史名字）。
+ * v3 升级时把老库搬过来：peers 按 kind 补 ck，messages 里属于群的 peerId 加前缀。
+ * 旧的 `peers` 仓库搬迁完不再读写（没有删它：在 versionchange 事务里删掉正在游标的
+ * 仓库会 abort 整个升级，为几百行小数据冒这个风险不值得）。
+ *
+ * 为什么媒体缓存拆成两张表：设置页要按会话列大小、算总量，这些只需要索引；
+ * 如果把 Blob 和元数据放同一行，`getAll()` 一次就会把几十 MB 的二进制全读进内存。
+ * 拆开之后「统计」只扫小表，「取字节」按 id 单取，两边都很快。
+ *
+ * ── 连接生命周期 ────────────────────────────────────────────────────────────
+ * IDBDatabase 不是长生不死的：另一个标签页升版本会让它收到 versionchange，
+ * 页面进入 bfcache、浏览器因存储压力回收、DevTools 清站点数据，都会把它直接关掉。
+ * 一旦把「已关闭的连接」缓存在 dbPromise 里，之后**每一次** transaction() 都会抛
+ *   InvalidStateError: The database connection is closing
+ * 并且再也恢复不了（只有整页刷新才行）。所以这里：
+ *   - 连接被关掉时（versionchange / onclose）立刻让缓存失效；
+ *   - 拿到缓存的连接后仍要 try 一次 transaction()，确认它死了就重开并重试一次；
+ *   - 换账号时关掉上一个连接，避免连接泄漏、也避免阻塞别的标签页升级。
+ * 事务里的读写都是幂等的（put / delete / count），重试一次是安全的。
+ *
+ * ── 无 IndexedDB 的浏览器（v23）───────────────────────────────────────────────
+ * 现实里存在**根本不给 IndexedDB** 的环境：部分安卓 WebView / 厂商浏览器、隐私模式、
+ * 以及把站点数据禁掉的「极简模式」。以前这里直接 reject，界面停在「无法使用本地存储」，
+ * 用户连注册都进不去。现在改成**降级到内存后端**：
+ *   - `storageMode()` 返回 'memory'，`storageDegradedReason()` 说明原因；
+ *   - 会话/消息/待发队列/媒体缓存都放 Map 里，接口语义与 IndexedDB 后端一致；
+ *   - 刷新或关闭页面即丢（这是明确告知用户的代价，而不是假装保存了）。
+ * 真正的错误（例如「另一个标签页正在升级」）仍然抛出，不会被降级掩盖。
+ */
+
+import { DB_NAME, DB_VERSION, LIMITS } from './config.js';
+import { convKeyOfPeer, groupConvKey } from './conversation.js';
+
+/** 打开请求被另一个标签页阻塞时的等待上限 */
+const OPEN_BLOCKED_TIMEOUT_MS = 8000;
+
+/**
+ * 存储模式：
+ *   'indexeddb' —— 正常路径（本地历史唯一来源）
+ *   'memory'    —— 浏览器不给用 IndexedDB，本次会话只在内存里保存
+ */
+let mode = 'indexeddb';
+let degradeReason = null;
+
+export function storageMode() {
+  return mode;
+}
+
+export function storageDegradedReason() {
+  return degradeReason;
+}
+
+/** 内存后端：与 IndexedDB 后端同名同语义，只是不落盘 */
+const mem = {
+  peers: new Map(),
+  messages: new Map(),
+  outbox: new Map(),
+  kv: new Map(),
+  mediaMeta: new Map(),
+  mediaBlobs: new Map(),
+  /** v81：图片气泡缩略图（key = 媒体 id；与 mediaBlobs 分开存，不进清单/配额统计） */
+  mediaThumbs: new Map(),
+  /** v75：备注/群备注/免打扰（key = contactCk(kind,id)） */
+  contactPrefs: new Map(),
+  /** v75：本地删除墓碑（key = 消息 id），7 天内阻止补收复活 */
+  hiddenMessages: new Map(),
+};
+
+function isMemory() {
+  return mode === 'memory';
+}
+
+function resetMemory() {
+  for (const store of Object.values(mem)) store.clear();
+}
+
+function byCreatedAt(a, b) {
+  return (a.createdAt ?? 0) - (b.createdAt ?? 0);
+}
+
+/**
+ * 消息的**权威时间**：自己的消息用服务端确认时间（serverCreatedAt），其余用 createdAt。
+ *
+ * 为什么不能直接按 createdAt 排：本地乐观消息的 createdAt 是**客户端时钟**，
+ * 而收到的消息、Bot 回复、云端补收记录用的是**服务端时钟**。两边差几秒时
+ * （手机没开自动对时、时区/夏令时刚切换、系统时间被手动改过），刷新后按客户端
+ * 时间重排就会把「后到的回复」排到「先发的提问」前面 —— 线上反馈 1ce0a80e。
+ * `message.sent` 回来时客户端已经把服务端的 created_at 记在 serverCreatedAt 上
+ * （actions.js 的 handleSent），这里优先用它，整个会话就只剩一个时钟。
+ *
+ * 同一毫秒的确定性 tie-break：created_at 相同就按消息 id 升序，与服务端离线队列
+ * 的 `ORDER BY created_at ASC, id ASC`、内存 store 的排序口径保持一致。
+ * （服务端现在还会保证消息时间戳进程内严格递增，见 src/messages/service.ts。）
+ */
+function orderAt(message) {
+  const server = Number(message?.serverCreatedAt);
+  if (Number.isFinite(server) && server > 0) return server;
+  const at = Number(message?.createdAt);
+  return Number.isFinite(at) ? at : 0;
+}
+
+function byCanonicalOrder(a, b) {
+  const diff = orderAt(a) - orderAt(b);
+  if (diff !== 0) return diff;
+  const left = String(a?.id ?? '');
+  const right = String(b?.id ?? '');
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * 「服务端确认时间」的同步镜像：clientMsgId -> serverCreatedAt。
+ *
+ * 为什么需要：actions.js 的 handleSent 把服务端回来的 created_at 写进 IndexedDB 的
+ * `serverCreatedAt`，但它同步进内存 store 的那份补丁里没有这个字段（actions.js 不在
+ * 本次改动范围内）。消息流要在**实时**路径上也按权威时间排序，就必须有一个同步可读
+ * 的来源 —— IndexedDB 是异步的，等不了。
+ *
+ * db 是两条路径（落库 / 内存补丁）共同经过的地方：写入时记一笔，UI 用 clientMsgId
+ * 查回来即可。它只是一份**内存镜像**：真正的权威值仍然是库里的 serverCreatedAt，
+ * 刷新后由 listMessages 直接读库，不依赖这个 Map。
+ *
+ * 上限 4096 条（与单会话本地历史上限一致）并按插入顺序淘汰：排序只关心本机现存的消息，
+ * 没必要无限增长；listMessages 读库时也会顺手回填，刷新后的整列重排同样命中。
+ */
+const SERVER_AT_CACHE_MAX = 4096;
+const serverAtByClient = new Map();
+
+function rememberServerCreatedAt(row) {
+  const clientMsgId = typeof row?.clientMsgId === 'string' ? row.clientMsgId : '';
+  const serverAt = Number(row?.serverCreatedAt);
+  if (!clientMsgId || !Number.isFinite(serverAt) || serverAt <= 0) return;
+  serverAtByClient.delete(clientMsgId);
+  serverAtByClient.set(clientMsgId, serverAt);
+  while (serverAtByClient.size > SERVER_AT_CACHE_MAX) {
+    const oldest = serverAtByClient.keys().next().value;
+    if (oldest === undefined) break;
+    serverAtByClient.delete(oldest);
+  }
+}
+
+/**
+ * 取某条本地消息的服务端确认时间（没有则返回 null）。
+ * 只在内存里查；刷新后消息流走 listMessages，不需要它。
+ */
+export function serverCreatedAtOf(clientMsgId) {
+  if (typeof clientMsgId !== 'string' || !clientMsgId) return null;
+  return serverAtByClient.get(clientMsgId) ?? null;
+}
+
+let dbPromise = null;
+let liveDb = null;
+let activeOwner = null;
+
+/**
+ * 账号 ID 可以被「首次进入」改写一次。
+ *
+ * 本地库名带 ownerId，如果直接换库名，用户会突然看不到自己的历史。所以改 ID 时
+ * 会在 localStorage 里写一条 alias（新 ID -> 旧 ID），打开库时优先跟随 alias，
+ * 物理库仍然是同一个。换设备/换浏览器本来就没有本地历史，alias 只影响本机。
+ */
+function resolveOwner(ownerId) {
+  try {
+    const alias = window.localStorage.getItem(`ephemeral.dbowner.v1.${ownerId}`);
+    if (alias) return alias;
+  } catch {
+    /* 隐私模式读不到 localStorage：退化为新库名 */
+  }
+  return ownerId;
+}
+
+/** 关掉一条连接；只有它还是「当前连接」时才让缓存失效（否则只是顺手关掉旧的） */
+function retire(db) {
+  if (liveDb === db) {
+    liveDb = null;
+    dbPromise = null;
+  }
+  try {
+    db.close();
+  } catch {
+    /* 已经关了 */
+  }
+}
+
+/** 当前连接一律关掉、缓存一律作废：下一次 openDB() 必然重新打开 */
+function dropConnection() {
+  const db = liveDb;
+  liveDb = null;
+  dbPromise = null;
+  if (!db) return;
+  try {
+    db.close();
+  } catch {
+    /* 已经关了 */
+  }
+}
+
+export function closeDB() {
+  dropConnection();
+}
+
+/**
+ * 每个账号一个独立数据库：同一浏览器换账号登录时，绝不会看到上一个账号的本地历史。
+ * （如果用一张表 + owner 字段过滤，任何一处忘记加条件就是越权读取；物理隔离更省心。）
+ */
+export function useOwner(ownerId) {
+  const next = typeof ownerId === 'string' && ownerId ? resolveOwner(ownerId) : null;
+  if (activeOwner === next) return;
+  activeOwner = next;
+  // 换账号：内存镜像不能跨账号复用（clientMsgId 理论上不该撞，但没必要留这个可能）
+  serverAtByClient.clear();
+  // 墓碑索引缓存同理：留着会把上一个账号删过的行带过来
+  hiddenCacheVersion += 1;
+  hiddenCache = null;
+  // 内存后端不分子库：换账号必须清空，否则会看到上一个账号的消息
+  if (isMemory()) resetMemory();
+  dropConnection();
+}
+
+export function currentOwner() {
+  return activeOwner;
+}
+
+function promisify(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
+  });
+}
+
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('transaction failed'));
+    tx.onabort = () => reject(tx.error || new Error('transaction aborted'));
+  });
+}
+
+/** 连接已经失效（或被别的上下文关掉）时会出现的错误 —— 只有这类才值得重开重试 */
+function isStaleConnectionError(err) {
+  if (!err) return false;
+  if (err.name === 'InvalidStateError') return true;
+  // 连接被关掉时，所有在途事务一律 abort
+  if (err.name === 'AbortError') return true;
+  const message = String(err.message ?? '');
+  return /closing|closed|not open/i.test(message);
+}
+
+/**
+ * v2 -> v3：会话键拆分的数据搬迁（只对老库执行一次）。
+ *
+ * 三步，全部在同一个 versionchange 事务里顺序跑完：
+ *   1. 老 peers：group 会话写成 `group:<群号>`，人/Bot 保持裸 UID；没有 id 的残行丢弃；
+ *   2. messages / outbox / mediaMeta：peerId 命中「已知群号」的加前缀；
+ *   3. 老 peers 仓库原样留着不再读写（见文件头：这里不删它）。
+ *
+ * 为什么按「已知群号集合」而不是逐行猜：老库同一个号码只可能有一条 peer 记录（这正是要修的
+ * bug），所以群号集合就是全部需要改写的会话；同一号码下另一类会话早就被覆盖了，无从恢复。
+ */
+function migrateToV3(tx, db) {
+  const peersOut = tx.objectStore('peers2');
+  const groupIds = new Set();
+
+  /** 遍历一个仓库，把属于群的 peerId 加上前缀（同主键 update，不新增行） */
+  const rewritePeerIds = (store, done) => {
+    if (!store) {
+      done();
+      return;
+    }
+    const request = store.openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        done();
+        return;
+      }
+      const row = cursor.value;
+      const peerId = typeof row?.peerId === 'string' ? row.peerId : '';
+      if (peerId && groupIds.has(peerId)) {
+        cursor.update({ ...row, peerId: groupConvKey(peerId) });
+      }
+      cursor.continue();
+    };
+  };
+
+  const peersRequest = tx.objectStore('peers').openCursor();
+  peersRequest.onsuccess = () => {
+    const cursor = peersRequest.result;
+    if (!cursor) {
+      rewritePeerIds(tx.objectStore('messages'), () => {
+        rewritePeerIds(tx.objectStore('outbox'), () => {
+          rewritePeerIds(
+            db.objectStoreNames.contains('mediaMeta') ? tx.objectStore('mediaMeta') : null,
+            () => {},
+          );
+        });
+      });
+      return;
+    }
+    const row = cursor.value || {};
+    const id = typeof row.id === 'string' ? row.id : '';
+    if (id) {
+      const isGroup = row.kind === 'group';
+      if (isGroup) groupIds.add(id);
+      peersOut.put({ ...row, ck: isGroup ? groupConvKey(id) : id });
+    }
+    cursor.continue();
+  };
+}
+
+function openConnection(ownerId) {
+  const dbName = `${DB_NAME}.${ownerId}`;
+
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) {
+      const err = new Error('IndexedDB unsupported');
+      err.storageUnavailable = true;
+      reject(err);
+      return;
+    }
+
+    let settled = false;
+    let blockedTimer = 0;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(blockedTimer);
+      fn(value);
+    };
+
+    const request = window.indexedDB.open(dbName, DB_VERSION);
+
+    request.onupgradeneeded = (event) => {
+      const db = request.result;
+      const tx = request.transaction;
+      const oldVersion = Number(event?.oldVersion) || 0;
+
+      if (!db.objectStoreNames.contains('messages')) {
+        const messages = db.createObjectStore('messages', { keyPath: 'id' });
+        messages.createIndex('byPeerTime', ['peerId', 'createdAt']);
+        messages.createIndex('byClient', 'clientMsgId');
+        messages.createIndex('byPeer', 'peerId');
+      }
+
+      if (!db.objectStoreNames.contains('outbox')) {
+        const outbox = db.createObjectStore('outbox', { keyPath: 'clientMsgId' });
+        outbox.createIndex('byCreated', 'createdAt');
+      }
+
+      if (!db.objectStoreNames.contains('kv')) {
+        db.createObjectStore('kv', { keyPath: 'key' });
+      }
+
+      // v2：媒体缓存（图片/语音/文件落本机，二次加载不再走网络）
+      if (!db.objectStoreNames.contains('mediaMeta')) {
+        const meta = db.createObjectStore('mediaMeta', { keyPath: 'id' });
+        meta.createIndex('byPeer', 'peerId');
+        meta.createIndex('byAccess', 'lastAccess');
+      }
+
+      if (!db.objectStoreNames.contains('mediaBlobs')) {
+        db.createObjectStore('mediaBlobs', { keyPath: 'id' });
+      }
+
+      // v5（v81）：图片气泡缩略图单独一张表。
+      // 为什么不复用 mediaBlobs：缩略图是「原图的派生品」，设置页的缓存清单/总量、
+      // 按会话清理、LRU 淘汰都只应该看到原图；混在一起会让用户看到一堆 20KB 的
+      // 「图片」条目，也会让「单个文件」的语义变得含糊。
+      if (!db.objectStoreNames.contains('mediaThumbs')) {
+        db.createObjectStore('mediaThumbs', { keyPath: 'id' });
+      }
+
+      // v3：peers 用会话键 ck 作主键（群 = group:<群号>，人 = 裸 UID）
+      if (!db.objectStoreNames.contains('peers2')) {
+        const peers = db.createObjectStore('peers2', { keyPath: 'ck' });
+        peers.createIndex('byLastAt', 'lastAt');
+      }
+
+      // v4（v75）：备注/群备注/免打扰、本地删除墓碑
+      if (!db.objectStoreNames.contains('contactPrefs')) {
+        const prefs = db.createObjectStore('contactPrefs', { keyPath: 'ck' });
+        prefs.createIndex('byTarget', ['targetKind', 'targetId']);
+      }
+      if (!db.objectStoreNames.contains('hiddenMessages')) {
+        const hidden = db.createObjectStore('hiddenMessages', { keyPath: 'id' });
+        hidden.createIndex('byPeer', 'peerId');
+        hidden.createIndex('byExpire', 'expireAt');
+      }
+
+      if (oldVersion > 0 && oldVersion < 3 && db.objectStoreNames.contains('peers')) {
+        migrateToV3(tx, db);
+      }
+    };
+
+    request.onsuccess = () => {
+      const db = request.result;
+
+      // 别的标签页要升版本：主动让位，否则会一直阻塞对方，自己也可能被浏览器强关
+      db.onversionchange = () => retire(db);
+      // 被浏览器关掉（存储回收 / bfcache / 另一个上下文删库）：缓存必须立刻失效
+      db.onclose = () => retire(db);
+
+      settle(resolve, db);
+    };
+
+    request.onerror = () => {
+      const cause = request.error ?? new Error('IndexedDB open failed');
+      /**
+       * 隐私模式 / 站点数据被禁用时，`open()` 会以这些名字失败（不是「被别的标签页占用」）。
+       * 这种环境降级到内存后端，而不是把用户挡在门外。
+       */
+      const err = new Error(cause.message ?? 'IndexedDB open failed');
+      err.storageUnavailable =
+        cause.name === 'SecurityError' ||
+        cause.name === 'NotReadableError' ||
+        cause.name === 'UnknownError' ||
+        cause.name === 'InvalidStateError';
+      settle(reject, err);
+    };
+
+    request.onblocked = () => {
+      // 另一个标签页还连着库：它收到 versionchange 后会让位，这里先等；
+      // 超过上限就是真的卡住了，明确报错，别让界面停在「读取中」。
+      blockedTimer = window.setTimeout(() => {
+        settle(
+          reject,
+          new Error('本地数据库正被另一个标签页占用（正在升级），请关掉其他窗口后重试'),
+        );
+      }, OPEN_BLOCKED_TIMEOUT_MS);
+    };
+  });
+}
+
+export function openDB() {
+  if (!activeOwner) {
+    return Promise.reject(new Error('db owner is not set (call useOwner first)'));
+  }
+  // 内存后端：没有连接可开，直接当成功（`liveDb` 只是个真值占位）
+  if (isMemory()) {
+    liveDb = { memory: true };
+    return Promise.resolve(liveDb);
+  }
+  if (dbPromise) return dbPromise;
+
+  const owner = activeOwner;
+  const pending = openConnection(owner).then((db) => {
+    // 打开期间换了账号：这条连接不属于当前 owner，关掉并让调用方重来
+    if (activeOwner !== owner) {
+      try {
+        db.close();
+      } catch {
+        /* ignore */
+      }
+      throw new Error('账号已切换，数据库连接需要重新打开');
+    }
+    liveDb = db;
+    return db;
+  });
+
+  // 打开失败不能永久缓存，否则一次偶发失败（被别的标签页阻塞、版本冲突）
+  // 会让整个页面直到刷新都无法再用库。
+  let cache = null;
+  cache = pending.catch((err) => {
+    if (dbPromise === cache) dbPromise = null;
+    // 浏览器压根不给用 IndexedDB：降级到内存后端，不把用户挡在门外
+    if (err && err.storageUnavailable) {
+      mode = 'memory';
+      degradeReason = err.message;
+      resetMemory();
+      liveDb = { memory: true };
+      console.warn('[db] IndexedDB 不可用，已降级到内存存储：', err.message);
+      return liveDb;
+    }
+    throw err;
+  });
+  dbPromise = cache;
+  return cache;
+}
+
+/**
+ * 在事务里跑一段逻辑。
+ *
+ * 缓存的连接可能已经被关掉（见文件头）：创建事务失败、或事务因连接关闭而 abort 时，
+ * 丢掉这条死连接、重开一次再重试一遍。只重试一次，避免真正的失败无限循环。
+ *
+ * @param {string|string[]} storeNames
+ * @param {IDBTransactionMode} mode
+ * @param {(tx: IDBTransaction) => Promise<any>} body 事务体；写入类必须返回 txDone(tx)
+ */
+async function runInTx(storeNames, mode, body) {
+  for (let attempt = 0; ; attempt += 1) {
+    const db = await openDB();
+
+    let tx;
+    try {
+      // 关闭中的连接只有真正调 transaction() 才会暴露，这是最容易失败的一步
+      tx = db.transaction(storeNames, mode);
+    } catch (err) {
+      if (attempt === 0 && isStaleConnectionError(err)) {
+        retire(db);
+        continue;
+      }
+      throw err;
+    }
+
+    try {
+      return await body(tx);
+    } catch (err) {
+      if (attempt === 0 && isStaleConnectionError(err)) {
+        retire(db);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/* --------------------------------- kv ---------------------------------- */
+
+export async function kvGet(key, fallback = null) {
+  if (isMemory()) return mem.kv.has(key) ? mem.kv.get(key) : fallback;
+  const row = await runInTx('kv', 'readonly', (tx) => promisify(tx.objectStore('kv').get(key)));
+  return row ? row.value : fallback;
+}
+
+export async function kvSet(key, value) {
+  if (isMemory()) {
+    mem.kv.set(key, value);
+    return;
+  }
+  await runInTx('kv', 'readwrite', (tx) => {
+    tx.objectStore('kv').put({ key, value });
+    return txDone(tx);
+  });
+}
+
+/* -------------------------------- peers -------------------------------- */
+
+export async function listPeers() {
+  if (isMemory()) {
+    return [...mem.peers.values()].sort(
+      (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.lastAt ?? 0) - (a.lastAt ?? 0),
+    );
+  }
+  const rows = await runInTx('peers2', 'readonly', (tx) => promisify(tx.objectStore('peers2').getAll()));
+  return rows.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.lastAt - a.lastAt);
+}
+
+/** 按会话键取（群 = `group:<群号>`，人 = 裸 UID；见 conversation.js） */
+export async function getPeer(ck) {
+  if (isMemory()) return mem.peers.get(ck) ?? null;
+  const row = await runInTx('peers2', 'readonly', (tx) => promisify(tx.objectStore('peers2').get(ck)));
+  return row ?? null;
+}
+
+export async function putPeer(peer) {
+  if (!peer || typeof peer.id !== 'string' || !peer.id) return;
+  // ck 是主键：调用方一般会带上；没带就按 kind 推（群 -> group:<id>，其余 -> 裸 id）
+  const row = peer.ck ? peer : { ...peer, ck: convKeyOfPeer(peer) };
+  if (isMemory()) {
+    mem.peers.set(row.ck, row);
+    return;
+  }
+  await runInTx('peers2', 'readwrite', (tx) => {
+    tx.objectStore('peers2').put(row);
+    return txDone(tx);
+  });
+}
+
+export async function deletePeer(ck) {
+  if (isMemory()) {
+    mem.peers.delete(ck);
+    for (const [messageId, message] of mem.messages) {
+      if (message?.peerId === ck) mem.messages.delete(messageId);
+    }
+    return;
+  }
+  await runInTx(['peers2', 'messages'], 'readwrite', (tx) => {
+    tx.objectStore('peers2').delete(ck);
+    const index = tx.objectStore('messages').index('byPeer');
+    const cursorReq = index.openKeyCursor(IDBKeyRange.only(ck));
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor) return;
+      tx.objectStore('messages').delete(cursor.primaryKey);
+      cursor.continue();
+    };
+    return txDone(tx);
+  });
+}
+
+/* ------------------------------- messages ------------------------------ */
+
+export async function listMessages(peerId, limit = 0) {
+  if (isMemory()) {
+    const rows = [...mem.messages.values()].filter((row) => row?.peerId === peerId).sort(byCanonicalOrder);
+    // 顺手回填同步镜像：刷新后整列重排 / 之后 incoming 的追加排序都命中正确时间
+    for (const row of rows) rememberServerCreatedAt(row);
+    if (limit > 0 && rows.length > limit) return rows.slice(rows.length - limit);
+    return rows;
+  }
+  const rows = await runInTx('messages', 'readonly', (tx) => {
+    const index = tx.objectStore('messages').index('byPeerTime');
+    const range = IDBKeyRange.bound([peerId, -1], [peerId, Number.MAX_SAFE_INTEGER]);
+    return promisify(index.getAll(range));
+  });
+  // 索引只能按 createdAt 取（serverCreatedAt 是后写的，进不了索引键），
+  // 取回后再按权威时间重排一次；limit 必须在排序之后截取，否则会截掉「服务端更新」的那几条。
+  rows.sort(byCanonicalOrder);
+  for (const row of rows) rememberServerCreatedAt(row);
+  if (limit > 0 && rows.length > limit) return rows.slice(rows.length - limit);
+  return rows;
+}
+
+export async function getMessage(id) {
+  if (isMemory()) return mem.messages.get(id) ?? null;
+  const row = await runInTx('messages', 'readonly', (tx) =>
+    promisify(tx.objectStore('messages').get(id)),
+  );
+  return row ?? null;
+}
+
+export async function findMessageByClientId(clientMsgId) {
+  if (!clientMsgId) return null;
+  if (isMemory()) {
+    for (const message of mem.messages.values()) {
+      if (message?.clientMsgId === clientMsgId) return message;
+    }
+    return null;
+  }
+  const row = await runInTx('messages', 'readonly', (tx) =>
+    promisify(tx.objectStore('messages').index('byClient').get(clientMsgId)),
+  );
+  return row ?? null;
+}
+
+/**
+ * 删除「同一条消息」的多余本地副本（v67）。
+ *
+ * 判定条件同时成立：`peerId` 相同、`clientMsgId` 相同、发送者相同（传了 from 时），
+ * 且主键不是 keepId。只用于收拾 v67 之前的历史遗留：那时群聊实时帧按**逻辑 id**、
+ * 游标补收帧按**投递行 id** 落库，同一条消息于是存成了两行主键不同的记录，
+ * 用户看到的就是「聊天记录翻倍」。
+ *
+ * 只删重复行、不碰其它数据；调用方负责同步内存里的消息列并刷新界面。
+ * @returns {Promise<string[]>} 被删掉的主键（空数组 = 没有可收拾的）
+ */
+export async function deleteDuplicateMessages(peerId, from, clientMsgId, keepId) {
+  if (!peerId || !clientMsgId) return [];
+  if (isMemory()) {
+    const removed = [];
+    for (const [id, row] of mem.messages) {
+      if (id === keepId || !row) continue;
+      if (row.peerId !== peerId || row.clientMsgId !== clientMsgId) continue;
+      if (from !== undefined && row.from !== from) continue;
+      mem.messages.delete(id);
+      removed.push(id);
+    }
+    return removed;
+  }
+  return runInTx('messages', 'readwrite', async (tx) => {
+    const store = tx.objectStore('messages');
+    const rows = await promisify(store.index('byClient').getAll(IDBKeyRange.only(clientMsgId)));
+    const removed = [];
+    for (const row of rows) {
+      if (!row || row.id === keepId) continue;
+      if (row.peerId !== peerId) continue;
+      if (from !== undefined && row.from !== from) continue;
+      store.delete(row.id);
+      removed.push(row.id);
+    }
+    await txDone(tx);
+    return removed;
+  });
+}
+
+/**
+ * 就地收敛「同一条消息存了两行」的历史遗留（v67）：进会话时调用一次。
+ *
+ * 为什么必须有本地自检，不能只靠补收时的 prune：
+ * 游标补收是 `created_at > 高水位`（**严格大于**），升级前已经翻倍的老消息早就落在高水位
+ * 之后，服务端**永远不会再下发一次**，`handleIncoming` 里的 pruneDuplicateCopies 收不到它们。
+ * 只重建不重启 / 只等重连都不会让「翻倍」消失，用户必须手动「清空会话 + 从云端补全」才行 ——
+ * 那不该是用户的活。
+ *
+ * 判定与 `deleteDuplicateMessages` 同源但方向相反：按「同会话 + 同发送者 + 同 client_msg_id」
+ * 分组，每组只留一行。保留优先级：
+ *   1) 带 `recalled` 的那行（撤回状态不能丢）；
+ *   2) `createdAt` 更早的（实时帧那行，主键就是逻辑 message id）。
+ * 没有 `clientMsgId` 的行（本机戳一戳提示、本地占位）一律不参与，避免误删。
+ *
+ * @returns {Promise<string[]>} 被删掉的主键（空数组 = 本来就是干净的）
+ */
+export async function collapseDuplicateMessages(peerId) {
+  if (!peerId) return [];
+  if (isMemory()) {
+    const rows = [...mem.messages.values()].filter((row) => row?.peerId === peerId);
+    const removed = planDuplicateRemovals(rows);
+    for (const id of removed) mem.messages.delete(id);
+    return removed;
+  }
+  return runInTx('messages', 'readwrite', async (tx) => {
+    const store = tx.objectStore('messages');
+    const rows = await promisify(store.index('byPeer').getAll(IDBKeyRange.only(peerId)));
+    const removed = planDuplicateRemovals(rows);
+    for (const id of removed) store.delete(id);
+    await txDone(tx);
+    return removed;
+  });
+}
+
+/** 纯函数：算出要去掉哪些重复行（与存储后端无关，便于内存/IDB 两条路径口径一致） */
+function planDuplicateRemovals(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!row || typeof row.clientMsgId !== 'string' || !row.clientMsgId) continue;
+    const key = `${row.from ?? ''}\u0000${row.clientMsgId}`;
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(row);
+    else groups.set(key, [row]);
+  }
+  const removed = [];
+  for (const bucket of groups.values()) {
+    if (bucket.length < 2) continue;
+    const ordered = [...bucket].sort((a, b) => {
+      const ra = a.recalled === true ? 0 : 1;
+      const rb = b.recalled === true ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      const at = (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
+      if (at !== 0) return at;
+      const left = String(a.id ?? '');
+      const right = String(b.id ?? '');
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    for (const row of ordered.slice(1)) removed.push(row.id);
+  }
+  return removed;
+}
+
+export async function putMessage(message) {
+  rememberServerCreatedAt(message);
+  if (isMemory()) {
+    if (!message || typeof message.id !== 'string' || !message.id) return;
+    mem.messages.set(message.id, message);
+    return;
+  }
+  await runInTx('messages', 'readwrite', (tx) => {
+    tx.objectStore('messages').put(message);
+    return txDone(tx);
+  });
+}
+
+/**
+ * 批量写入（备份恢复用）。
+ * 单事务写入几百上千条，避免逐条事务把恢复过程拖到几十秒；
+ * 调用方负责先去重（这里 put 会覆盖同 id 记录）。
+ */
+export async function putMessagesBatch(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return 0;
+  for (const message of messages) rememberServerCreatedAt(message);
+  if (isMemory()) {
+    for (const message of messages) {
+      if (message && typeof message.id === 'string' && message.id) mem.messages.set(message.id, message);
+    }
+    return messages.length;
+  }
+  await runInTx('messages', 'readwrite', (tx) => {
+    const store = tx.objectStore('messages');
+    for (const message of messages) {
+      if (message && typeof message.id === 'string' && message.id) store.put(message);
+    }
+    return txDone(tx);
+  });
+  return messages.length;
+}
+
+/* ------------------- 批量入库 / 批量查重（v87.3 / v87.4 补全提速） ------------------- */
+/**
+ * 为什么需要这几个批量接口：v87 的「按会话总包」同步会把一个会话 7 天窗口内
+ * 最多 4000 行一次性交给 `handleIncoming` 合并。逐条走 `getMessage` /
+ * `findMessageByClientId` / `putMessage` 就是 4000 次以上独立事务 + 4000 次
+ * 微任务往返，实测占了补全总耗时的绝大部分。
+ *
+ * v87.3 的形态是「一个会话读一次点查事务 + 写一次事务」。v87.4 在这基础上把读换成
+ * 一次索引扫描（`loadPeerMessageIndex`），把写按 400 行分块（见 `SYNC_WRITE_CHUNK_ROWS`）。
+ * 小包仍走点查（`getMessagesByKeys` / `findMessagesByClientIds`）：会话本地有几千行、
+ * 服务端只回几条时，扫全会话反而更贵。
+ *
+ * 语义与逐条版本完全等价：`put` 依旧是覆盖同主键；不存在的键不会出现在返回的 Map 里。
+ */
+
+/**
+ * 按主键批量取消息。
+ * @param {string[]} ids
+ * @returns {Promise<Map<string, object>>} 命中的行（缺失键不在 Map 里）
+ */
+export async function getMessagesByKeys(ids) {
+  const keys = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(ids) ? ids : []) {
+    if (typeof raw !== 'string' || !raw || seen.has(raw)) continue;
+    seen.add(raw);
+    keys.push(raw);
+  }
+  const found = new Map();
+  if (keys.length === 0) return found;
+  if (isMemory()) {
+    for (const key of keys) {
+      const row = mem.messages.get(key);
+      if (row) found.set(key, row);
+    }
+    return found;
+  }
+  return runInTx('messages', 'readonly', async (tx) => {
+    const store = tx.objectStore('messages');
+    // 请求必须在同一个 tick 里全部发出去，事务才不会被「空转」提前提交
+    const rows = await Promise.all(keys.map((key) => promisify(store.get(key))));
+    for (let i = 0; i < keys.length; i += 1) {
+      if (rows[i]) found.set(keys[i], rows[i]);
+    }
+    return found;
+  });
+}
+
+/**
+ * 按 client_msg_id 批量查本地行（`byClient` 索引）。
+ *
+ * 用来认「这条消息本机已经有了、只是主键不是逻辑 id」（v67 之前的旧行）。
+ * @param {string[]} clientMsgIds
+ * @returns {Promise<Map<string, object>>} clientMsgId -> 行（**取第一条**，与单条 get 一致）
+ */
+export async function findMessagesByClientIds(clientMsgIds) {
+  const keys = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(clientMsgIds) ? clientMsgIds : []) {
+    if (typeof raw !== 'string' || !raw || seen.has(raw)) continue;
+    seen.add(raw);
+    keys.push(raw);
+  }
+  const found = new Map();
+  if (keys.length === 0) return found;
+  if (isMemory()) {
+    const wanted = new Set(keys);
+    for (const message of mem.messages.values()) {
+      const key = message?.clientMsgId;
+      if (typeof key === 'string' && key && wanted.has(key) && !found.has(key)) {
+        found.set(key, message);
+      }
+    }
+    return found;
+  }
+  return runInTx('messages', 'readonly', async (tx) => {
+    const index = tx.objectStore('messages').index('byClient');
+    const rows = await Promise.all(keys.map((key) => promisify(index.get(key))));
+    for (let i = 0; i < keys.length; i += 1) {
+      if (rows[i]) found.set(keys[i], rows[i]);
+    }
+    return found;
+  });
+}
+
+/**
+ * 一次索引扫描取回**某个会话**本地已有的全部消息，顺手建好 id / client_msg_id 两份映射。
+ *
+ * v87.4：总包合并的预读原来按行点查（每行一个 `get`，再每行一个 `byClient` 索引 `get`），
+ * 一个 4000 行的包就是 8000 次请求 —— 慢机上实测占合并耗时的三分之一还多。
+ * `byPeer` 索引的 `getAll` 用**一次**请求就把整个会话的行取回来（最多 4096 行），
+ * 两份映射在内存里建，省掉全部点查。
+ *
+ * 语义与按主键点查一致：主键即逻辑 message id，同一行只会挂在一个会话下，
+ * 所以「本会话的行」就是「这些键可能命中的全部行」。命中不了的行按新行处理 ——
+ * 那正是 put 覆盖同主键的自愈路径，不会丢数据。
+ *
+ * @param {string} peerId 会话键（群 = `group:<群号>`，人 = 裸 UID）
+ * @returns {Promise<{byId: Map<string, object>, byClientId: Map<string, object>, count: number}>}
+ */
+export async function loadPeerMessageIndex(peerId) {
+  const byId = new Map();
+  const byClientId = new Map();
+  if (!peerId) return { byId, byClientId, count: 0 };
+  let rows;
+  if (isMemory()) {
+    rows = [...mem.messages.values()].filter((row) => row?.peerId === peerId);
+  } else {
+    rows = await runInTx('messages', 'readonly', (tx) =>
+      promisify(tx.objectStore('messages').index('byPeer').getAll(IDBKeyRange.only(peerId))),
+    );
+  }
+  const list = Array.isArray(rows) ? rows : [];
+  for (const row of list) {
+    if (row && typeof row.id === 'string' && row.id) byId.set(row.id, row);
+    const clientMsgId = typeof row?.clientMsgId === 'string' ? row.clientMsgId : '';
+    // 与 `findMessageByClientId` 一致：同 clientMsgId 有多行时取第一条
+    if (clientMsgId && !byClientId.has(clientMsgId)) byClientId.set(clientMsgId, row);
+  }
+  return { byId, byClientId, count: list.length };
+}
+
+/**
+ * 写入分块（v87.4）：一个会话的消息按 400 行一个事务**顺序**提交。
+ *
+ * 为什么不是一个大事务：实测（`run/idb-probe/report.md`，同机同 store 同索引）
+ *   1,600 行一个事务 598ms，分成 4×400 只要 535ms（-10%）；
+ *   4,000 行一个事务 1,663ms，分成 10×400 是 1,481ms（-11%）。
+ * 单个巨型事务会把整批写攒成一个巨大的 LevelDB write batch，提交时才一次性刷下去；
+ * 分块能让每块独立提交、边写边刷。
+ *
+ * 代价：不再有「整批全成或全败」的原子性，中途失败时前面几块已经落库 ——
+ * 这**不影响 ACK 语义**：失败仍然一条 ACK 都不发，服务端重投后按主键去重。
+ */
+const SYNC_WRITE_CHUNK_ROWS = 400;
+
+/**
+ * 一个会话的消息 + 受影响的 peer 提交入库（见上：按 400 行分块，peer 跟最后一块一起写）。
+ *
+ * 顺序保证：块内先写消息、再写 peer，且各块按顺序串行提交 ——
+ * 调用方据此在**全部**提交成功后才发 ACK（「先落库再 ACK」的硬约束在批量路径上同样成立）。
+ *
+ * 为什么不用 `add`（纯插入、省一次旧值查找）：实测没有差别
+ * （`run/idb-probe/report.md` W2a 567ms vs W1 598ms，差在噪声内；客户端 A/B 也不显著），
+ * 所以这里继续用 `put` —— 少一条 ConstraintError 回退路径，代码简单一档。
+ *
+ * @param {object[]} messages
+ * @param {object[]} peers
+ * @returns {Promise<number>} 实际写入的消息条数
+ */
+export async function putMessagesAndPeers(messages, peers) {
+  const list = Array.isArray(messages) ? messages : [];
+  const peerList = Array.isArray(peers) ? peers : [];
+  for (const message of list) rememberServerCreatedAt(message);
+  if (list.length === 0 && peerList.length === 0) return 0;
+  if (isMemory()) {
+    for (const message of list) {
+      if (message && typeof message.id === 'string' && message.id) mem.messages.set(message.id, message);
+    }
+    for (const peer of peerList) {
+      if (!peer || typeof peer.id !== 'string' || !peer.id) continue;
+      mem.peers.set(peer.ck ?? convKeyOfPeer(peer), peer.ck ? peer : { ...peer, ck: convKeyOfPeer(peer) });
+    }
+    return list.length;
+  }
+
+  const commitChunk = (chunk, peerChunk) =>
+    runInTx(['messages', 'peers2'], 'readwrite', (tx) => {
+      const messageStore = tx.objectStore('messages');
+      for (const message of chunk) {
+        if (message && typeof message.id === 'string' && message.id) messageStore.put(message);
+      }
+      const peerStore = tx.objectStore('peers2');
+      for (const peer of peerChunk) {
+        if (!peer || typeof peer.id !== 'string' || !peer.id) continue;
+        peerStore.put(peer.ck ? peer : { ...peer, ck: convKeyOfPeer(peer) });
+      }
+      return txDone(tx);
+    });
+
+  // 没有消息时也要写 peer：给它一个空块，走同一条提交路径
+  const chunks = [];
+  if (list.length === 0) chunks.push([]);
+  for (let offset = 0; offset < list.length; offset += SYNC_WRITE_CHUNK_ROWS) {
+    chunks.push(list.slice(offset, offset + SYNC_WRITE_CHUNK_ROWS));
+  }
+
+  for (let index = 0; index < chunks.length; index += 1) {
+    const peerChunk = index === chunks.length - 1 ? peerList : [];
+    await commitChunk(chunks[index], peerChunk);
+  }
+  return list.length;
+}
+
+/**
+ * 用服务端 id 替换本地占位记录（乐观消息落定）。
+ * 同一次事务内完成「删旧键 + 写新键」，避免中间态丢消息。
+ */
+export async function settleLocalMessage(localId, next) {
+  rememberServerCreatedAt(next);
+  if (isMemory()) {
+    const existing = mem.messages.get(localId) ?? {};
+    mem.messages.delete(localId);
+    const merged = { ...existing, ...next };
+    if (typeof merged.id === 'string' && merged.id) mem.messages.set(merged.id, merged);
+    return;
+  }
+  await runInTx('messages', 'readwrite', async (tx) => {
+    const store = tx.objectStore('messages');
+    const existing = await promisify(store.get(localId));
+    if (existing) store.delete(localId);
+    store.put({ ...(existing ?? {}), ...next });
+    await txDone(tx);
+  });
+}
+
+export async function patchMessage(id, patch) {
+  rememberServerCreatedAt(patch);
+  if (isMemory()) {
+    const existing = mem.messages.get(id);
+    if (!existing) return null;
+    const next = { ...existing, ...patch };
+    mem.messages.set(id, next);
+    return next;
+  }
+  return runInTx('messages', 'readwrite', async (tx) => {
+    const store = tx.objectStore('messages');
+    const existing = await promisify(store.get(id));
+    if (!existing) {
+      // 事务里没有写入，等它自然结束，避免留下空事务
+      await txDone(tx);
+      return null;
+    }
+    const next = { ...existing, ...patch };
+    store.put(next);
+    await txDone(tx);
+    return next;
+  });
+}
+
+/** 删除单条本地消息（v75 本地删除记录；不影响云端、不触发补发） */
+export async function deleteMessage(id) {
+  const key = String(id ?? '');
+  if (!key) return false;
+  if (isMemory()) return mem.messages.delete(key);
+  return runInTx('messages', 'readwrite', async (tx) => {
+    const store = tx.objectStore('messages');
+    const existing = await promisify(store.get(key));
+    if (!existing) {
+      await txDone(tx);
+      return false;
+    }
+    store.delete(key);
+    await txDone(tx);
+    return true;
+  });
+}
+
+export async function deleteMessagesOfPeer(peerId) {
+  if (isMemory()) {
+    for (const [messageId, message] of mem.messages) {
+      if (message?.peerId === peerId) mem.messages.delete(messageId);
+    }
+    return;
+  }
+  await runInTx('messages', 'readwrite', (tx) => {
+    const index = tx.objectStore('messages').index('byPeer');
+    const cursorReq = index.openKeyCursor(IDBKeyRange.only(peerId));
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor) return;
+      tx.objectStore('messages').delete(cursor.primaryKey);
+      cursor.continue();
+    };
+    return txDone(tx);
+  });
+}
+
+export async function countMessages() {
+  if (isMemory()) return mem.messages.size;
+  return runInTx('messages', 'readonly', (tx) => promisify(tx.objectStore('messages').count()));
+}
+
+export async function clearAllMessages() {
+  if (isMemory()) {
+    mem.messages.clear();
+    mem.outbox.clear();
+    return;
+  }
+  await runInTx(['messages', 'outbox'], 'readwrite', (tx) => {
+    tx.objectStore('messages').clear();
+    tx.objectStore('outbox').clear();
+    return txDone(tx);
+  });
+}
+
+/** 单个会话的本地历史裁剪（只在写入后调用，避免无限增长） */
+export async function trimPeerMessages(peerId, keep = LIMITS.maxLocalMessages, hint = null) {
+  /**
+   * v87.4 快速出口：调用方刚算过「本会话这次写完之后大约有多少行」（`hint.knownCount`）。
+   * 明显没到上限时直接返回 —— 少开一个读写事务对**下一个会话**的合并更友好：
+   * IndexedDB 的读写事务会挡住排在它后面的那些事务。
+   */
+  const knownCount = Number(hint?.knownCount);
+  if (knownCount > 0 && knownCount <= keep) return 0;
+  if (isMemory()) {
+    const rows = [...mem.messages.values()].filter((row) => row?.peerId === peerId).sort(byCreatedAt);
+    if (rows.length <= keep) return 0;
+    let removed = 0;
+    for (const row of rows.slice(0, rows.length - keep)) {
+      mem.messages.delete(row.id);
+      removed += 1;
+    }
+    return removed;
+  }
+  return runInTx('messages', 'readwrite', async (tx) => {
+    const index = tx.objectStore('messages').index('byPeerTime');
+    const range = IDBKeyRange.bound([peerId, -1], [peerId, Number.MAX_SAFE_INTEGER]);
+    const count = await promisify(index.count(range));
+    if (count <= keep) {
+      await txDone(tx);
+      return 0;
+    }
+    let removed = 0;
+    const excess = count - keep;
+    const cursorReq = index.openKeyCursor(range);
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor || removed >= excess) return;
+      tx.objectStore('messages').delete(cursor.primaryKey);
+      removed += 1;
+      cursor.continue();
+    };
+    await txDone(tx);
+    return removed;
+  });
+}
+
+/**
+ * 本地聊天记录搜索（聚合搜索的「聊天记录」分段）。
+ *
+ * 聊天记录只在本地：这里直接扫 messages 仓库并做小写包含匹配。
+ * 返回 [{ peerId, peerName, message }]，按时间倒序，最多 limit 条。
+ * 只匹配文本/Markdown 的 body 与会话名；附件消息按类型标签匹配（[图片] 等）。
+ */
+export async function searchMessages(query, limit = 50) {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return [];
+  const max = Math.max(1, Math.min(200, Number(limit) || 50));
+  let rows;
+  let peerRows;
+  if (isMemory()) {
+    rows = [...mem.messages.values()];
+    peerRows = [...mem.peers.values()];
+  } else {
+    const fromDb = await runInTx(['messages', 'peers2'], 'readonly', async (tx) => {
+      const [messages, peers] = await Promise.all([
+        promisify(tx.objectStore('messages').getAll()),
+        promisify(tx.objectStore('peers2').getAll()),
+      ]);
+      await txDone(tx);
+      return { rows: messages, peers };
+    });
+    rows = fromDb.rows;
+    peerRows = fromDb.peers;
+  }
+  // 消息里的 peerId 已经是会话键（群 = group:<群号>），peer 行也按 ck 索引
+  const peerNames = new Map(peerRows.map((peer) => [peer.ck ?? peer.id, peer.name]));
+  const matches = [];
+  for (const message of rows) {
+    if (!message || message.recalled) continue;
+    const type = message.type ?? 'text';
+    let haystack = '';
+    if (type === 'text' || type === 'markdown' || !message.type) {
+      haystack = String(message.body ?? '');
+    } else if (type === 'image') haystack = '[图片]';
+    else if (type === 'file') haystack = `[文件] ${message.meta?.name ?? ''}`;
+    else if (type === 'audio') haystack = '[语音]';
+    else if (type === 'system') haystack = String(message.body ?? '');
+    else if (type === 'forward') {
+      /**
+       * 合并转发（v70）：body 是节点数组的 JSON。把它当搜索文本会匹配到 `"type":"text"`
+       * 这种噪声，对用户毫无意义；只用服务端写好的 meta.preview（一行可读摘要）。
+       */
+      const preview = typeof message.meta?.preview === 'string' ? message.meta.preview : '';
+      haystack = preview.trim() || '[聊天记录]';
+    }
+    if (!haystack || !haystack.toLowerCase().includes(q)) continue;
+    matches.push({
+      peerId: message.peerId,
+      peerName: peerNames.get(message.peerId) ?? '会话',
+      message,
+    });
+  }
+  matches.sort((a, b) => (b.message.createdAt ?? 0) - (a.message.createdAt ?? 0));
+  return matches.slice(0, max);
+}
+
+/** 导出全部本地消息（聊天记录导出/备份用） */
+export async function exportAllMessages() {
+  if (isMemory()) return [...mem.messages.values()];
+  return runInTx('messages', 'readonly', (tx) => promisify(tx.objectStore('messages').getAll()));
+}
+
+/* -------------------------------- outbox ------------------------------- */
+
+export async function listOutbox() {
+  if (isMemory()) return [...mem.outbox.values()].sort(byCreatedAt);
+  return runInTx('outbox', 'readonly', (tx) =>
+    promisify(tx.objectStore('outbox').index('byCreated').getAll()),
+  );
+}
+
+export async function putOutbox(item) {
+  if (isMemory()) {
+    if (item && typeof item.clientMsgId === 'string' && item.clientMsgId) mem.outbox.set(item.clientMsgId, item);
+    return;
+  }
+  await runInTx('outbox', 'readwrite', (tx) => {
+    tx.objectStore('outbox').put(item);
+    return txDone(tx);
+  });
+}
+
+export async function deleteOutbox(clientMsgId) {
+  if (isMemory()) {
+    mem.outbox.delete(clientMsgId);
+    return;
+  }
+  await runInTx('outbox', 'readwrite', (tx) => {
+    tx.objectStore('outbox').delete(clientMsgId);
+    return txDone(tx);
+  });
+}
+
+export async function countOutbox() {
+  if (isMemory()) return mem.outbox.size;
+  return runInTx('outbox', 'readonly', (tx) => promisify(tx.objectStore('outbox').count()));
+}
+
+/* ----------------------------- media 缓存（v2） ---------------------------- */
+
+/**
+ * 写入/覆盖一条媒体缓存。
+ *
+ * 元数据与字节分开存（见文件头），这里在**同一个事务**里写两张表：
+ * 只会出现「两张表都有」或「两张表都没有」，不会留下有索引没字节的半条记录。
+ *
+ * @param {{ id: string, peerId?: string, messageId?: string, kind?: string,
+ *           name?: string, mime?: string, size?: number }} meta
+ * @param {Blob} blob
+ * @param {number} [at] 写入时间（默认 Date.now()）
+ */
+export async function putMediaCache(meta, blob, at = Date.now()) {
+  const id = typeof meta?.id === 'string' ? meta.id : '';
+  if (!id || !(blob instanceof Blob) || blob.size === 0) return false;
+  const row = {
+    id,
+    peerId: typeof meta.peerId === 'string' ? meta.peerId : '',
+    messageId: typeof meta.messageId === 'string' ? meta.messageId : '',
+    kind: meta.kind === 'image' || meta.kind === 'audio' ? meta.kind : 'file',
+    name: typeof meta.name === 'string' ? meta.name.slice(0, 128) : '',
+    mime: typeof meta.mime === 'string' ? meta.mime.slice(0, 128) : '',
+    size: Number(blob.size) || 0,
+    savedAt: Number(meta.savedAt) || at,
+    lastAccess: at,
+  };
+  if (isMemory()) {
+    mem.mediaMeta.set(id, row);
+    mem.mediaBlobs.set(id, { id, blob });
+    return true;
+  }
+  await runInTx(['mediaMeta', 'mediaBlobs'], 'readwrite', (tx) => {
+    tx.objectStore('mediaMeta').put(row);
+    tx.objectStore('mediaBlobs').put({ id, blob });
+    return txDone(tx);
+  });
+  return true;
+}
+
+/** 取一条媒体缓存的字节（没有/被清掉都返回 null，调用方回落到网络） */
+export async function getMediaCache(id) {
+  if (typeof id !== 'string' || !id) return null;
+  if (isMemory()) {
+    const hit = mem.mediaBlobs.get(id);
+    if (!hit?.blob || !(hit.blob instanceof Blob) || hit.blob.size === 0) return null;
+    return hit.blob;
+  }
+  const blob = await runInTx('mediaBlobs', 'readonly', (tx) =>
+    promisify(tx.objectStore('mediaBlobs').get(id)),
+  );
+  if (!blob?.blob || !(blob.blob instanceof Blob) || blob.blob.size === 0) return null;
+  return blob.blob;
+}
+
+/* ------------------------- 图片缩略图（v81） ------------------------- */
+
+/**
+ * 写入一条图片气泡缩略图（key = 媒体 id）。
+ *
+ * 与 mediaBlobs 分开存（见 DB 升级注释）：缩略图不参与「媒体缓存」清单/总量，
+ * 也不是「聊天记录的一部分」——它只是首屏加速，丢了就退回原图。
+ * `putMediaCache` / `deleteMediaCache` / `clearMediaCache` 会把它和原图一起维护。
+ */
+export async function putMediaThumb(id, blob) {
+  const key = typeof id === 'string' ? id.toLowerCase() : '';
+  if (!key || !(blob instanceof Blob) || blob.size === 0) return false;
+  if (isMemory()) {
+    mem.mediaThumbs.set(key, { id: key, blob });
+    return true;
+  }
+  await runInTx('mediaThumbs', 'readwrite', (tx) => {
+    tx.objectStore('mediaThumbs').put({ id: key, blob });
+    return txDone(tx);
+  });
+  return true;
+}
+
+/** 取一条缩略图；没有/被清掉返回 null（调用方回退原图） */
+export async function getMediaThumb(id) {
+  const key = typeof id === 'string' ? id.toLowerCase() : '';
+  if (!key) return null;
+  if (isMemory()) {
+    const hit = mem.mediaThumbs.get(key);
+    return hit?.blob instanceof Blob && hit.blob.size > 0 ? hit.blob : null;
+  }
+  const row = await runInTx('mediaThumbs', 'readonly', (tx) =>
+    promisify(tx.objectStore('mediaThumbs').get(key)),
+  );
+  return row?.blob instanceof Blob && row.blob.size > 0 ? row.blob : null;
+}
+
+/** 刷新最后访问时间（LUR 淘汰按它排序） */
+export async function touchMediaCache(id, at = Date.now()) {
+  if (typeof id !== 'string' || !id) return;
+  if (isMemory()) {
+    const row = mem.mediaMeta.get(id);
+    if (row) mem.mediaMeta.set(id, { ...row, lastAccess: at });
+    return;
+  }
+  await runInTx('mediaMeta', 'readwrite', async (tx) => {
+    const store = tx.objectStore('mediaMeta');
+    const row = await promisify(store.get(id));
+    if (row) store.put({ ...row, lastAccess: at });
+    await txDone(tx);
+  });
+}
+
+/** 全部索引（不含字节：统计/设置页用，几百条也只是几 KB） */
+export async function listMediaMeta() {
+  const rows = isMemory()
+    ? [...mem.mediaMeta.values()]
+    : await runInTx('mediaMeta', 'readonly', (tx) => promisify(tx.objectStore('mediaMeta').getAll()));
+  return (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row.id === 'string');
+}
+
+/** 批量删除（设置页清理用；返回真正删掉的条数） */
+export async function deleteMediaCache(ids) {
+  const list = (Array.isArray(ids) ? ids : [ids]).filter((id) => typeof id === 'string' && id);
+  if (list.length === 0) return 0;
+  if (isMemory()) {
+    for (const id of list) {
+      mem.mediaMeta.delete(id);
+      mem.mediaBlobs.delete(id);
+      mem.mediaThumbs.delete(id);
+    }
+    return list.length;
+  }
+  await runInTx(['mediaMeta', 'mediaBlobs', 'mediaThumbs'], 'readwrite', (tx) => {
+    const meta = tx.objectStore('mediaMeta');
+    const blobs = tx.objectStore('mediaBlobs');
+    const thumbs = tx.objectStore('mediaThumbs');
+    for (const id of list) {
+      meta.delete(id);
+      blobs.delete(id);
+      thumbs.delete(id);
+    }
+    return txDone(tx);
+  });
+  return list.length;
+}
+
+/** 清空全部媒体缓存（「清空本地记录」与设置页「全部清空」共用） */
+export async function clearMediaCache() {
+  if (isMemory()) {
+    mem.mediaMeta.clear();
+    mem.mediaBlobs.clear();
+    mem.mediaThumbs.clear();
+    return;
+  }
+  await runInTx(['mediaMeta', 'mediaBlobs', 'mediaThumbs'], 'readwrite', (tx) => {
+    tx.objectStore('mediaMeta').clear();
+    tx.objectStore('mediaBlobs').clear();
+    tx.objectStore('mediaThumbs').clear();
+    return txDone(tx);
+  });
+}
+
+/**
+ * 超出预算时按「最久没被访问」淘汰。
+ *
+ * 为什么需要它：缓存是自动写入的（只要看过一次图就落盘），没有一个上限的话
+ * 长期使用会把配额吃光，浏览器最后会连同整个站点数据一起清掉 —— 那才是灾难。
+ *
+ * @param {number} maxBytes 总字节上限
+ * @param {string} [keepId] 刚写入的那条不要淘汰（避免「写进去立刻被踢掉」）
+ * @returns {Promise<{ removed: number, bytes: number, total: number }>}
+ */
+export async function trimMediaCache(maxBytes, keepId = '') {
+  const rows = await listMediaMeta();
+  let total = rows.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
+  const limit = Math.max(0, Number(maxBytes) || 0);
+  if (total <= limit) return { removed: 0, bytes: 0, total };
+
+  const victims = [];
+  let freed = 0;
+  rows.sort((a, b) => (Number(a.lastAccess) || 0) - (Number(b.lastAccess) || 0));
+  for (const row of rows) {
+    if (total - freed <= limit) break;
+    if (keepId && row.id === keepId) continue;
+    victims.push(row.id);
+    freed += Number(row.size) || 0;
+  }
+  if (victims.length === 0) return { removed: 0, bytes: 0, total };
+  await deleteMediaCache(victims);
+  return { removed: victims.length, bytes: freed, total: total - freed };
+}
+
+/** 缓存总量（{ count, bytes }），设置页与预算检查共用 */
+export async function mediaCacheTotals() {
+  const rows = await listMediaMeta();
+  return {
+    count: rows.length,
+    bytes: rows.reduce((sum, row) => sum + (Number(row.size) || 0), 0),
+  };
+}
+
+/* ---------------------- 联系人偏好 / 本地删除墓碑（v75） ---------------------- */
+
+/** 备注/免打扰的本地键：`user:<UID>` / `group:<群号>` */
+export function contactCk(kind, id) {
+  return `${kind === 'group' ? 'group' : 'user'}:${String(id ?? '')}`;
+}
+
+export async function getContactPref(ck) {
+  const key = String(ck ?? '');
+  if (!key) return null;
+  if (isMemory()) return mem.contactPrefs.get(key) ?? null;
+  return (await runInTx('contactPrefs', 'readonly', (tx) => promisify(tx.objectStore('contactPrefs').get(key)))) ?? null;
+}
+
+export async function listContactPrefs() {
+  if (isMemory()) return [...mem.contactPrefs.values()];
+  const rows = await runInTx('contactPrefs', 'readonly', (tx) => promisify(tx.objectStore('contactPrefs').getAll()));
+  return Array.isArray(rows) ? rows : [];
+}
+
+/**
+ * 写入一条联系人偏好（本地权威）。`note` 空串等价于清除；`muted` / `pinned` 统一成布尔。
+ * 云端副本由 actions.js 另外同步：备注最多 7 天，置顶 / 免打扰跟着账号长期保留；
+ * 本地不受 TTL 限制。整行由传入对象重建 —— 只改备注的调用方必须自己保留 pinned。
+ *
+ * v79：置顶（pinned）与免打扰共用同一行 —— 两者都是「跟账号走」的会话偏好，
+ * 放在一起才能被同一次 PUT /api/contacts/prefs 上行。老行没有这个字段时按未置顶处理。
+ */
+export async function putContactPref(pref) {
+  const kind = pref?.targetKind === 'group' ? 'group' : 'user';
+  const targetId = String(pref?.targetId ?? '');
+  if (!targetId) return null;
+  const note = typeof pref?.note === 'string' ? pref.note.trim().slice(0, 64) : '';
+  const row = {
+    ck: contactCk(kind, targetId),
+    targetKind: kind,
+    targetId,
+    note: note || null,
+    muted: pref?.muted === true,
+    pinned: pref?.pinned === true,
+    updatedAt: Number(pref?.updatedAt) || Date.now(),
+  };
+  if (isMemory()) {
+    mem.contactPrefs.set(row.ck, row);
+    return row;
+  }
+  await runInTx('contactPrefs', 'readwrite', (tx) => {
+    tx.objectStore('contactPrefs').put(row);
+    return txDone(tx);
+  });
+  return row;
+}
+
+export async function deleteContactPref(ck) {
+  const key = String(ck ?? '');
+  if (!key) return;
+  if (isMemory()) {
+    mem.contactPrefs.delete(key);
+    return;
+  }
+  await runInTx('contactPrefs', 'readwrite', (tx) => {
+    tx.objectStore('contactPrefs').delete(key);
+    return txDone(tx);
+  });
+}
+
+/** 本地删除墓碑：隐藏消息并记 7 天到期（到期后服务端副本也过期，才真正删除） */
+export async function hideMessages(items) {
+  const list = (Array.isArray(items) ? items : []).filter(
+    (item) => item && typeof item.id === 'string' && item.id,
+  );
+  if (list.length === 0) return 0;
+  const at = Date.now();
+  const rows = list.map((item) => ({
+    id: item.id,
+    peerId: typeof item.peerId === 'string' ? item.peerId : '',
+    clientMsgId: typeof item.clientMsgId === 'string' ? item.clientMsgId : '',
+    hiddenAt: at,
+    expireAt: at + 7 * 24 * 60 * 60 * 1000,
+  }));
+  if (isMemory()) {
+    for (const row of rows) mem.hiddenMessages.set(row.id, row);
+    hiddenCacheVersion += 1;
+    return rows.length;
+  }
+  await runInTx('hiddenMessages', 'readwrite', (tx) => {
+    const store = tx.objectStore('hiddenMessages');
+    for (const row of rows) store.put(row);
+    return txDone(tx);
+  });
+  hiddenCacheVersion += 1;
+  return rows.length;
+}
+
+/**
+ * 墓碑索引缓存（v87.4）。
+ *
+ * 总包合并每个会话都要一份墓碑索引来滤掉「本机删过的行」；墓碑表 `getAll` 在慢机上
+ * 实测约 100ms，一轮同步有若干个会话就是几百毫秒，而墓碑表平时几分钟才变一次。
+ *
+ * 可以缓存的前提：墓碑只由本模块写入（`hideMessages` / `purgeHiddenMessages`），
+ * 每次写都会 ++ `hiddenCacheVersion`；读到的索引带着版本号缓存，版本一变立刻重建。
+ * 换账号（`useOwner`）必须清掉，否则会把上一个账号的墓碑带过来。
+ *
+ * 另外挂一个 `HIDDEN_CACHE_TTL_MS` 兜底：同一账号在**别的标签页**删消息不会走到
+ * 这里的版本号（本模块其余内存镜像同样按单标签页使用假设），给缓存一个上限寿命，
+ * 别让别的标签页写的墓碑永远看不到。一轮补全只有几秒，TTL 不会打断它的命中。
+ *
+ * 注意：`hiddenMessageIndex()` 返回的 Set 是**共享只读**对象 —— 调用方只能 `has()`，
+ * 不要往里增删（增删会污染下一次调用的结果）。
+ */
+const HIDDEN_CACHE_TTL_MS = 30_000;
+let hiddenCacheVersion = 0;
+let hiddenCache = null;
+
+export async function listHiddenMessages() {
+  if (isMemory()) return [...mem.hiddenMessages.values()];
+  const rows = await runInTx('hiddenMessages', 'readonly', (tx) => promisify(tx.objectStore('hiddenMessages').getAll()));
+  return Array.isArray(rows) ? rows : [];
+}
+
+/** 返回 { ids:Set, clientIds:Set }，供入站/重放过滤（带版本缓存，见上） */
+export async function hiddenMessageIndex() {
+  if (
+    hiddenCache &&
+    hiddenCache.version === hiddenCacheVersion &&
+    Date.now() - hiddenCache.at < HIDDEN_CACHE_TTL_MS
+  ) {
+    return { ids: hiddenCache.ids, clientIds: hiddenCache.clientIds };
+  }
+  const rows = await listHiddenMessages();
+  const ids = new Set();
+  const clientIds = new Set();
+  for (const row of rows) {
+    if (row?.id) ids.add(String(row.id));
+    if (row?.clientMsgId) clientIds.add(String(row.clientMsgId));
+  }
+  hiddenCache = { version: hiddenCacheVersion, at: Date.now(), ids, clientIds };
+  return { ids, clientIds };
+}
+
+export async function purgeHiddenMessages(at = Date.now()) {
+  const rows = await listHiddenMessages();
+  const expired = rows.filter((row) => Number(row?.expireAt) > 0 && Number(row.expireAt) <= at);
+  if (expired.length === 0) return 0;
+  hiddenCacheVersion += 1;
+  if (isMemory()) {
+    for (const row of expired) mem.hiddenMessages.delete(row.id);
+    return expired.length;
+  }
+  await runInTx('hiddenMessages', 'readwrite', (tx) => {
+    const store = tx.objectStore('hiddenMessages');
+    for (const row of expired) store.delete(row.id);
+    return txDone(tx);
+  });
+  return expired.length;
+}

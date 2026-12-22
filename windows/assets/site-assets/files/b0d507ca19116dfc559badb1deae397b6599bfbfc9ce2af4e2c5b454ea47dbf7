@@ -1,0 +1,243 @@
+/**
+ * 白名单 HTML 净化器（无依赖，可从聊天栈之外复用）。
+ *
+ * 本文件从 `markdown.js` 抽出（v85 站点 SPA）：聊天消息与文档站正文需要**同一套**
+ * 白名单重建逻辑，但文档站被硬性禁止 import 聊天栈（markdown.js 会连带 media.js /
+ * KaTeX 等一大堆东西）。所以这里只保留「HTML 字符串 → 安全 DocumentFragment」
+ * 这一段纯逻辑，**不 import 任何模块**，谁都能用：
+ *
+ *   - 聊天：markdown.js 解析 marked 输出后调用；
+ *   - 文档站：site/views/docs.js 解析 marked 输出后调用。
+ *
+ * ═══ 安全模型 ═══
+ *
+ * marked 从来不是 sanitizer（它会把原生 HTML 原样吐出来），所以绝不能把 marked 的
+ * 输出直接塞进 innerHTML。这里的做法是：用 DOMParser 在**惰性文档**里解析
+ * （脚本不执行、图片不加载），再按白名单**逐节点重建**成 DocumentFragment ——
+ * 标签、属性、URL scheme 全部重新校验并重新赋值，事件属性（on*）、style、
+ * 未知标签一律丢弃，script/style/iframe/svg/object/form 之类连内容一起丢。
+ * 重建出来的片段里只可能有白名单节点，不存在「字符串过滤漏一个就完蛋」的问题。
+ *
+ * 与 media.js 的关系：站内媒体引用（media:<uuid> / /api/media/<uuid> / 裸 uuid）
+ * 在这里只打 `data-media-id` 标记，真正的带 JWT 拉取由渲染层负责。由于本文件
+ * 不能 import 聊天栈，`mediaIdFrom` 的最小白名单实现直接内联在下面（逻辑与
+ * media.js 保持一致）；将来若要改 UUID 规则，两处需要同步。
+ */
+
+/* ----------------------------- 白名单净化 ----------------------------- */
+
+/** 允许保留的标签（全部是「没有副作用」的排版标签） */
+const ALLOWED_TAGS = new Set([
+  'p', 'br', 'hr', 'div', 'span',
+  'strong', 'b', 'em', 'i', 'del', 's', 'ins', 'u', 'mark', 'small', 'sub', 'sup',
+  'code', 'pre', 'kbd', 'samp', 'var',
+  'blockquote', 'ul', 'ol', 'li',
+  'a', 'img', 'input',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'details', 'summary',
+]);
+
+/** 连内容一起丢弃：这些标签的内容本身要么可执行、要么会去加载外部资源 */
+const DROP_WITH_CONTENT = new Set([
+  'script', 'style', 'link', 'meta', 'base', 'title', 'head',
+  'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'param',
+  'svg', 'math', 'template', 'noscript', 'noembed', 'noframes',
+  'form', 'fieldset', 'legend', 'label', 'select', 'option', 'optgroup',
+  'textarea', 'button', 'datalist', 'output', 'progress', 'meter',
+  'audio', 'video', 'source', 'track', 'canvas', 'map', 'area',
+  'portal', 'dialog', 'marquee', 'plaintext', 'xmp', 'listing',
+]);
+
+/** href 只放行这三种 scheme（javascript:/data:/vbscript:/file: 一律丢弃） */
+const SAFE_HREF_RE = /^(?:https?:|mailto:|tel:)/i;
+/** 外部图片只放行 http(s) 与内联的位图 data: URL（data:image/svg+xml 会带脚本，禁止） */
+const SAFE_IMG_RE = /^(?:https?:|data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,)/i;
+/** 站内媒体引用：media:<uuid> / /api/media/<uuid> / 裸 uuid */
+const MEDIA_REF_RE =
+  /^(?:media:|\/api\/media\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * 与 media.js 的 `mediaIdFrom` 等价的最小内联实现（本文件不允许 import 聊天栈）。
+ * 输入是 MEDIA_REF_RE 的捕获组（已经是「裸 uuid」形态），这里仍按同一套规则
+ * 去掉 `media:` / `/api/media/` 前缀并转小写，行为保持一致。
+ */
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+function mediaIdFrom(body) {
+  if (typeof body !== 'string') return null;
+  const raw = body.trim();
+  if (!raw) return null;
+  const prefixed = raw.startsWith('media:') ? raw.slice(6) : raw.replace(/^.*\/api\/media\//, '');
+  const match = UUID_RE.exec(prefixed);
+  return match ? match[0].toLowerCase() : null;
+}
+
+/** 去掉藏在协议里的控制字符与空白（`java\tscript:` 这类老把戏） */
+function stripSchemeNoise(value) {
+  return String(value).replace(/[\u0000-\u0020\u007f-\u009f]/g, '');
+}
+
+function safeHref(raw) {
+  const cleaned = stripSchemeNoise(raw);
+  return SAFE_HREF_RE.test(cleaned) ? String(raw).trim() : '';
+}
+
+function safeImageSrc(raw) {
+  const cleaned = stripSchemeNoise(raw);
+  return SAFE_IMG_RE.test(cleaned) ? cleaned : '';
+}
+
+function isSafeClass(raw) {
+  // 只保留语言标记（将来接高亮插件时用得上），其它 class 一律丢弃
+  return /^language-[a-z0-9_+-]{1,32}$/i.test(String(raw));
+}
+
+function isSafeDimension(raw) {
+  return /^\d{1,4}(?:\.\d{1,2})?(?:px|%)?$/.test(String(raw).trim());
+}
+
+/**
+ * 预过滤：把**真实标签内部**的 on* 事件属性摘掉。
+ *
+ * 这不是安全边界（真正的边界是下面的白名单重建）。它解决一个很实际的噪音问题：
+ * DOMParser 在惰性文档里解析 `<img onerror=…>` 时，浏览器仍会检查并报告
+ * 「Executing inline event handler violates CSP」，于是每来一条敌意消息，
+ * 控制台/CSP 上报里就会多一条 script-src-attr 违规 —— 明明是我们要挡的东西，
+ * 却看起来像应用在尝试执行内联脚本。
+ *
+ * 正则只匹配「<tag ... >」内部的属性串，所以代码块里被转义成 &lt;button onclick=…&gt;
+ * 的示例文本不会被动到。
+ */
+const TAG_WITH_ATTRS_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+const HANDLER_ATTR_RE = /(^|\s)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+
+function preStripHandlers(html) {
+  return String(html).replace(TAG_WITH_ATTRS_RE, (whole, name, attrs) => {
+    if (!attrs || !/\son[a-z]+\s*=/i.test(attrs)) return whole;
+    return `<${name}${attrs.replace(HANDLER_ATTR_RE, ' ')}>`;
+  });
+}
+
+/**
+ * 把不可信 HTML 变成只含白名单节点的 DocumentFragment。
+ * @param {string} html
+ * @param {Document} [doc] 仅测试用，可注入另一个宿主文档
+ */
+export function sanitizeHtml(html, doc = document) {
+  const parsed = new DOMParser().parseFromString(preStripHandlers(html), 'text/html');
+  const fragment = doc.createDocumentFragment();
+  rebuild(parsed.body, fragment, doc);
+  return fragment;
+}
+
+function rebuild(source, target, doc) {
+  for (let node = source.firstChild; node; node = node.nextSibling) {
+    // 1) 文本：永远安全
+    if (node.nodeType === 3) {
+      target.appendChild(doc.createTextNode(node.nodeValue ?? ''));
+      continue;
+    }
+    // 2) 注释、CDATA、处理指令：直接丢
+    if (node.nodeType !== 1) continue;
+
+    const tag = node.tagName.toLowerCase();
+    if (DROP_WITH_CONTENT.has(tag)) continue;
+
+    // 3) 白名单外的标签：脱掉壳，内容继续过一遍（例如 <font>x</font> → x）
+    if (!ALLOWED_TAGS.has(tag)) {
+      rebuild(node, target, doc);
+      continue;
+    }
+
+    // 4) 特殊标签需要「有意义的属性」才能成立
+    if (tag === 'a') {
+      const href = safeHref(node.getAttribute('href') ?? '');
+      if (!href) {
+        rebuild(node, target, doc); // 没有安全 href 就退化成纯文本
+        continue;
+      }
+      const anchor = doc.createElement('a');
+      anchor.setAttribute('href', href);
+      const title = node.getAttribute('title');
+      if (title) anchor.setAttribute('title', title.slice(0, 200));
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener noreferrer nofollow ugc');
+      rebuild(node, anchor, doc);
+      target.appendChild(anchor);
+      continue;
+    }
+
+    if (tag === 'img') {
+      const rawSrc = node.getAttribute('src') ?? '';
+      const alt = (node.getAttribute('alt') ?? '').slice(0, 200);
+      const image = doc.createElement('img');
+      // 长按保护：标签级 draggable=false（CSS/JS 两层的兜底，详见 longpress.js）
+      image.setAttribute('draggable', 'false');
+      const mediaRef = MEDIA_REF_RE.exec(rawSrc.trim());
+      if (mediaRef) {
+        // 站内媒体：这里只打标记，由渲染层用带 JWT 的 fetch 换成 blob: URL
+        image.dataset.mediaId = mediaIdFrom(mediaRef[1]) ?? mediaRef[1];
+      } else {
+        const src = safeImageSrc(rawSrc);
+        if (!src) {
+          // 不安全/不支持的图片地址：退化成替代文字，而不是留一个会加载的空 img
+          const fallback = doc.createElement('span');
+          fallback.className = 'md__img-failed';
+          fallback.textContent = alt ? `[图片: ${alt}]` : '[图片地址不受支持]';
+          target.appendChild(fallback);
+          continue;
+        }
+        image.setAttribute('src', src);
+      }
+      image.setAttribute('alt', alt);
+      const title = node.getAttribute('title');
+      if (title) image.setAttribute('title', title.slice(0, 200));
+      image.setAttribute('loading', 'lazy');
+      image.setAttribute('decoding', 'async');
+      image.setAttribute('referrerpolicy', 'no-referrer');
+      for (const dim of ['width', 'height']) {
+        const value = node.getAttribute(dim);
+        if (value && isSafeDimension(value)) image.setAttribute(dim, value.trim());
+      }
+      target.appendChild(image);
+      continue;
+    }
+
+    if (tag === 'input') {
+      // GFM 任务列表：只允许「禁用且只读」的复选框
+      if ((node.getAttribute('type') ?? '').toLowerCase() !== 'checkbox') continue;
+      const box = doc.createElement('input');
+      box.setAttribute('type', 'checkbox');
+      box.setAttribute('disabled', '');
+      box.setAttribute('aria-hidden', 'true');
+      if (node.hasAttribute('checked')) box.setAttribute('checked', '');
+      target.appendChild(box);
+      continue;
+    }
+
+    const element = doc.createElement(tag);
+
+    if (tag === 'code' || tag === 'pre') {
+      const lang = node.getAttribute('class');
+      if (lang && isSafeClass(lang.trim())) element.setAttribute('class', lang.trim());
+    } else if (tag === 'ol') {
+      const start = node.getAttribute('start');
+      if (start && /^-?\d{1,6}$/.test(start.trim())) element.setAttribute('start', start.trim());
+    } else if (tag === 'th' || tag === 'td') {
+      const align = node.getAttribute('align');
+      if (align && /^(?:left|right|center|justify)$/i.test(align)) {
+        element.setAttribute('align', align.toLowerCase());
+      }
+      for (const span of ['colspan', 'rowspan']) {
+        const value = node.getAttribute(span);
+        if (value && /^\d{1,3}$/.test(value)) element.setAttribute(span, value);
+      }
+    } else if (tag === 'details') {
+      if (node.hasAttribute('open')) element.setAttribute('open', '');
+    }
+
+    rebuild(node, element, doc);
+    target.appendChild(element);
+  }
+}

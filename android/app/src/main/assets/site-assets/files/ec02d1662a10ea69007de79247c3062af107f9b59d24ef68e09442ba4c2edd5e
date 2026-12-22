@@ -1,0 +1,226 @@
+/**
+ * 「转发到 …」目标选择器。
+ *
+ * 设计取舍：**目标必须从本机会话里选**，不提供「输入 ID 转发」。
+ * 原因和「添加好友」一致（v13）：平台不允许向任意 ID 发送消息，
+ * 私聊要先成为好友、群聊要还在群里；让用户手打 ID 只会得到一轮 not_friend / not_group_member。
+ * 列表里已经按 sendState() 标出「不能发」的行并写明原因，比发出去再报错友好得多。
+ *
+ * 组件只做三件事：列出会话、收集选择、把已经拼好的信封交给 actions.js 的 sendEnvelope()。
+ * 乐观发送（落库 → outbox → 先渲染 → 再走 WS）全部复用那条唯一通道，
+ * 这样转发消息和普通消息在断线补偿、重试、会话预览上的行为完全一致。
+ */
+
+import { avatarUrl } from '../api.js';
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+import { store } from '../store.js';
+import { sendState } from '../groups.js';
+import { sendEnvelope } from '../actions.js';
+import { buildForwardEnvelope } from '../forward.js';
+import { avatar } from './avatar.js';
+import { openDialog } from './dialog.js';
+import { ANNOUNCEMENT_PEER_ID } from './announcement-panel.js';
+
+/** 私聊/群聊之外的「会话」不能作为转发目标：平台公告是本机只读页 */
+function isForwardablePeer(peer) {
+  if (!peer || peer.kind === 'system') return false;
+  return peer.id !== ANNOUNCEMENT_PEER_ID;
+}
+
+/** 会话头像：只有真的传过头像才发请求（否则每条列表行都会留一个 404） */
+function peerAvatarOf(peer) {
+  const isGroup = peer.kind === 'group';
+  const version = isGroup
+    ? Number(peer.group?.avatar_updated_at) || 0
+    : Number(peer.avatarUpdatedAt) || 0;
+  return avatar({
+    name: peer.name,
+    seed: peer.id,
+    kind: isGroup ? 'group' : peer.kind === 'bot' ? 'bot' : 'user',
+    size: 'md',
+    showBadge: peer.kind === 'bot' && peer.badgeHidden !== true,
+    ...(version > 0 ? { src: avatarUrl(isGroup ? 'group' : peer.kind === 'bot' ? 'bot' : 'user', peer.id, version) } : {}),
+  });
+}
+
+/**
+ * 打开目标选择器并发起转发。
+ *
+ * @param {{
+ *   title?: string,                 // 合并转发时的「聊天记录」标题（默认「聊天记录」）
+ *   messages?: Array<object>,       // 合并转发：选中的消息（顺序即节点顺序）
+ *   envelope?: object,              // 单条转发：已经拼好的信封（优先于 messages）
+ *   sourcePeerId?: string,          // 来源会话（只用于展示，不阻止转发回原会话）
+ *   mode?: 'single' | 'merge',      // 决定 toast 文案
+ *   nameOf?: (message: object) => string, // 发送者取名回调（群名片优先由调用方决定）
+ *   onSent?: (peer: object) => void,      // 发送成功后的回调（多选工具条靠它退出选择模式）
+ * }} [options]
+ * @returns {{ close: () => void, panel: HTMLElement } | null}
+ */
+export function openForwardDialog(options = {}) {
+  const mode = options.mode === 'single' ? 'single' : 'merge';
+
+  const envelope =
+    options.envelope ??
+    (Array.isArray(options.messages) && options.messages.length > 0
+      ? buildForwardEnvelope(options.messages, {
+          title: options.title,
+          source: options.source,
+          nameOf: options.nameOf,
+        })
+      : null);
+
+  if (!envelope) {
+    // 走到这里说明选中的内容全被裁掉了（例如未 ACK 的本地消息）：
+    // 明说「没有可转发的内容」，不要让用户对着一个空选择器发呆
+    toast('没有可转发的内容', { tone: 'warn' });
+    return null;
+  }
+
+  const dialogTitle = options.dialogTitle ?? (mode === 'single' ? '转发到' : '合并转发到');
+  const sourcePeer = options.sourcePeerId ? store.state.peers.get(options.sourcePeerId) : null;
+
+  const searchInput = el('input', {
+    class: 'input fwd-target__search-input',
+    type: 'search',
+    placeholder: '搜索会话名或 ID',
+    'aria-label': '搜索要转发到的会话',
+    autocomplete: 'off',
+    spellcheck: false,
+    maxlength: 64,
+  });
+
+  const listBox = el('div', { class: 'fwd-target__list scroll', role: 'group', 'aria-label': '可转发到的会话' });
+  const emptyBox = el('p', { class: 'fwd-target__empty', hidden: true });
+
+  /** 发送中锁：避免连点两行发出去两条一样的记录 */
+  let busy = false;
+
+  async function pick(peer, row) {
+    if (busy) return;
+    busy = true;
+    row?.classList.add('is-busy');
+    try {
+      // sendEnvelope 自己会 toast 失败原因（禁言 / 已退群 / 不是好友 / 断线排队），
+      // 因此失败时这里**不关闭**对话框：用户可以直接换一个目标，不用重新点一遍转发。
+      const sent = await sendEnvelope(peer.ck ?? peer.id, envelope);
+      if (!sent) return;
+      dialog.close();
+      toast(mode === 'single' ? '已转发' : '已合并转发', {
+        tone: 'ok',
+        title: mode === 'single' ? '转发成功' : '合并转发成功',
+      });
+      options.onSent?.(peer);
+    } catch {
+      /**
+       * sendEnvelope 自己会把「协议层失败」toast 出来并返回 null；能抛到这里的是
+       * 本地落库异常（配额满 / 隐私模式禁用 IndexedDB）。这时一条都不能静默丢掉。
+       */
+      toast('转发失败，请稍后重试', { tone: 'danger' });
+    } finally {
+      busy = false;
+      row?.classList.remove('is-busy');
+    }
+  }
+
+  function targetRow(peer) {
+    const name = peer.name || (peer.kind === 'group' ? '未命名群聊' : '未命名会话');
+    const state = sendState(peer);
+    const blocked = state.blocked;
+
+    const row = el('button', {
+      type: 'button',
+      class: `fwd-target__row${blocked ? ' is-disabled' : ''}`,
+      disabled: blocked,
+      title: blocked ? state.reason : `转发到 ${name}`,
+      onClick: () => {
+        if (blocked) return; // disabled 的按钮浏览器不会派发 click，这里只是兜底
+        void pick(peer, row);
+      },
+    });
+
+    row.append(peerAvatarOf(peer));
+
+    const body = el(
+      'span',
+      { class: 'fwd-target__body' },
+      el(
+        'span',
+        { class: 'fwd-target__top' },
+        el('span', { class: 'fwd-target__name', text: name }),
+        peer.kind === 'group' ? el('span', { class: 'fwd-target__tag', text: '群' }) : null,
+        peer.kind === 'bot' ? el('span', { class: 'fwd-target__tag fwd-target__tag--bot', text: 'BOT' }) : null,
+      ),
+      // 不能发的时候把原因写在行里：手机上没有 hover，title 提示看不到
+      blocked
+        ? el('span', { class: 'fwd-target__reason', text: state.reason })
+        : el('span', { class: 'fwd-target__id', text: peer.kind === 'group' ? `群号 ${peer.id}` : `ID ${peer.id}` }),
+    );
+    row.append(body);
+    row.append(
+      el('span', { class: 'fwd-target__go', 'aria-hidden': 'true' }, icon(blocked ? 'ban' : 'chevron-right', { size: 14 })),
+    );
+    return row;
+  }
+
+  function paint() {
+    const keyword = searchInput.value.trim().toLowerCase();
+    const peers = [...store.state.peers.values()]
+      .filter((peer) => peer.hidden !== true && isForwardablePeer(peer))
+      // 「最近活跃」优先：转发的目标几乎总是刚聊过的那个人/群，按名称排会让用户翻很久
+      .sort((a, b) => (Number(b.lastAt) || 0) - (Number(a.lastAt) || 0))
+      .filter((peer) => {
+        if (!keyword) return true;
+        const name = String(peer.name ?? '').toLowerCase();
+        return name.includes(keyword) || String(peer.id).toLowerCase().includes(keyword);
+      });
+
+    listBox.replaceChildren(...peers.map(targetRow));
+    const empty = peers.length === 0;
+    emptyBox.hidden = !empty;
+    emptyBox.textContent = keyword
+      ? `没有匹配「${searchInput.value.trim()}」的会话`
+      : '本机还没有可转发的会话。先加好友或建群，再回来转发。';
+  }
+
+  searchInput.addEventListener('input', paint);
+
+  const note = el('p', {
+    class: 'fwd-target__hint',
+    text: `只会转发到本机已有会话；${mode === 'single' ? '接收方会看到一条可点开的消息' : `这份聊天记录共 ${Number(envelope.meta?.count) || 0} 条`}。`,
+  });
+
+  const body = el(
+    'div',
+    { class: 'fwd-target' },
+    searchInput,
+    listBox,
+    emptyBox,
+    note,
+    sourcePeer ? el('p', { class: 'fwd-target__hint', text: `来源会话：${sourcePeer.name}` }) : null,
+  );
+
+  const dialog = openDialog({
+    title: dialogTitle,
+    // 目标选择没有「确认」语义：传 actions 是为了让回车不会误关窗口，
+    // 之后再摘掉 openDialog 默认给的「取消」，只留一个「关闭」。
+    body,
+    cancelText: '取消',
+    actions: [{ label: '关闭', primary: true }],
+  });
+  dialog.panel.querySelector('.dialog__foot > .btn--ghost')?.remove();
+
+  paint();
+  /**
+   * 焦点归位：openDialog 在「选择型」对话框里会把焦点给 .dialog__foot 的第一个按钮，
+   * 而那个按钮（取消）刚被我们摘掉 —— 不补这一步，焦点会落到 body 上，
+   * 用户在搜索框里打字要先点一下。放在 rAF 里是为了排在 openDialog 自己的聚焦之后。
+   */
+  requestAnimationFrame(() => {
+    searchInput.focus();
+    searchInput.select?.();
+  });
+  return dialog;
+}

@@ -1,0 +1,643 @@
+/**
+ * 设置页里的「加密备份」面板。
+ *
+ * 所有密码输入都只存在于对话框的 DOM 与本次调用栈里：
+ *   - 不写 localStorage / IndexedDB；
+ *   - 不放进任何全局 store；
+ *   - 上传的只有 AES-GCM 密文。
+ */
+
+import { api, getToken, humanError, readSession } from '../api.js';
+import {
+  BACKUP_MAX_BYTES,
+  MIN_PASSWORD_CHARS,
+  buildLocalBackup,
+  collectBackupData,
+  compressBackup,
+  decryptBackup,
+  detectBackupFile,
+  downloadBackupBlob,
+  encryptBackup,
+  formatBytes,
+  isWebCryptoAvailable,
+  pinBackupMedia,
+  readBackupZip,
+  readEncryptedBackupFile,
+  readPlainBackupFile,
+  restoreBackup,
+  saveBlob,
+  uploadBackup,
+  validateBackupPassword,
+} from '../backup.js';
+import { createHistoryExportPicker } from './history-export-picker.js';
+import { currentOwner } from '../db.js';
+import { el, fmtFull } from '../dom.js';
+import { icon } from '../icons.js';
+import { reloadLocalData } from '../actions.js';
+import { toast } from '../toast.js';
+import { openConfirmDialog, openDialog } from './dialog.js';
+
+function passwordField({ label, placeholder, autocomplete = 'new-password' }) {
+  return el(
+    'label',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: label }),
+    el('input', {
+      class: 'input',
+      type: 'password',
+      autocomplete,
+      placeholder,
+      spellcheck: false,
+      maxlength: 256,
+    }),
+  );
+}
+
+function statusLine() {
+  return el('p', { class: 'dialog__status', role: 'status', hidden: true });
+}
+
+function setStatus(node, text) {
+  node.hidden = false;
+  node.textContent = text;
+}
+
+function expiryText(row) {
+  const days = Math.ceil((Number(row.expires_at) - Date.now()) / 86_400_000);
+  if (!Number.isFinite(days) || days <= 0) return '即将到期';
+  return days <= 1 ? '剩余不足 1 天' : `剩余 ${days} 天`;
+}
+
+export function createBackupPanel() {
+  const list = el('div', { class: 'backup-list' });
+  const summary = el('span', { class: 'settings__row-desc', text: '读取中…' });
+  const packBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => openPackDialog() },
+    icon('cloud-upload', { size: 14 }),
+    '打包备份',
+  );
+  const refreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm',
+      title: '刷新云端备份列表',
+      'aria-label': '刷新云端备份列表',
+      onClick: () => void refresh(),
+    },
+    icon('refresh-cw', { size: 14 }),
+    '刷新',
+  );
+
+  const cryptoOk = isWebCryptoAvailable();
+  if (!cryptoOk) {
+    packBtn.disabled = true;
+    packBtn.title = '当前页面不是安全上下文，Web Crypto 不可用';
+  }
+
+  const fileInput = el('input', {
+    type: 'file',
+    accept: '.eim,.json,.zip,application/json,application/octet-stream',
+    hidden: true,
+    'data-backup': 'file',
+    // 同一个文件连续导入两次也要能触发：先清空再读
+    onChange: () => {
+      const file = fileInput.files?.[0] ?? null;
+      fileInput.value = '';
+      if (file) void importFile(file);
+    },
+  });
+
+  const exportBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm',
+      'data-backup': 'export',
+      onClick: () => openExportDialog(),
+    },
+    icon('download', { size: 13 }),
+    '导出到文件',
+  );
+
+  const importBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm',
+      'data-backup': 'import',
+      onClick: () => fileInput.click(),
+    },
+    icon('upload', { size: 13 }),
+    '从文件导入',
+  );
+
+  /* ------------------------------- 列表渲染 ------------------------------- */
+
+  function renderRows(backups, limit) {
+    if (!Array.isArray(backups) || backups.length === 0) {
+      list.replaceChildren(
+        el(
+          'div',
+          { class: 'backup-empty' },
+          icon('archive', { size: 22 }),
+          el('span', { text: '还没有云端备份' }),
+          el('span', {
+            class: 'backup-empty__hint',
+            text: '打包后的密文只保留 7 天，密码不离开这台设备。',
+          }),
+        ),
+      );
+      return;
+    }
+
+    list.replaceChildren(
+      ...backups.map((row) =>
+        el(
+          'div',
+          { class: 'backup-row' },
+          el(
+            'div',
+            { class: 'backup-row__main' },
+            el(
+              'div',
+              { class: 'backup-row__title' },
+              el('span', { text: formatBytes(row.size) }),
+              el('span', { class: 'kind-badge kind-badge--official', text: 'AES-256-GCM' }),
+            ),
+            el('span', {
+              class: 'settings__row-desc',
+              text: `${fmtFull(row.created_at)} 创建 · ${expiryText(row)} · 服务端无法解密`,
+            }),
+          ),
+          el(
+            'div',
+            { class: 'backup-row__actions' },
+            el(
+              'button',
+              { type: 'button', class: 'btn btn--sm', onClick: () => openRestoreDialog(row) },
+              icon('shield-check', { size: 13 }),
+              '解密恢复',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn--ghost btn--sm',
+                title: '下载密文（可离线保存，需密码才能打开）',
+                onClick: () => void downloadCiphertext(row),
+              },
+              icon('download', { size: 13 }),
+              '密文',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn--danger btn--ghost btn--icon',
+                title: '删除这份云端备份',
+                'aria-label': `删除 ${formatBytes(row.size)} 的备份`,
+                onClick: () => void removeBackup(row),
+              },
+              icon('trash-2', { size: 14 }),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (Number.isFinite(limit)) {
+      summary.textContent = `已用 ${backups.length} / ${limit} 份 · 每份最多 ${formatBytes(BACKUP_MAX_BYTES)}`;
+    }
+  }
+
+  async function refresh() {
+    const token = getToken();
+    if (!token) {
+      summary.textContent = '登录后才能使用云端备份';
+      renderRows([], NaN);
+      return;
+    }
+    list.replaceChildren(el('p', { class: 'settings__row-desc', text: '读取云端备份列表…' }));
+    try {
+      const data = await api.listBackups(token);
+      renderRows(data.backups, data.limit);
+    } catch (err) {
+      summary.textContent = '读取失败';
+      list.replaceChildren(el('p', { class: 'settings__row-desc', text: humanError(err) }));
+    }
+  }
+
+  /* -------------------------------- 打包上传 ------------------------------- */
+
+  function openPackDialog() {
+    if (!cryptoOk) {
+      toast('Web Crypto 不可用：请用 HTTPS 或 localhost 打开本页', { tone: 'danger' });
+      return;
+    }
+
+    const password = passwordField({
+      label: `备份密码（至少 ${MIN_PASSWORD_CHARS} 位）`,
+      placeholder: '例如：一段只有你记得住的长口令',
+    });
+    const confirm = passwordField({ label: '确认密码', placeholder: '再输入一次' });
+    const status = statusLine();
+
+    const passwordInput = password.querySelector('input');
+    const confirmInput = confirm.querySelector('input');
+
+    openDialog({
+      title: '打包加密备份',
+      desc:
+        '聊天记录会先在浏览器里压缩，再用这个密码派生 AES-256-GCM 密钥加密；' +
+        '只有密文会上传。密码不会离开这台设备，忘记后无法恢复。',
+      body: [
+        password,
+        confirm,
+        el('p', {
+          class: 'dialog__hint',
+          text:
+            '备份包含消息与媒体索引（媒体 id + 服务端地址），图片/语音/文件的二进制不进备份；' +
+            '上传成功后这些媒体会在服务端被钉住，跟这份备份一起到期，恢复后照常能打开。',
+        }),
+        status,
+      ],
+      confirmText: '加密并上传',
+      onSubmit: async () => {
+        if (passwordInput.value !== confirmInput.value) throw new Error('两次输入的密码不一致');
+        const secret = validateBackupPassword(passwordInput.value);
+
+        setStatus(status, '读取本地会话与消息…');
+        const { data } = await collectBackupData({
+          onStep: (text) => setStatus(status, text),
+        });
+        if (data.counts.messages === 0) throw new Error('本机还没有可备份的聊天记录');
+
+        setStatus(status, '压缩成 ZIP…');
+        const zip = await compressBackup(data, {
+          onProgress: (ratio) => setStatus(status, `压缩成 ZIP… ${Math.round(ratio * 100)}%`),
+        });
+
+        setStatus(status, '派生密钥并加密…');
+        const encrypted = await encryptBackup(zip, secret, {
+          onProgress: (ratio) => setStatus(status, `派生密钥并加密… ${Math.round(ratio * 100)}%`),
+        });
+        // 密钥已派生完成，尽早清掉表单里的密码
+        passwordInput.value = '';
+        confirmInput.value = '';
+
+        setStatus(status, '上传密文中…');
+        const backup = await uploadBackup(encrypted.blob, {
+          onProgress: (ratio) => setStatus(status, `上传密文中… ${Math.round(ratio * 100)}%`),
+        });
+
+        /**
+         * 钉住媒体（v18）：备份里只有媒体索引，二进制还在服务端，所以要让这些
+         * 文件活到备份到期，否则「恢复了记录、附件却全打不开」。
+         * 失败不影响备份本身（密文已经传上去了），只如实提示保留期仍按 7 天算。
+         */
+        const mediaCount = Number(data.counts.media) || 0;
+        let pinned = null;
+        if (mediaCount > 0) {
+          setStatus(status, `钉住 ${mediaCount} 个媒体，让它们跟这份备份一起到期…`);
+          pinned = await pinBackupMedia(data, backup.id, {
+            onProgress: (ratio) =>
+              setStatus(status, `钉住媒体… ${Math.round(ratio * 100)}%（${mediaCount} 个）`),
+          });
+        }
+
+        toast(
+          `已加密上传 ${formatBytes(backup.size)} · ${data.counts.messages} 条消息 / ${data.counts.peers} 个会话` +
+            (mediaCount > 0 ? ` · ${mediaCount} 个媒体随备份保留` : ''),
+          { tone: 'ok', title: '备份完成', timeout: 5200 },
+        );
+        if (pinned?.failed) {
+          toast('这部分媒体没能钉住（网络问题）：它们仍按原来的 7 天窗口过期，可以再打包一次补上', {
+            tone: 'warn',
+            title: '媒体保留',
+            timeout: 7000,
+          });
+        } else if (pinned && pinned.skipped > 0) {
+          // skipped = 不是自己的 / 服务端已经不存在的：如实说，不假装全部保留
+          toast(
+            `有 ${pinned.skipped} 个媒体服务端已经没有（或不属于这个账号），只能保留文字部分`,
+            { tone: 'warn', title: '媒体保留', timeout: 6500 },
+          );
+        }
+        await refresh();
+      },
+    });
+  }
+
+  /* -------------------------------- 解密恢复 ------------------------------- */
+
+  /**
+   * 只允许导入同一个账号的备份 —— 本地库是按账号物理隔离的，
+   * 把别人的历史合进来会让「换号看不到旧记录」这条保证失守。
+   */
+  function assertOwner(data) {
+    const ownerId = currentOwner();
+    const sessionId = readSession()?.user?.id;
+    const expected = ownerId ?? sessionId;
+    if (data.owner?.id && expected && data.owner.id !== expected) {
+      throw new Error('这份备份属于另一个账号，不能导入当前账号的本地记录');
+    }
+  }
+
+  /** 合并确认框（云端恢复与本地文件导入共用同一套语义） */
+  function openRestoreConfirm(data, source) {
+    const mediaCount = Array.isArray(data.media) ? data.media.length : 0;
+    openConfirmDialog({
+      title: '恢复这份备份？',
+      desc:
+        `导出于 ${fmtFull(data.exported_at)}，包含 ${data.messages.length} 条消息` +
+        (mediaCount > 0 ? ` / ${mediaCount} 个媒体` : '') +
+        (source ? `（来自 ${source}）` : '') +
+        '。将合并进当前账号的本地记录：已存在的消息会跳过，不会覆盖未读状态与失败标记。' +
+        (mediaCount > 0
+          ? '媒体二进制不在备份里：恢复后按索引里的服务端地址重新取，服务端已经清掉的会显示「已过期」，文字部分不受影响。'
+          : ''),
+      confirmText: '合并到本地',
+      danger: false,
+      onConfirm: async () => {
+        const result = await restoreBackup(data, {
+          onProgress: (ratio) => {
+            if (ratio >= 1) toast('正在从 IndexedDB 重放界面…', { tone: 'info', timeout: 1400 });
+          },
+        });
+        await reloadLocalData();
+        toast(
+          `新增 ${result.importedMessages} 条消息、${result.importedPeers} 个会话` +
+            (result.skippedMessages > 0 ? `，跳过已存在 ${result.skippedMessages} 条` : ''),
+          { tone: 'ok', title: '恢复完成', timeout: 5200 },
+        );
+      },
+    });
+  }
+
+  function openRestoreDialog(row) {
+    const password = passwordField({
+      label: '备份密码',
+      placeholder: '输入打包时设置的密码',
+      autocomplete: 'current-password',
+    });
+    const status = statusLine();
+    const passwordInput = password.querySelector('input');
+
+    openDialog({
+      title: '解密并恢复备份',
+      desc: `${fmtFull(row.created_at)} 创建 · ${formatBytes(row.size)}。下载后在浏览器里解密，密码不会发送给服务器。`,
+      body: [password, status],
+      confirmText: '下载并解密',
+      onSubmit: async () => {
+        if (!passwordInput.value) throw new Error('请输入备份密码');
+
+        setStatus(status, '下载密文…');
+        const cipher = await downloadBackupBlob(row.id);
+
+        setStatus(status, '派生密钥并解密…');
+        const zip = await decryptBackup(cipher, passwordInput.value, {
+          onProgress: (ratio) => setStatus(status, `派生密钥并解密… ${Math.round(ratio * 100)}%`),
+        });
+        passwordInput.value = '';
+
+        setStatus(status, '解析备份内容…');
+        const data = await readBackupZip(zip);
+
+        assertOwner(data);
+
+        // 关掉密码框后再弹确认，避免两个 dialog 叠在一起
+        window.setTimeout(() => openRestoreConfirm(data), 280);
+      },
+    });
+  }
+
+  /* -------------------------------- 单条操作 ------------------------------- */
+
+  async function downloadCiphertext(row) {
+    try {
+      const blob = await downloadBackupBlob(row.id);
+      saveBlob(blob, row.name || 'ephemeral-backup.eim');
+      toast('密文已保存；没有密码同样无法打开', { tone: 'ok', title: '已下载' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '下载失败' });
+    }
+  }
+
+  async function removeBackup(row) {
+    openConfirmDialog({
+      title: '删除云端备份',
+      desc: '删除后这份密文立即从服务器移除，且无法恢复（本地若有下载副本不受影响）。',
+      confirmText: '删除',
+      onConfirm: async () => {
+        const token = getToken();
+        if (!token) throw new Error('登录已过期');
+        try {
+          await api.deleteBackup(token, row.id);
+          toast('已删除这份云端备份', { tone: 'info' });
+          await refresh();
+        } catch (err) {
+          throw new Error(humanError(err));
+        }
+      },
+    });
+  }
+
+  /* -------------------------------- 本地文件 ------------------------------- */
+
+  function openExportDialog() {
+    const encryptBox = el('input', {
+      type: 'checkbox',
+      name: 'encrypt',
+      checked: true,
+      disabled: !cryptoOk,
+    });
+    const encryptLabel = el(
+      'label',
+      { class: 'auth__terms', 'data-backup': 'encrypt-toggle' },
+      el('span', { class: 'checkbox' }, encryptBox),
+      el('span', {
+        text: cryptoOk
+          ? '用密码加密（AES-256-GCM，推荐）：文件被别人拿走也读不出内容'
+          : '当前页面不是安全上下文，只能用明文 JSON 导出',
+      }),
+    );
+
+    const password = passwordField({
+      label: `备份密码（至少 ${MIN_PASSWORD_CHARS} 位）`,
+      placeholder: '例如：一段只有你记得住的长口令',
+    });
+    const confirm = passwordField({ label: '确认密码', placeholder: '再输入一次' });
+    const status = statusLine();
+
+    const passwordInput = password.querySelector('input');
+    const confirmInput = confirm.querySelector('input');
+
+    function syncPassword() {
+      const on = encryptBox.checked;
+      // 用 display 而不是 hidden：.field 自带 display，hidden 属性会被盖掉
+      password.style.display = on ? '' : 'none';
+      confirm.style.display = on ? '' : 'none';
+      passwordInput.disabled = !on;
+      confirmInput.disabled = !on;
+    }
+    encryptBox.addEventListener('change', syncPassword);
+    syncPassword();
+
+    const picker = createHistoryExportPicker();
+    const dialog = openDialog({
+      title: '导出聊天记录到本地文件',
+      desc: '只会导出勾选会话在本机已有的消息和媒体索引；不包含媒体二进制，也不会上传到服务器。',
+      body: [
+        picker.element,
+        encryptLabel,
+        password,
+        confirm,
+        el('p', {
+          class: 'dialog__hint',
+          text:
+            '恢复后按媒体地址回服务器取文件；服务端已过期的媒体会如实显示为「已过期」。需随文件保存媒体字节，请使用「存储」里的聊天记录文件导出。',
+        }),
+        status,
+      ],
+      confirmText: '导出文件',
+      onSubmit: async () => {
+        const scope = picker.selection();
+        const encrypted = encryptBox.checked;
+        let secret = null;
+        if (encrypted) {
+          if (passwordInput.value !== confirmInput.value) throw new Error('两次输入的密码不一致');
+          secret = validateBackupPassword(passwordInput.value);
+        }
+
+        picker.setBusy(true);
+        try {
+          setStatus(status, '读取本地会话与消息…');
+          const { blob, name, counts } = await buildLocalBackup({
+            encrypted,
+            password: secret,
+            conversationKeys: scope.conversationKeys,
+            ownerId: scope.ownerId,
+            onStep: (text) => setStatus(status, text),
+            onProgress: (ratio) =>
+              setStatus(status, `${encrypted ? '加密' : '打包'}中… ${Math.round(ratio * 100)}%`),
+          });
+          // 密钥已派生完成，尽早清掉表单里的密码
+          passwordInput.value = '';
+          confirmInput.value = '';
+
+          saveBlob(blob, name);
+          toast(
+            `已导出 ${formatBytes(blob.size)} · ${counts.messages} 条消息 / ${counts.peers} 个会话` +
+              (Number(counts.media) > 0 ? ` · ${counts.media} 个媒体索引` : '') +
+              (encrypted ? '（需要密码才能打开）' : '（明文 JSON，注意保管）'),
+            { tone: 'ok', title: '已存到下载目录', timeout: 5200 },
+          );
+        } finally {
+          picker.setBusy(false);
+        }
+      },
+    });
+    picker.bind(dialog);
+  }
+
+  /** 输入密码 -> 解密 -> 已校验数据（取消时 reject 一个带 cancelled 标记的错误） */
+  function askPasswordFor(file) {
+    return new Promise((resolve, reject) => {
+      const password = passwordField({
+        label: '备份密码',
+        placeholder: '输入打包时设置的密码',
+        autocomplete: 'current-password',
+      });
+      const status = statusLine();
+      const input = password.querySelector('input');
+
+      openDialog({
+        title: '解密本地备份文件',
+        desc: `${file.name || '备份文件'}（${formatBytes(file.size)}）受密码保护，密码只在这台设备上参与 PBKDF2 派生。`,
+        body: [password, status],
+        confirmText: '解密并读取',
+        onSubmit: async () => {
+          setStatus(status, '派生密钥并解密…');
+          const data = await readEncryptedBackupFile(file, input.value, {
+            onProgress: (ratio) => setStatus(status, `派生密钥并解密… ${Math.round(ratio * 100)}%`),
+          });
+          input.value = '';
+          resolve(data);
+        },
+        onCancel: () => {
+          const err = new Error('已取消导入');
+          err.cancelled = true;
+          reject(err);
+        },
+      });
+    });
+  }
+
+  async function importFile(file) {
+    try {
+      const kind = await detectBackupFile(file);
+      if (kind === 'unknown') {
+        throw new Error('认不出这个文件：既不是栖鸟的 .eim 密文，也不是备份 JSON');
+      }
+      const data = kind === 'plain' ? await readPlainBackupFile(file) : await askPasswordFor(file);
+      assertOwner(data);
+      // 等密码框关掉再弹确认，避免两个 dialog 叠在一起
+      window.setTimeout(() => openRestoreConfirm(data, file.name), 280);
+    } catch (err) {
+      if (err?.cancelled) return;
+      toast(err instanceof Error ? err.message : '文件读取失败', { tone: 'danger', title: '导入失败' });
+    }
+  }
+
+  /* --------------------------------- 组装 --------------------------------- */
+
+  const element = el(
+    'div',
+    { class: 'backup-panel' },
+    el(
+      'div',
+      { class: 'settings__row' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title' }, '云端加密备份'),
+        summary,
+        el('span', {
+          class: 'settings__row-desc',
+          text: cryptoOk
+            ? '密码只在浏览器里参与 PBKDF2 派生；服务端保存的是不透明密文，7 天后自动删除。'
+            : '当前页面不是安全上下文（HTTPS / localhost），Web Crypto 不可用，已禁用打包。',
+        }),
+      ),
+      el('div', { class: 'settings__actions' }, refreshBtn, packBtn),
+    ),
+    el(
+      'div',
+      { class: 'settings__row' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title' }, '本地文件'),
+        el('span', {
+          class: 'settings__row-desc',
+          text: '导出成文件存在自己电脑上：永不过期，也不经过服务端。换设备 / 重装浏览器后从这里导入。加密 .eim 需要密码才能打开，明文 JSON 谁拿到谁能看。',
+        }),
+      ),
+      el('div', { class: 'settings__actions' }, importBtn, exportBtn),
+    ),
+    fileInput,
+    list,
+  );
+
+  void refresh();
+
+  return {
+    element,
+    refresh,
+    destroy() {
+      /* 没有订阅，无需清理 */
+    },
+  };
+}

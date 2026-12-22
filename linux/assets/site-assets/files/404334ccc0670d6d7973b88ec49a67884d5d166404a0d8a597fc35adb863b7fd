@@ -1,0 +1,1769 @@
+/**
+ * 输入区：文字、图片、文件、语音条。
+ *
+ * 职责边界：这里只负责「采集 + 交互」，上传与消息落库在 actions.js。
+ *  - 文字：自适应高度、输入法安全、按会话保存草稿、字节数预警。
+ *  - 图片/文件：隐藏的 <input type="file">，选完立刻交给上层上传。
+ *  - 音频文件：**不默认当语音条**，先问「语音条（压缩）/ 语音条（原音质）/ 文件」。
+ *              「压缩」优先走 WebCodecs 离线编码（几乎瞬时），没有 WebCodecs 时退回等长实时压缩。
+ *              MIDI 一族问「合成语音条 / 文件」（浏览器里没有 MIDI 合成器，见 midi.js），
+ *              名字/MIME 认不出来时再用 `MThd` 字节头兜一次。
+ *  - 语音：点麦克风开始录音（MediaRecorder，Opus 16kbps，最长 60 秒），
+ *          录制中显示计时 + 电平条，点「发送」结束并发送，点「取消」丢弃。
+ *          60 秒只限制录音；音频文件转语音条不限制时长。
+ *
+ * 「正在输入」：只把**开始 / 停止**两个边沿交给上层（`onTyping`），帧格式、4 秒节流在
+ * actions.sendTyping，服务端另有 2 秒限流（见 src/presence/typing.ts）。
+ * 本文件不渲染「对方正在输入」，收到的输入状态由会话头部展示。
+ */
+
+import { openChoiceDialog } from './dialog.js';
+import { openRedPacketDialog } from './red-packet.js';
+import { byteLength, el, isEditable, nextFrame } from '../dom.js';
+import { createDropZone } from '../dropzone.js';
+import { icon } from '../icons.js';
+import { avatar } from './avatar.js';
+import { LIMITS } from '../config.js';
+import { kvGet, kvSet } from '../db.js';
+import { store } from '../store.js';
+import { toast } from '../toast.js';
+import { probeAudioCompression } from '../audio-compression.js';
+import {
+  ACCEPT_ANY,
+  ACCEPT_IMAGE,
+  formatBytes,
+  formatDuration,
+  isMidiFile,
+  isVoiceCandidate,
+  kindOfFile,
+  looksLikeMidi,
+} from '../media.js';
+import {
+  VOICE_MAX_MS,
+  startVoiceRecording,
+  voiceAvailability,
+} from '../recorder.js';
+
+/**
+ * 「引用群消息时自动 @ 发送者」的本机偏好键。
+ *
+ * 为什么存在 IndexedDB 的 kv 里而不是服务端 UserSetting：这是**这台设备**上的输入习惯
+ * （手机想自动 @、桌面不想），不是账号资料；服务端 PATCH /api/friends/settings 也不认这个字段。
+ * friend-panel.js 的设置页写字，composer 读字，两边共用这一个常量。
+ */
+export const QUOTE_AUTO_MENTION_KEY = 'quote.autoMention';
+
+/** 引用条上的类型图标（与消息气泡引用块保持同一套语义） */
+const REPLY_ICON = { text: 'message-square', image: 'image', voice: 'mic', file: 'file-text' };
+
+/**
+ * `@<UID>` 的匹配式（带数字边界）。
+ *
+ * 允许重名之后 `@` 只能按 UID 唯一指向一个人，所以输入框里插入的是 `@<UID> `。
+ * 边界 `(?![0-9])` 是关键：`@12345` 不能把 `@123456` 的一部分当成自己。
+ * 去重、发送前替换（actions.js）与渲染（message-list.js）都按同一口径处理。
+ */
+function mentionIdPattern(id) {
+  return new RegExp(`@${id}(?![0-9])`);
+}
+
+/**
+ * 「GeneralUser GS 音色库是否已在本机」的说明文案缓存。
+ * null = 还没查过；查询本身是异步的（Cache Storage），查一次整个会话都够用。
+ */
+let soundFontCacheNote = null;
+
+/**
+ * @param {{
+ *   onSend: (text: string, mentions?: Array<{ id: string, name: string, kind?: string }>, reply?: object | null) => void,
+ *   onSendFile?: (file: File, options?: { asFile?: boolean, replyTo?: object | null, peer?: object | null }) => void,
+ *   onSendVoice?: (clip: { blob: Blob, mime: string, durationMs: number }, reply?: object | null) => void,
+ *   onSendVoiceFile?: (file: File, reply?: object | null, peer?: object | null) => void,
+ *   onSendMidiVoice?: (file: File, reply?: object | null, mode?: 'soundfont'|'browser', peer?: object | null) => void,
+ *   onCompressAudio?: (
+ *     file: File,
+ *     control: { signal: AbortSignal, onProgress: (position: number, total: number) => void },
+ *     reply?: object | null,
+ *     peer?: object | null,
+ *   ) => Promise<void> | void,
+ *   onCompressAudioFile?: (
+ *     file: File,
+ *     control: { signal: AbortSignal, onProgress: (position: number, total: number) => void, plan: object, onEncoded: () => void },
+ *     reply?: object | null,
+ *     peer?: object | null,
+ *   ) => Promise<void>,
+ *   onTyping?: (active: boolean) => void,
+ * }} options
+ *   onCompressAudio 「语音条（压缩）」：压缩 + 内容缓存探测 + 发送都在 actions.js
+ *                   （要先问服务器有没有压好的同一份，命中就连压缩都不做）。
+ *                   composer 只管进度条、取消按钮与失败降级。
+ *   onTyping 「正在输入」信号：true = 用户正在输入框里打字（每次输入都会通知，节流交给上层）；
+ *            false = 停止（3 秒静默 / 发送 / 清空输入框 / 离开会话）。
+ */
+export function createComposer(options) {
+  const drafts = new Map();
+  let peerId = null;
+  let enabled = true;
+  let composing = false;
+  /** @type {null | Awaited<ReturnType<typeof startVoiceRecording>>} */
+  let recorder = null;
+  let recording = false;
+
+  const counter = el('span', { class: 'composer__count' });
+
+  /* ------------------------------ 引用（回复） ------------------------------ */
+
+  /** 当前引用目标：`{ id, from, from_name, preview, kind }` 或 null（跨端契约见 actions.normalizeReplyTo） */
+  let reply = null;
+  /** 当前引用「可以自动 @ 的人」（群聊、且不是自己发的消息才有；见 message-list 的 mentionCandidateOf） */
+  let replyMention = null;
+  /**
+   * 自动 @ 插进去的那段文本（群聊是 `@<UID> `、私聊是 `@名字 `）。
+   * 用户关掉开关时要把这段**原样撤掉** —— 否则「关闭自动 @」只对下一条生效，
+   * 当前这条引用条里已经写进去的 @ 还在，用户会以为开关没生效。
+   */
+  let autoMentionToken = null;
+  /** 「引用群聊消息时自动 @ 发送者」的本机偏好（默认开） */
+  let autoMention = true;
+  void kvGet(QUOTE_AUTO_MENTION_KEY, true).then((stored) => {
+    // kv 里存的是布尔；老版本/手改过的脏值一律按「开」处理，别让一个坏值把功能关掉
+    autoMention = stored !== false;
+    paintReply();
+  });
+
+  const replyIcon = el('span', { class: 'composer__reply-icon' }, icon('message-square', { size: 13 }));
+  const replyName = el('span', { class: 'composer__reply-name' });
+  const replyPreview = el('span', { class: 'composer__reply-preview' });
+
+  /**
+   * 「自动 @」开关（只在「群聊 + 引用别人的消息」时出现）。
+   *
+   * 为什么放在引用条上而不是设置页：这是**这台设备**的输入习惯，
+   * 而且只在需要它的那一瞬间才有意义（引用条一收起就无所谓了）。
+   * 偏好照样落 IndexedDB 的 kv（QUOTE_AUTO_MENTION_KEY），设置页将来加一行读同一个键即可。
+   */
+  const autoMentionBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'composer__reply-toggle',
+      title: '引用群消息时自动在输入框里 @ 对方（本机偏好）',
+      'aria-pressed': 'true',
+      onClick: () => setAutoMention(!autoMention),
+    },
+    '自动 @',
+  );
+
+  const replyBar = el(
+    'div',
+    { class: 'composer__reply', role: 'status', hidden: true },
+    replyIcon,
+    el('span', { class: 'composer__reply-text' }, replyName, replyPreview),
+    autoMentionBtn,
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--icon composer__reply-close',
+        title: '取消引用（Esc / 空输入时退格）',
+        'aria-label': '取消引用',
+        onClick: () => clearReply(),
+      },
+      icon('x', { size: 13 }),
+    ),
+  );
+
+  function paintReply() {
+    replyBar.hidden = !reply;
+    // 「自动 @」只在「群聊 + 引用的是别人的消息」时才有意义（私聊/@ 自己没有协议语义）
+    autoMentionBtn.hidden = !reply || !replyMention;
+    autoMentionBtn.setAttribute('aria-pressed', autoMention ? 'true' : 'false');
+    autoMentionBtn.classList.toggle('is-on', autoMention);
+    if (!reply) return;
+    replyName.textContent = `回复 ${reply.from_name || '对方'}：`;
+    replyPreview.textContent = reply.preview || '（原消息内容不可用）';
+    replyIcon.replaceChildren(icon(REPLY_ICON[reply.kind] ?? 'message-square', { size: 13 }));
+    replyBar.dataset.kind = reply.kind ?? 'text';
+  }
+
+  /** 清空引用态（发送成功 / Esc / 切会话 / 点关闭按钮都走这里） */
+  function clearReply() {
+    if (!reply) return;
+    reply = null;
+    replyMention = null;
+    autoMentionToken = null;
+    paintReply();
+  }
+
+  /** 取走当前引用：附件等异步链路要在**开始发送时**就锁定引用，并立刻收起引用条 */
+  function takeReply() {
+    const target = reply;
+    if (target) clearReply();
+    return target;
+  }
+
+  /**
+   * 进入引用态。`mention` 由消息流给出（只有群聊、且不是自己发的消息才有）：
+   * 这里再判一次本机偏好 —— 关掉开关的用户不该被偷偷塞一个 @。
+   */
+  function enterReply(next, mention = null) {
+    reply = next && typeof next === 'object' ? next : null;
+    replyMention = mention && typeof mention === 'object' && mention.name ? mention : null;
+    autoMentionToken = null;
+    paintReply();
+    if (!reply) return;
+    if (replyMention && autoMention) insertMention(replyMention, { auto: true });
+    moveCaretToEnd();
+  }
+
+  /**
+   * 「自动 @」开关（本机偏好，落 IndexedDB kv）。
+   *
+   * 关掉时把**这一条**已经自动写进去的 `@名字 ` 撤掉（只撤自己写的那一段，
+   * 用户手动打的 @ 一个字都不动）；打开时对当前这条引用补一次。
+   */
+  function setAutoMention(next) {
+    autoMention = next !== false;
+    void kvSet(QUOTE_AUTO_MENTION_KEY, autoMention).catch(() => {});
+    if (!autoMention) {
+      if (autoMentionToken && input.value.includes(autoMentionToken)) {
+        input.value = input.value.replace(autoMentionToken, '');
+      }
+      autoMentionToken = null;
+      resize();
+      updateCounter();
+      persistDraft();
+    } else if (replyMention) {
+      insertMention(replyMention, { auto: true });
+    }
+    paintReply();
+  }
+
+  /**
+   * 往正文末尾追加一次提及（头像右键「@ 张三」、长按头像、群聊引用自动 @ 共用）。
+   *
+   * 群聊（mentionSource 存在）且 id 是平台数字 id 时插入 `@<UID> `：允许重名之后
+   * **只有 UID 能唯一指向一个人**，展示名（群名片优先）记在 pendingMentions 里，
+   * 发送前再由 actions.js 把正文里的 `@<UID>` 定向换成 `@<展示名>`。
+   * `@全体成员` 仍然是文字（all 不指向某个人）。私聊协议里没有 mentions 段，
+   * 写了也没人解释，所以私聊只追加 `@名字 ` 纯文本。
+   *
+   * @param {{ id?: string, name?: string, kind?: string }} member
+   * @param {{ auto?: boolean }} [options] auto = 这是「引用自动 @」，关开关时要能撤回
+   */
+  function insertMention(member, options = {}) {
+    const name = String(member?.name ?? '').trim();
+    if (!name) return;
+    const id = String(member?.id ?? '');
+    // 群聊里才算「结构化提及」：私聊没有 mentions 段，@全体成员 是文字
+    const structured = Boolean(mentionSource) && /^(\d{5,20}|all)$/.test(id);
+    const token = structured && id !== 'all' ? `@${id} ` : `@${name} `;
+    // 已经 @ 过同一个人就不再重复（连点两次头像不该变成两个 @）
+    const already = structured && id !== 'all'
+      ? mentionIdPattern(id).test(input.value)
+      : input.value.includes(token);
+    if (!already) {
+      const needsSpace = input.value.length > 0 && !/\s$/.test(input.value);
+      input.value = `${input.value}${needsSpace ? ' ' : ''}${token}`;
+      if (options.auto) autoMentionToken = `${needsSpace ? ' ' : ''}${token}`;
+    }
+    if (structured) {
+      pendingMentions.set(id, {
+        id,
+        name,
+        kind: id === 'all' ? 'all' : member.kind === 'bot' ? 'bot' : 'user',
+      });
+    }
+    closeMentions();
+    moveCaretToEnd();
+    resize();
+    updateCounter();
+    persistDraft();
+  }
+
+  /** 光标移到末尾并聚焦：追加 @ 之后用户直接接着打字 */
+  function moveCaretToEnd() {
+    const end = input.value.length;
+    try {
+      input.setSelectionRange(end, end);
+    } catch {
+      /* 输入框失能时 setSelectionRange 会抛，忽略即可 */
+    }
+    input.focus();
+  }
+
+  /* --------------------------- 正在输入（typing） --------------------------- */
+
+  /**
+   * 只上报「开始 / 停止」两个边沿，绝不逐键发帧。
+   *
+   * 分工：
+   *   - 这里采集意图：输入框非空 = 在打字（每次输入都通知，上层按 4 秒重发一次心跳）；
+   *     3 秒静默 / 发送消息 / 清空输入框 / 离开会话 = 停止；
+   *   - 帧格式与 4 秒节流在 actions.sendTyping，服务端（src/presence/typing.ts）
+   *     对同一 (用户, 会话) 另有 2 秒限流。
+   * 输入框被删空时不发「开始」——删到空本身就等于停止。
+   */
+  const TYPING_IDLE_MS = 3000;
+
+  /** 这一轮是否已经通知过「开始输入」：停止信号只在开始过之后发一次 */
+  let typingAnnounced = false;
+  /** 停止输入的倒计时：换会话 / 发送 / 清空 / 销毁都要收掉，不留悬挂定时器 */
+  let typingIdleTimer = 0;
+
+  function clearTypingTimer() {
+    window.clearTimeout(typingIdleTimer);
+    typingIdleTimer = 0;
+  }
+
+  /** 用户正在打字：通知上层并重启「停止输入」倒计时 */
+  function markTyping() {
+    if (!peerId) return;
+    typingAnnounced = true;
+    clearTypingTimer();
+    typingIdleTimer = window.setTimeout(() => {
+      typingIdleTimer = 0;
+      stopTyping();
+    }, TYPING_IDLE_MS);
+    options.onTyping?.(true);
+  }
+
+  /** 不再打字：停止输入 / 发送消息 / 清空输入框 / 离开会话都走这里 */
+  function stopTyping() {
+    clearTypingTimer();
+    if (!typingAnnounced) return;
+    typingAnnounced = false;
+    options.onTyping?.(false);
+  }
+
+  /* ------------------------------ 文字输入 ------------------------------ */
+
+  const input = el('textarea', {
+    class: 'composer__input',
+    rows: 1,
+    placeholder: '写点什么…',
+    'aria-label': '消息输入框',
+    spellcheck: false,
+    autocomplete: 'off',
+    onInput: () => {
+      resize();
+      persistDraft();
+      updateCounter();
+      syncMentionQuery();
+      void syncCommandQuery();
+      // 有字 = 在打字；删空/清空 = 立刻停止（不能等 3 秒）
+      if (input.value.trim()) markTyping();
+      else stopTyping();
+    },
+    onCompositionstart: () => {
+      composing = true;
+    },
+    onCompositionend: () => {
+      composing = false;
+      resize();
+    },
+    // 点到别处（另一条消息 / 工具栏）就收起 @ 面板；点面板本身不会触发 blur
+    // （面板按钮在 mousedown 里 preventDefault 了）
+    onBlur: () => closeMentions(),
+    onKeydown: (event) => {
+      // 输入法组字时方向键与回车属于输入法，不抢作候选选择或发送。
+      if (composing || event.isComposing) return;
+      if (handleMentionKeydown(event)) return;
+      /**
+       * 输入框已经清空、但仍挂着引用条时，退格 = 取消引用。
+       *
+       * QQ / 微信的肌肉记忆：引用态下把字删光再按一次退格，是「不回复了」，
+       * 而不是在空输入框里按了个没反应的键。注意必须放在 @ 面板判断之后：
+       * 面板打开时输入框里还有 `@查询词`，退格是在改搜索词，不能收起引用；
+       * 输入法组字过程中同理（composing / isComposing）。
+       */
+      if (
+        event.key === 'Backspace' &&
+        reply &&
+        input.value.length === 0 &&
+        !composing &&
+        !event.isComposing
+      ) {
+        event.preventDefault();
+        clearReply();
+        return;
+      }
+      if (event.key !== 'Enter' || event.shiftKey || composing || event.isComposing) return;
+      event.preventDefault();
+      submit();
+    },
+  });
+
+  const sendBtn = el(
+    'button',
+    {
+      type: 'submit',
+      class: 'btn btn--primary btn--icon btn--send',
+      title: '发送（Enter）',
+      'aria-label': '发送消息',
+    },
+    icon('send', { size: 17 }),
+  );
+
+  /* ------------------------------- @ 提及面板 ------------------------------- */
+
+  /**
+   * 群聊里输入 `@` 弹出成员面板（只在本机做匹配，不发任何请求）。
+   *
+   * 选人后往正文插入 `@<UID> `（`@全体成员` 除外），同时记下 `{ id, name, kind }`；
+   * 发送时只提交「正文里仍然存在」的提及，并在发出前把 `@<UID>` 换成展示名
+   * （见 actions.js 的 normalizeMentions）——这样用户删掉那段文字后不会 mis-send
+   * 一个看不见的 @，接收端与 OneBot 也只会看到可读的 `@昵称`。
+   */
+  let mentionSource = null;
+  /** 待发送的提及（按 id 去重） */
+  const pendingMentions = new Map();
+  let mentionItems = [];
+  let mentionIndex = 0;
+  let mentionVisibleCount = 20;
+  const MENTION_PAGE_SIZE = 20;
+  /** 触发 @ 的那个字符在输入框里的下标 */
+  let mentionStart = -1;
+
+  let commandSource = null;
+  let commandLoader = null;
+  const commandConfigCache = new Map();
+  let commandQueryEpoch = 0;
+  let commandItems = [];
+  let commandIndex = 0;
+  let commandStart = -1;
+  const commandList = el('div', {
+    class: 'composer__mention-list composer__command-list',
+    role: 'listbox',
+    'aria-label': 'Bot 指令建议',
+    hidden: true,
+  });
+  const commandBox = el('div', { class: 'composer__mentions composer__commands', hidden: true }, commandList);
+
+  function closeCommands() {
+    commandQueryEpoch += 1;
+    commandItems = [];
+    commandIndex = 0;
+    commandStart = -1;
+    commandList.replaceChildren();
+    commandList.hidden = true;
+    commandBox.hidden = true;
+  }
+
+  function paintCommandList() {
+    commandList.replaceChildren();
+    let lastBotId = '';
+    commandItems.forEach((item, index) => {
+      if (item.bot.id !== lastBotId) {
+        lastBotId = item.bot.id;
+        commandList.append(el(
+          'div',
+          { class: 'composer__command-heading' },
+          avatar({ name: item.bot.name, seed: item.bot.id, kind: 'bot', size: 'sm' }),
+          el('span', { text: item.bot.name }),
+        ));
+      }
+      commandList.append(el(
+        'button',
+        {
+          type: 'button',
+          class: 'composer__mention composer__command',
+          role: 'option',
+          'aria-selected': index === commandIndex ? 'true' : 'false',
+          onMousedown: (event) => event.preventDefault(),
+          onClick: () => pickCommand(item),
+        },
+        el('span', { class: 'composer__mention-name', text: item.label }),
+        item.description ? el('span', { class: 'composer__mention-meta', text: item.description }) : null,
+      ));
+    });
+    commandList.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function syncCommandQuery() {
+    if (!commandSource || !commandLoader || !enabled || compressing || recording || mentionBox.hidden === false) {
+      closeCommands();
+      return;
+    }
+    const caret = input.selectionStart ?? input.value.length;
+    const before = input.value.slice(0, caret);
+    // 命令必须从消息开头，或者唯一 Bot 提及之后开始；展示名可含空格，`./` 不匹配。
+    const match = /^\s*(?:@(.+)\s+)?([^\s]*)$/.exec(before);
+    if (!match) {
+      closeCommands();
+      return;
+    }
+    const mention = match[1] ?? '';
+    const typed = match[2] ?? '';
+    const available = (commandSource() ?? []).filter((bot) => bot?.kind === 'bot' && bot.id);
+    let candidates = available;
+    if (mention) {
+      const target = mention.toLowerCase();
+      candidates = available.filter((bot) =>
+        String(bot.name ?? '').toLowerCase() === target || String(bot.id) === mention,
+      );
+      if (candidates.length !== 1) {
+        closeCommands();
+        return;
+      }
+    }
+    if (candidates.length === 0) {
+      closeCommands();
+      return;
+    }
+    const epoch = ++commandQueryEpoch;
+    const configs = await Promise.all(candidates.map(async (bot) => {
+      const key = String(bot.id);
+      if (!commandConfigCache.has(key)) {
+        commandConfigCache.set(key, Promise.resolve(commandLoader(bot)).then((result) => {
+          const config = result?.commands ?? result;
+          return config && typeof config === 'object' ? config : null;
+        }).catch(() => {
+          commandConfigCache.delete(key);
+          return null;
+        }));
+      }
+      return { bot, commands: await commandConfigCache.get(key) };
+    }));
+    if (epoch !== commandQueryEpoch || mentionBox.hidden === false) return;
+    const results = [];
+    for (const { bot, commands } of configs) {
+      if (!commands || typeof commands.prefix !== 'string' || !commands.prefix || !typed.startsWith(commands.prefix)) continue;
+      const query = typed.slice(commands.prefix.length).toLowerCase();
+      const mentionsBot = Boolean(mention);
+      for (const item of Array.isArray(commands.items) ? commands.items : []) {
+        const rawText = String(item?.text ?? '').trim();
+        const commandText = rawText.startsWith(commands.prefix) ? rawText.slice(commands.prefix.length) : rawText;
+        if (!commandText || !commandText.toLowerCase().startsWith(query)) continue;
+        const groupHasBot = (mentionSource?.() ?? []).some((entry) => String(entry.id) === String(bot.id));
+        const insertPrefix = commands.require_mention === true && !mentionsBot
+          ? groupHasBot ? `@${bot.id} ` : `@${bot.name} `
+          : '';
+        results.push({
+          bot,
+          command: `${commands.prefix}${commandText}`,
+          description: typeof item.description === 'string' ? item.description : '',
+          label: `${commands.prefix}${commandText}`,
+          insertPrefix,
+          insertMention: commands.require_mention === true && !mentionsBot && groupHasBot,
+        });
+      }
+    }
+    if (results.length === 0) {
+      closeCommands();
+      return;
+    }
+    commandStart = caret - typed.length;
+    commandItems = results.slice(0, 100);
+    commandIndex = 0;
+    paintCommandList();
+    commandList.hidden = false;
+    commandBox.hidden = false;
+  }
+
+  function pickCommand(item) {
+    if (!item || commandStart < 0) {
+      closeCommands();
+      return;
+    }
+    const caret = input.selectionStart ?? input.value.length;
+    const value = `${input.value.slice(0, commandStart)}${item.insertPrefix}${item.command} ${input.value.slice(caret)}`;
+    input.value = value;
+    const nextCaret = commandStart + item.insertPrefix.length + item.command.length + 1;
+    input.setSelectionRange(nextCaret, nextCaret);
+    if (item.insertMention) pendingMentions.set(String(item.bot.id), { id: String(item.bot.id), name: item.bot.name, kind: 'bot' });
+    closeCommands();
+    resize();
+    persistDraft();
+    updateCounter();
+    input.focus();
+  }
+
+  const mentionList = el('div', {
+    class: 'composer__mention-list',
+    role: 'listbox',
+    'aria-label': '选择要 @ 的成员',
+    hidden: true,
+  });
+  const mentionBox = el('div', { class: 'composer__mentions', hidden: true }, mentionList);
+
+  function closeMentions() {
+    closeCommands();
+    mentionItems = [];
+    mentionIndex = 0;
+    mentionVisibleCount = MENTION_PAGE_SIZE;
+    mentionStart = -1;
+    mentionList.replaceChildren();
+    mentionList.hidden = true;
+    mentionBox.hidden = true;
+  }
+
+  function paintMentionList({ keepScroll = false } = {}) {
+    const scrollTop = mentionList.scrollTop;
+    mentionList.replaceChildren();
+    mentionItems.slice(0, mentionVisibleCount).forEach((item, index) => {
+      mentionList.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'composer__mention',
+            role: 'option',
+            'aria-selected': index === mentionIndex ? 'true' : 'false',
+            dataset: {
+              active: index === mentionIndex ? 'true' : 'false',
+              kind: item.id === 'all' ? 'all' : item.kind === 'bot' ? 'bot' : 'user',
+            },
+            // 用 mousedown 抢在 blur 之前处理，否则点一下会先丢焦点再点不到
+            onMousedown: (event) => event.preventDefault(),
+            onClick: () => pickMention(item),
+          },
+          el('span', { class: 'composer__mention-name', text: item.name }),
+          el('span', {
+            class: 'composer__mention-meta',
+            text:
+              item.id === 'all'
+                ? '全体成员'
+                : `${item.kind === 'bot' ? 'Bot · ' : ''}${item.id}`,
+          }),
+        ),
+      );
+    });
+    if (keepScroll) mentionList.scrollTop = scrollTop;
+    else mentionList.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  mentionList.addEventListener('scroll', () => {
+    if (mentionList.hidden || mentionVisibleCount >= mentionItems.length) return;
+    if (mentionList.scrollHeight - mentionList.scrollTop - mentionList.clientHeight < 48) {
+      mentionVisibleCount = Math.min(mentionItems.length, mentionVisibleCount + MENTION_PAGE_SIZE);
+      paintMentionList({ keepScroll: true });
+    }
+  });
+
+  /** 根据光标前的文本决定要不要显示面板 */
+  function syncMentionQuery() {
+    if (!mentionSource || !enabled || compressing || recording) {
+      closeMentions();
+      return;
+    }
+    const caret = input.selectionStart ?? input.value.length;
+    const before = input.value.slice(0, caret);
+    const match = /(^|\s)@([^\s@]{0,20})$/.exec(before);
+    if (!match) {
+      closeMentions();
+      return;
+    }
+    const query = match[2] ?? '';
+    const start = caret - query.length - 1;
+    const pool = mentionSource() ?? [];
+    const needle = query.toLowerCase();
+    const compact = needle.replace(/\s+/g, '');
+    /**
+     * 过滤按「展示名子串」或「UID 前缀」：群里重名的人靠副文案里的 UID 区分，
+     * 展示名里含空格时（如「小明 A&B」）输入其中任意一段连续字符也能命中，
+     * 插入的又始终是 UID，所以空格/特殊字符不会破坏后续匹配。
+     */
+    mentionItems = pool
+      .filter((item) => {
+        if (!item || typeof item.name !== 'string') return false;
+        if (!needle) return true;
+        const name = item.name.toLowerCase();
+        return (
+          name.includes(needle) ||
+          (compact.length > 0 && name.replace(/\s+/g, '').includes(compact)) ||
+          String(item.id).startsWith(needle)
+        );
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    if (mentionItems.length === 0) {
+      closeMentions();
+      return;
+    }
+    mentionStart = start;
+    mentionIndex = 0;
+    mentionVisibleCount = Math.min(MENTION_PAGE_SIZE, mentionItems.length);
+    mentionList.scrollTop = 0;
+    paintMentionList();
+    mentionList.hidden = false;
+    mentionBox.hidden = false;
+  }
+
+  function pickMention(item) {
+    if (!item || mentionStart < 0) {
+      closeMentions();
+      return;
+    }
+    const caret = input.selectionStart ?? input.value.length;
+    /**
+     * 插入的是 `@<UID> `（不是展示名）：允许重名之后，正文里的文字无法唯一定位到人，
+     * UID 才行。展示名只记在 pendingMentions，发送前再换回正文（actions.normalizeMentions）。
+     * `@全体成员` 例外：它不是某个人，协议里也没有对应 UID。
+     */
+    const token = item.id === 'all' ? '@全体成员 ' : `@${item.id} `;
+    input.value = `${input.value.slice(0, mentionStart)}${token}${input.value.slice(caret)}`;
+    const nextCaret = mentionStart + token.length;
+    input.setSelectionRange(nextCaret, nextCaret);
+    if (item.id !== 'all') pendingMentions.set(item.id, { id: item.id, name: item.name, kind: item.kind });
+    else pendingMentions.set('all', { id: 'all', name: '全体成员', kind: 'all' });
+    closeMentions();
+    resize();
+    persistDraft();
+    updateCounter();
+    input.focus();
+  }
+
+  /** @returns true 表示这个按键已被面板消费 */
+  function handleMentionKeydown(event) {
+    if (!commandBox.hidden && commandItems.length > 0) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        commandIndex = (commandIndex + delta + commandItems.length) % commandItems.length;
+        paintCommandList();
+        return true;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        pickCommand(commandItems[commandIndex]);
+        return true;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeCommands();
+        return true;
+      }
+    }
+    if (mentionBox.hidden || mentionItems.length === 0) return false;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      mentionIndex = (mentionIndex + delta + mentionItems.length) % mentionItems.length;
+      if (mentionIndex >= mentionVisibleCount) mentionVisibleCount = mentionIndex + 1;
+      paintMentionList();
+      return true;
+    }
+    if (event.key === 'Enter' || event.key === 'Tab') {
+      event.preventDefault();
+      const item = mentionItems[mentionIndex];
+      if (item) pickMention(item);
+      return true;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMentions();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 发送时取一次提及列表。
+   *
+   * pendingMentions 只记「在面板里选过的人」，但正文里可能还有**手动输入的 `@<UID>`**
+   * （或旧草稿里留下来的），这些没有 pending 记录：这里按 UID（`@全体成员`）重新解析
+   * 一次展示名，避免把一串裸 UID 发出去。正文里已经删掉的提及仍交给
+   * actions.normalizeMentions 过滤。
+   */
+  function takeMentions() {
+    const list = [...pendingMentions.values()];
+    const seen = new Set(list.map((item) => item.id));
+    const pool = mentionSource?.() ?? [];
+    const byId = new Map(pool.map((item) => [String(item.id), item]));
+    for (const match of input.value.matchAll(/@(\d{5,20})(?![0-9])/g)) {
+      const id = match[1];
+      if (!id || seen.has(id)) continue;
+      const item = byId.get(id);
+      if (!item) continue;
+      seen.add(id);
+      list.push({ id, name: item.name, kind: item.kind === 'bot' ? 'bot' : 'user' });
+    }
+    if (!seen.has('all') && input.value.includes('@全体成员')) {
+      list.push({ id: 'all', name: '全体成员', kind: 'all' });
+    }
+    pendingMentions.clear();
+    return list;
+  }
+
+  /* ------------------------------ 附件入口 ------------------------------ */
+
+  function pickFile(fileInput) {
+    if (!enabled || !fileInput) return;
+    fileInput.value = '';
+    fileInput.click();
+  }
+
+  const fileInput = el('input', {
+    type: 'file',
+    class: 'sr-only',
+    accept: ACCEPT_ANY,
+    tabindex: '-1',
+    'aria-hidden': 'true',
+    onChange: (event) => {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (!file) return;
+      void routeAttachment(file);
+    },
+  });
+
+  /**
+   * 选文件与拖拽最终都走这一条：音频/MIDI 不替用户做决定，先问怎么发。
+   *
+   * 顺序很重要：MIDI 必须先判（它也是 `audio/*`，塞进语音条只会得到一个永远播不响的气泡）。
+   * 名字和 MIME 都不像 MIDI 时，再按字节头（`MThd`）兜一次 —— 手机浏览器、没有扩展名、
+   * 或者被系统报成 application/octet-stream 的 .mid 全靠这一步才认出来。
+   */
+  /**
+   * 发送目标：**选文件这一刻**的会话。
+   *
+   * 为什么要锁：MIDI 高质合成要先下 30.8 MB 音色库、长曲还要几十秒编码，音频压缩也要几秒；
+   * 这段时间用户很可能切到别的会话去看消息。若发送时才读 activePeerId，语音条就会飘到
+   * 「切换后」的那个会话（v44 线上反馈）。锁定后 action 层只认这一个会话。
+   */
+  function targetPeer() {
+    return peerId ? store.state.peers.get(peerId) ?? null : null;
+  }
+
+  async function routeAttachment(file) {
+    if (!file) return;
+    // 目标会话在这里就定下来：后面的对话框、合成、编码、上传都按它走
+    const target = targetPeer();
+    const midi = isMidiFile(file) || await looksLikeMidi(file);
+    if (file.size > LIMITS.mediaBytes) {
+      if (!midi && isVoiceCandidate(file)) {
+        await askOversizedAudio(file, target);
+      } else {
+        toast(`单个文件上限 ${Math.round(LIMITS.mediaBytes / 1024 / 1024)} MB`, { tone: 'danger' });
+      }
+      return;
+    }
+    if (midi) {
+      askMidiSendMode(file, target);
+      return;
+    }
+    if (isVoiceCandidate(file)) {
+      askAudioSendMode(file, target);
+      return;
+    }
+    options.onSendFile?.(file, { replyTo: takeReply(), peer: target });
+  }
+
+  /* ------------------------------ 粘贴上传（v75） ------------------------------ */
+
+  /**
+   * 截图 / 复制的图片 / 复制的文件直接粘进聊天。
+   *
+   * 走的是**和拖拽、回形针完全同一条** `routeAttachment()`：音频先问三选一、
+   * MIDI 先问二选一、图片/普通文件直接发 —— 不允许粘贴另开一条发送通道
+   * （否则「粘进来的图」和「选进来的图」会在压缩、缓存、命名上分叉）。
+   *
+   * 三条硬约束：
+   *  1. **纯文本粘贴一个字都不碰**：没有文件就立刻 return，不 preventDefault；
+   *  2. 有文件才 preventDefault（否则浏览器会把图片粘成 `<img>` 富文本、把文件粘成文件名）；
+   *  3. 焦点在**别的**输入框（搜索框、对话框、设置页）时不抢事件 —— 那些地方粘贴文件
+   *     本来就没有意义，抢过来只会让人莫名其妙少了一次粘贴。
+   */
+  function clipboardFiles(data) {
+    const files = [];
+    for (const item of Array.from(data?.items ?? [])) {
+      if (item?.kind !== 'file') continue;
+      const file = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+      if (file && file.size > 0) files.push(normalizePastedFile(file));
+    }
+    if (files.length === 0) {
+      for (const file of Array.from(data?.files ?? [])) {
+        if (file && file.size > 0) files.push(normalizePastedFile(file));
+      }
+    }
+    return files;
+  }
+
+  /**
+   * 剪贴板里的图片通常叫 `image.png`，存下来完全没有辨识度。
+   * 这里补一个带时间的中文名（只影响展示与下载名，不影响内容）。
+   */
+  function normalizePastedFile(file) {
+    const name = String(file.name || '');
+    const mime = String(file.type || '');
+    if (name && name !== 'image.png' && name !== 'blob' && !/^image\.(png|jpe?g)$/i.test(name)) {
+      return file;
+    }
+    const ext = mime.startsWith('image/png')
+      ? 'png'
+      : mime.startsWith('image/jpeg')
+        ? 'jpg'
+        : mime.startsWith('image/webp')
+          ? 'webp'
+          : mime.startsWith('image/gif')
+            ? 'gif'
+            : mime.startsWith('audio/')
+              ? 'webm'
+              : 'bin';
+    const at = new Date();
+    const stamp = `${at.getFullYear()}${String(at.getMonth() + 1).padStart(2, '0')}${String(at.getDate()).padStart(2, '0')}-${String(at.getHours()).padStart(2, '0')}${String(at.getMinutes()).padStart(2, '0')}${String(at.getSeconds()).padStart(2, '0')}`;
+    const prefix = mime.startsWith('image/') ? '粘贴图片' : '粘贴文件';
+    try {
+      return new File([file], `${prefix}-${stamp}.${ext}`, {
+        type: mime || file.type || 'application/octet-stream',
+        lastModified: Date.now(),
+      });
+    } catch {
+      return file;
+    }
+  }
+
+  function onPaste(event) {
+    const data = event.clipboardData;
+    if (!data) return;
+    const files = clipboardFiles(data);
+    if (files.length === 0) return; // 纯文本粘贴：完全放过
+
+    const target = event.target;
+    if (target instanceof HTMLElement && target !== input && isEditable(target)) return;
+
+    event.preventDefault();
+
+    if (!peerId) {
+      toast('先打开一个会话，再粘贴图片或文件', { tone: 'warn' });
+      return;
+    }
+    if (!enabled) {
+      toast('当前会话不能发消息，粘贴的文件也没法发出去', { tone: 'warn' });
+      return;
+    }
+    if (recording || compressing) {
+      toast('正在处理上一条语音，稍等一下再粘贴', { tone: 'warn' });
+      return;
+    }
+    if (files.length > 1) toast('一次粘一个；其余文件已忽略', { tone: 'info' });
+    void routeAttachment(files[0]);
+  }
+
+  document.addEventListener('paste', onPaste);
+
+  /* ------------------------------ 拖拽上传 ------------------------------ */
+
+  const dropZone = createDropZone({
+    canAccept: () => enabled && !recording && !compressing,
+    onReject: () => {
+      // 只读会话本身不会显示浮层（用户看得出来不能发），这里只提醒「正在忙」
+      if (enabled) toast('正在处理上一条语音，稍等一下再拖文件', { tone: 'warn' });
+    },
+    onFiles: (files) => {
+      if (files.length > 1) toast('一次拖一个；其余文件已忽略', { tone: 'info' });
+      void routeAttachment(files[0]);
+    },
+  });
+
+  const imageInput = el('input', {
+    type: 'file',
+    class: 'sr-only',
+    accept: ACCEPT_IMAGE,
+    tabindex: '-1',
+    'aria-hidden': 'true',
+    onChange: (event) => {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (!file) return;
+      if (kindOfFile(file) !== 'image') {
+        toast('这不是图片文件', { tone: 'warn' });
+        return;
+      }
+      options.onSendFile?.(file, { replyTo: takeReply(), peer: targetPeer() });
+    },
+  });
+
+  const attachBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon composer__tool',
+      title: '发送文件',
+      'aria-label': '发送文件',
+      onClick: () => pickFile(fileInput),
+    },
+    icon('paperclip', { size: 16 }),
+  );
+
+  const imageBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon composer__tool',
+      title: '发送图片',
+      'aria-label': '发送图片',
+      onClick: () => pickFile(imageInput),
+    },
+    icon('image', { size: 16 }),
+  );
+
+  /**
+   * Token 红包入口（v24）：私聊与群聊都有，点开的是 components/red-packet.js
+   * 的创建对话框。这里只做「入口 + 目标会话锁定」——
+   * 和选文件一样，进入对话框时锁定当前会话，之后用户切走也不会把红包发到别处。
+   *
+   * 系统会话（本机使用说明）没有红包语义，setPeer 里直接隐藏。
+   */
+  const redPacketBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon composer__tool composer__tool--redpacket',
+      title: '发 Token 红包',
+      'aria-label': '发 Token 红包',
+      onClick: () => {
+        // 禁言 / 还不是好友 / 已退群：输入区已被禁用，这里兜住竞态点击（并说明原因）
+        if (!enabled) {
+          toast('当前会话不能发消息，红包也发不出去', { tone: 'warn' });
+          return;
+        }
+        if (recording || compressing) {
+          toast('正在处理上一条语音，稍等一下再发红包', { tone: 'warn' });
+          return;
+        }
+        const target = targetPeer();
+        if (!target) {
+          toast('先选择一个会话', { tone: 'warn' });
+          return;
+        }
+        openRedPacketDialog({
+          peer: target,
+          onCreated: () => {
+            // 红包消息由 sendEnvelope 走正常发送通道（本地立刻回显）；
+            // 这里只把焦点还给输入框，方便接着写一句话。
+            nextFrame(() => input.focus());
+          },
+        });
+      },
+    },
+    icon('sparkles', { size: 16 }),
+  );
+
+  const micBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon composer__tool composer__tool--mic',
+      title: '录制语音',
+      'aria-label': '录制语音',
+      onClick: () => {
+        void beginRecording();
+      },
+    },
+    icon('mic', { size: 16 }),
+  );
+
+  const tools = el('div', { class: 'composer__tools' }, imageBtn, attachBtn, redPacketBtn, micBtn);
+
+  /* ------------------------------ 录音界面 ------------------------------ */
+
+  const recTime = el('span', { class: 'composer__rec-time', text: '0:00' });
+  const recLevel = el('span', { class: 'composer__rec-level', 'aria-hidden': 'true' });
+  const recDot = el('span', { class: 'composer__rec-dot', 'aria-hidden': 'true' });
+
+  const recCancelBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '取消录音',
+      'aria-label': '取消录音',
+      onClick: () => {
+        void endRecording(false);
+      },
+    },
+    icon('trash-2', { size: 16 }),
+  );
+
+  const recSendBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--primary btn--icon',
+      title: '结束并发送',
+      'aria-label': '结束并发送语音',
+      onClick: () => {
+        void endRecording(true);
+      },
+    },
+    icon('send', { size: 17 }),
+  );
+
+  const recorderBar = el(
+    'div',
+    {
+      class: 'composer__rec',
+      role: 'group',
+      'aria-label': '正在录音',
+      hidden: true,
+    },
+    recDot,
+    recTime,
+    recLevel,
+    el('span', { class: 'composer__rec-hint', text: `最长 ${formatDuration(VOICE_MAX_MS)}` }),
+    recCancelBtn,
+    recSendBtn,
+  );
+
+  /* ------------------------ 音频文件 → 语音条（压缩） ------------------------ */
+
+  /** 正在检测/压缩选中的音频：期间禁止再发消息 / 再选文件 */
+  let compressing = false;
+  /** 压缩可取消（Esc）：abort 后 encodeVoiceFromFile 会 reject 一个 code='aborted' 的错误 */
+  let compressController = null;
+
+  const compressTime = el('span', { class: 'composer__rec-time', text: '0:00' });
+  const compressLabel = el('span', { class: 'composer__rec-hint', text: '正在压缩语音条…' });
+  const compressBar = el(
+    'div',
+    { class: 'composer__rec', role: 'status', 'aria-live': 'polite', hidden: true },
+    el('span', { class: 'composer__rec-dot', 'aria-hidden': 'true' }),
+    compressLabel,
+    compressTime,
+    el('button', {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '取消处理',
+      'aria-label': '取消音频处理',
+      onClick: () => compressController?.abort(),
+    }, icon('x', { size: 16 })),
+  );
+
+  /**
+   * 输入区控件的禁用态**只有一个来源**：会话能不能发（enabled）+ 是不是正在压缩（compressing）。
+   *
+   * 为什么必须收在一个函数里（线上反馈 d51beafc）：压缩期间 store 的 `peers` 事件会一路走到
+   * chat.js 的 `renderSendState()` → `composer.setEnabled()`，那时 `compressing` 还是 true，
+   * 于是四个工具按钮被一起置灰；而 `setCompressing(false)` 原来只恢复了输入框与发送键，
+   * **没人再把工具栏打开** → 图片 / 文件 / 红包 / 录音全部点不动，只能刷新页面才能恢复。
+   * 现在两个入口都调它：谁最后改变状态，谁就把四个按钮一起算一遍。
+   */
+  function syncControls() {
+    const blocked = !enabled || compressing;
+    input.disabled = blocked;
+    sendBtn.disabled = blocked;
+    for (const tool of [attachBtn, imageBtn, redPacketBtn, micBtn]) tool.disabled = blocked;
+  }
+
+  function setCompressing(active) {
+    compressing = active;
+    compressBar.hidden = !active;
+    box.hidden = active;
+    form.dataset.compressing = active ? 'true' : 'false';
+    syncControls();
+    if (!active) {
+      compressTime.textContent = '0:00';
+      resize();
+    }
+  }
+
+  /** 超限源文件只允许先在本机压缩；关闭选择框或处理失败都不发送原件。 */
+  async function askOversizedAudio(file, target) {
+    if (!enabled || recording || compressing) return;
+    const controller = new AbortController();
+    compressController = controller;
+    compressLabel.textContent = '正在检测音频…';
+    setCompressing(true);
+    let plan;
+    try {
+      plan = await probeAudioCompression(file);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        toast(err instanceof Error ? err.message : '无法估算音频大小，已取消发送', { tone: 'danger' });
+      }
+    } finally {
+      if (compressController === controller) {
+        compressController = null;
+        setCompressing(false);
+      }
+    }
+    if (!plan || controller.signal.aborted || !enabled || !form.isConnected) return;
+    openChoiceDialog({
+      title: '音频超过 100 MB，压缩后发送？',
+      desc: `${file.name || '音频'} · ${formatBytes(file.size)} · ${formatDuration(plan.durationMs)}`,
+      hint: `源平均码率约 ${Math.round(plan.sourceBitsPerSecond / 1000)} kbps（含容器）。已从 320、160、80、40、20 kbps 中选择预计不超过 90 MB 的最高档位：${plan.bitrate / 1000} kbps，预计 ${formatBytes(plan.estimatedBytes)}（含封装余量）。压缩会降低音质，保留完整时长，作为文件发送；实际超过 90 MB 则取消发送。`,
+      options: [{
+        label: `压缩为 ${plan.bitrate / 1000} kbps 后发送`,
+        primary: true,
+        onClick: () => void sendCompressedAudioFile(file, plan, target),
+      }],
+    });
+  }
+
+  async function sendCompressedAudioFile(file, plan, target) {
+    if (!enabled || recording || compressing) return;
+    if (!options.onCompressAudioFile) {
+      toast('当前无法压缩超限音频，已取消发送', { tone: 'danger' });
+      return;
+    }
+    const replyForSend = takeReply();
+    const controller = new AbortController();
+    compressController = controller;
+    compressLabel.textContent = `正在压缩音频 · ${plan.bitrate / 1000} kbps…`;
+    setCompressing(true);
+    try {
+      await options.onCompressAudioFile(file, {
+        signal: controller.signal,
+        plan,
+        onProgress: (position, total) => {
+          compressTime.textContent = `${formatDuration(position)} / ${formatDuration(total)}`;
+        },
+        onEncoded: () => {
+          if (compressController === controller) {
+            compressController = null;
+            setCompressing(false);
+          }
+        },
+      }, replyForSend, target);
+    } catch (err) {
+      if (!controller.signal.aborted && err?.code !== 'aborted') {
+        toast(err instanceof Error ? err.message : '音频压缩失败，已取消发送', {
+          tone: 'danger',
+          title: '音频未发送',
+        });
+      }
+    } finally {
+      if (compressController === controller) {
+        compressController = null;
+        setCompressing(false);
+      }
+    }
+  }
+
+  /**
+   * 选中音频文件后先问发送方式（不默认语音条）。
+   * 关闭对话框 = 取消发送，不产生任何消息。
+   *
+   * 三个选项：
+   *   - 语音条（压缩）：压成 Opus 20 kbps 单声道。有 WebCodecs 的浏览器在本机压（不占带宽），
+   *     没有的交给服务端 ffmpeg 压，都不需要「等长实时」；已经是 Opus 的音频不再压第二遍；
+   *   - 语音条（原音质）：原样上传，立即发送，时长不限；
+   *   - 作为文件发送：保留原始文件名，接收方点下载。
+   */
+  function askAudioSendMode(file, target = null) {
+    if (!enabled) return;
+    if (recording || compressing) {
+      // 静默 return 会让「选了文件却什么都没发生」，宁可多说一句
+      toast('正在处理上一条语音，稍等一下再选文件', { tone: 'warn' });
+      return;
+    }
+    openChoiceDialog({
+      title: '这个音频怎么发？',
+      desc: `${file.name || '音频'} · ${formatBytes(file.size)}`,
+      hint: '语音条（压缩）：压成 Opus 20 kbps 单声道，一首 5 分钟的歌约 0.9 MB。有 WebCodecs 的浏览器（新版 Edge/Chrome/Safari）在本机几秒压完；没有的交给服务端压（同样只有几秒，不再出现「音频多长就等多久」）。已经是 Opus 的语音不会再压第二遍。语音条（原音质）：原样上传、立即发送，时长不限。文件：保留文件名，接收方点下载。',
+      options: [
+        { label: '语音条（压缩）', primary: true, onClick: () => void sendAudioAsVoice(file, target) },
+        { label: '语音条（原音质）', onClick: () => options.onSendVoiceFile?.(file, takeReply(), target) },
+        {
+          label: '作为文件发送',
+          onClick: () => options.onSendFile?.(file, { asFile: true, replyTo: takeReply(), peer: target }),
+        },
+      ],
+    });
+  }
+
+  /**
+   * MIDI：浏览器里没有 MIDI 合成器，直接把 .mid 当音频发只会得到一个哑气泡。
+   * 第一步问「合成语音条 / 按文件发送」，选合成之后**再问用哪种合成方案**（v43）。
+   */
+  function askMidiSendMode(file, target = null) {
+    if (!enabled) return;
+    if (recording || compressing) {
+      toast('正在处理上一条语音，稍等一下再选文件', { tone: 'warn' });
+      return;
+    }
+    openChoiceDialog({
+      title: '这个 MIDI 怎么发？',
+      desc: `${file.name || 'MIDI'} · ${formatBytes(file.size)}`,
+      hint: '合成语音条：先解析这个 MIDI，再合成音频并压成语音条（可选高质音色库，或内置快速合成器）。超过 10 分钟的 MIDI 请按文件发送。作为文件：原样发送，对方下载后用专业软件打开。',
+      options: [
+        {
+          label: '合成语音条',
+          primary: true,
+          onClick: () => {
+            // 引用在「第一次选择」时就锁定：后面还要等下载/合成，不该让人中途换引用目标
+            const reply = takeReply();
+            askMidiSynthMode(file, reply, target);
+          },
+        },
+        {
+          label: '作为文件发送',
+          onClick: () => options.onSendFile?.(file, { asFile: true, replyTo: takeReply(), peer: target }),
+        },
+      ],
+    });
+  }
+
+  /**
+   * 合成方案：GeneralUser GS 音色库（高质，要下载 30.8 MB、合成慢）或内置合成器（秒出、音色电子）。
+   *
+   * 「首次需下载 xx MB」这段是**异步**修正的：先按最常见的「没下载过」写死一句
+   * 「首次需下载 30.8 MB」，等 Cache Storage 查完（第一次查可能要几秒，属于存储后端初始化）
+   * 再换成「已缓存」——用户上次下过 30.8 MB，不该再被吓一次。
+   */
+  function askMidiSynthMode(file, reply, target = null) {
+    // 初始文案就写「需要下载」：绝大多数人没下过，不能让对话框第一眼是「查询中…」。
+    // 32,319,396 B 是音色库文件固定后的字节数（soundfont-store.js 的 SOUNDFONT_INFO.bytes），不是估的
+    const downloadNote = el('span', { class: 'btn__sub', text: '首次需下载 30.8 MB 音色库 · 合成较慢' });
+    openChoiceDialog({
+      title: '用哪种方式合成？',
+      desc: `${file.name || 'MIDI'} · ${formatBytes(file.size)}`,
+      hint: 'GeneralUser GS 是 GM 音色库（单声道采样，287 个预设 / 12618 个区）：钢琴会衰减、鼓组是真鼓，弯音轮、延音踏板、音量/表情、调制轮颤音都按 MIDI 事件还原，音色接近专业音源；代价是文件较大、首次要下载，而且长曲合成 + 压 MP3 要几十秒。内置合成器不需要下载、秒出结果，音色是轻量合成器（旋律/和弦/节奏可辨认，但明显偏电子），同样还原弯音轮与踏板。',
+      options: [
+        {
+          label: 'GeneralUser GS（高质）',
+          primary: true,
+          desc: downloadNote,
+          onClick: () => options.onSendMidiVoice?.(file, reply, 'soundfont', target),
+        },
+        {
+          label: '内置合成器（快速）',
+          desc: '无需下载 · 秒出语音条 · 音色是轻量合成器，质量偏低',
+          onClick: () => options.onSendMidiVoice?.(file, reply, 'browser', target),
+        },
+      ],
+    });
+
+    // 异步查缓存：只改这段说明，不重开对话框
+    describeSoundFontCache(downloadNote);
+  }
+
+  /** 把「首次需下载 30.8 MB」/「已缓存」写进选项的第二行（会话内只查一次） */
+  function describeSoundFontCache(node) {
+    const show = (text) => {
+      if (node.isConnected) node.textContent = text;
+    };
+    if (soundFontCacheNote !== null) {
+      show(soundFontCacheNote);
+      return;
+    }
+    import('../soundfont-store.js')
+      .then(({ soundFontStatus }) => soundFontStatus())
+      .then((status) => {
+        // 只缓存「已缓存」这个结论：否定结果不缓存 —— 用户很可能刚在这个会话里下完，
+        // 下次打开对话框要能立刻变成「已缓存」（正面查询本身已经很快，缓存已打开）
+        if (!status.cached) return;
+        soundFontCacheNote = '音色库已缓存到本机 · 合成较慢';
+        show(soundFontCacheNote);
+      })
+      .catch(() => {
+        // 查不到就保留「首次需下载 30.8 MB」这句（宁可多提示一句，也不要假装已缓存）
+      });
+  }
+
+  /** 压缩失败/不支持时降级成「发文件」：绝不让用户以为已经发出去了 */
+  function fallbackToFile(file, reason, replyForSend = null, target = null) {
+    toast(reason, { tone: 'warn', title: '改为文件发送' });
+    options.onSendFile?.(file, { asFile: true, replyTo: replyForSend, peer: target });
+  }
+
+  /**
+   * 「语音条（压缩）」入口。
+   *
+   * 真正的活儿在 actions.js：先按「源文件 + 压缩参数」问服务器有没有压过的同一份，
+   * 命中就直接发（连压缩都不做）；没命中才调用 encodeVoiceFromFile。
+   * 这里只负责三件事：进度条、取消、失败时降级成「按文件发送」。
+   */
+  async function sendAudioAsVoice(file, target = null) {
+    if (!enabled || recording || compressing) return;
+
+    // 引用/目标会话都要在压缩开始前锁定：压缩可能几秒，期间用户可能切走或换引用
+    const replyForSend = takeReply();
+    compressLabel.textContent = '正在压缩语音条…';
+    setCompressing(true);
+    const controller = new AbortController();
+    compressController = controller;
+    try {
+      await options.onCompressAudio?.(
+        file,
+        {
+          signal: controller.signal,
+          onProgress: (position, total) => {
+            compressTime.textContent = `${formatDuration(position)} / ${formatDuration(total)}`;
+          },
+        },
+        replyForSend,
+        target,
+      );
+    } catch (err) {
+      compressController = null;
+      setCompressing(false);
+      if (err?.code !== 'aborted') {
+        // 降级成文件时引用仍然算数：用户引用的是「这条消息」，不是「这种发法」
+        fallbackToFile(
+          file,
+          err instanceof Error ? err.message : '无法把这个音频压成语音条',
+          replyForSend,
+          target,
+        );
+      }
+      return;
+    }
+    compressController = null;
+    setCompressing(false);
+  }
+
+  /* -------------------------------- 结构 -------------------------------- */
+
+  const box = el('div', { class: 'composer__box' }, tools, input, sendBtn);
+
+  const form = el(
+    'form',
+    {
+      class: 'composer',
+      autocomplete: 'off',
+      onSubmit: (event) => {
+        event.preventDefault();
+        submit();
+      },
+    },
+    replyBar,
+    box,
+    mentionBox,
+    commandBox,
+    recorderBar,
+    compressBar,
+    el(
+      'div',
+      { class: 'composer__foot' },
+      el(
+        'div',
+        { class: 'composer__hint' },
+        el('span', { class: 'kbd', text: 'Enter' }),
+        el('span', { text: '发送' }),
+        el('span', { class: 'muted', text: '·' }),
+        el('span', { class: 'kbd', text: 'Shift + Enter' }),
+        el('span', { text: '换行' }),
+        el('span', { class: 'muted', text: '· 记录仅保存在本机' }),
+      ),
+      counter,
+    ),
+    fileInput,
+    imageInput,
+  );
+
+  /* ------------------------------- 文字逻辑 ------------------------------ */
+
+  /** 输入框最小高度（单行） */
+  const INPUT_MIN_HEIGHT = 36;
+  /**
+   * 输入框最大高度：到顶后不再长高，改为框内滚动。
+   *
+   * 为什么要上限：群聊 + 移动端时，输入框无限长会把消息列表挤到看不见；
+   * 168px ≈ 7 行（行高 1.55 × 15px），足够贴一段代码/一条长消息，又不抢视野。
+   */
+  const INPUT_MAX_HEIGHT = 168;
+
+  /** 随内容自动加高（到 INPUT_MAX_HEIGHT 为止），换行/删除/粘贴都会触发 */
+  function resize() {
+    // 录音 / 压缩期间输入框是 hidden 的：scrollHeight 会算成 0，先清掉内联高度，
+    // 回到可见状态时再重新量（见 setRecordingUi / setCompressing）
+    if (box.hidden) {
+      input.style.height = '';
+      return;
+    }
+    input.style.height = 'auto';
+    const content = input.scrollHeight;
+    const next = Math.max(INPUT_MIN_HEIGHT, Math.min(content, INPUT_MAX_HEIGHT));
+    input.style.height = `${next}px`;
+    // 到顶以后允许框内滚动，并把状态暴露给样式（滚动条 / 顶部提示）
+    input.dataset.grown = content > INPUT_MAX_HEIGHT ? 'true' : 'false';
+  }
+
+  function updateCounter() {
+    const bytes = byteLength(input.value);
+    if (bytes > 2048) {
+      counter.textContent = `${bytes} / ${LIMITS.bodyBytes} B`;
+      counter.dataset.over = bytes > LIMITS.bodyBytes ? 'true' : 'false';
+      counter.hidden = false;
+    } else {
+      counter.hidden = true;
+    }
+  }
+
+  function persistDraft() {
+    if (!peerId) return;
+    if (input.value) drafts.set(peerId, input.value);
+    else drafts.delete(peerId);
+  }
+
+  function submit() {
+    if (!enabled || recording || compressing) return;
+    const text = input.value.trim();
+    if (!text) return;
+    if (byteLength(text) > LIMITS.bodyBytes) {
+      toast('单条消息上限 32 KiB，请拆分后发送', { tone: 'danger' });
+      return;
+    }
+    closeMentions();
+    // 引用随这一条一起发出去；发完就收起引用条（失败的消息在气泡上有「重试」，meta 仍带引用）
+    options.onSend(text, takeMentions(), takeReply());
+    input.value = '';
+    // 发出去了就不再是「正在输入」：立刻告诉对端，别等 3 秒静默
+    stopTyping();
+    if (peerId) drafts.delete(peerId);
+    resize();
+    updateCounter();
+    sendBtn.dataset.sent = 'true';
+    window.setTimeout(() => {
+      sendBtn.dataset.sent = 'false';
+    }, 560);
+    nextFrame(() => input.focus());
+  }
+
+  /* ------------------------------- 语音逻辑 ------------------------------ */
+
+  function setRecordingUi(active) {
+    recording = active;
+    box.hidden = active;
+    recorderBar.hidden = !active;
+    form.dataset.recording = active ? 'true' : 'false';
+    micBtn.classList.toggle('is-recording', active);
+    if (active) {
+      recTime.textContent = '0:00';
+      recLevel.style.setProperty('--level', '0');
+    } else {
+      // 回到输入态：按当前草稿重新量一次高度，避免停在单行高度
+      resize();
+    }
+  }
+
+  async function beginRecording() {
+    if (!enabled || recording || compressing) return;
+
+    const availability = voiceAvailability();
+    if (!availability.ok) {
+      if (availability.reason === 'insecure') {
+        toast('语音需要 HTTPS 或 localhost 才能使用麦克风（用局域网 IP 的 http 打开时不可用）', {
+          tone: 'danger',
+          title: '无法录音',
+        });
+      } else {
+        toast('这个浏览器不支持录音', { tone: 'danger', title: '无法录音' });
+      }
+      return;
+    }
+
+    try {
+      recorder = await startVoiceRecording({
+        onTick: (elapsed) => {
+          recTime.textContent = formatDuration(elapsed);
+          // 最后 5 秒换个颜色提示要自动结束
+          recTime.dataset.warn = elapsed > VOICE_MAX_MS - 5000 ? 'true' : 'false';
+        },
+        onLevel: (level) => {
+          recLevel.style.setProperty('--level', String(Math.max(0.04, level)));
+        },
+        onLimit: () => {
+          // 到达 60 秒上限：自动结束并发送（stop() 幂等，这里不必等）
+          void endRecording(true);
+        },
+      });
+    } catch (err) {
+      recorder = null;
+      toast(err instanceof Error ? err.message : '无法开始录音', { tone: 'danger', title: '无法录音' });
+      return;
+    }
+
+    setRecordingUi(true);
+  }
+
+  /**
+   * @param {boolean} send true = 发送，false = 丢弃
+   */
+  async function endRecording(send) {
+    const handle = recorder;
+    if (!handle) return;
+    recorder = null;
+    setRecordingUi(false);
+
+    let clip = null;
+    try {
+      if (send) clip = await handle.stop();
+      else {
+        handle.cancel();
+        await handle.stop();
+      }
+    } catch {
+      clip = null;
+    }
+
+    if (!send) return;
+    if (!clip || clip.tooShort || !clip.blob || clip.blob.size === 0) {
+      toast('录音太短，已丢弃', { tone: 'info' });
+      return;
+    }
+    options.onSendVoice?.(clip, takeReply());
+  }
+
+  function onGlobalKeydown(event) {
+    if (event.key !== 'Escape') return;
+    if (recording) {
+      event.stopPropagation();
+      void endRecording(false);
+      return;
+    }
+    // 压缩中按 Esc = 取消（音频不发送，也不会留下半截消息）
+    if (compressing) {
+      event.stopPropagation();
+      compressController?.abort();
+      return;
+    }
+    // 任一候选面板打开时 Esc 归输入框自己的 keydown 处理；本监听在捕获阶段必须让路。
+    if (!mentionBox.hidden || !commandBox.hidden) return;
+    // Esc 撤掉引用态：引用条是「待发送状态」，按 Esc 的第一意图就是别引用了
+    if (reply) {
+      event.stopPropagation();
+      clearReply();
+    }
+  }
+  document.addEventListener('keydown', onGlobalKeydown, true);
+
+  updateCounter();
+
+  return {
+    element: form,
+    input,
+
+    setPeer(nextPeerId) {
+      if (peerId === nextPeerId) return;
+      persistDraft();
+      // 换会话前把上一轮的「正在输入」收掉，否则对端会一直停在那个状态
+      stopTyping();
+      peerId = nextPeerId;
+      input.value = nextPeerId ? drafts.get(nextPeerId) ?? '' : '';
+      // 系统会话与 Bot 会话没有「发红包」语义：红包只能发给可领取的人类（私聊）或群
+      const redPacketPeerKind = store.state.peers.get(nextPeerId)?.kind;
+      redPacketBtn.hidden = redPacketPeerKind === 'system' || redPacketPeerKind === 'bot';
+      // 提及属于「这条草稿」：换会话就清掉，避免把 A 群的 @ 带到 B 群
+      pendingMentions.clear();
+      // 引用属于「上一条要回的消息」：到了另一个会话还挂着引用条，发出去就是错的引用
+      clearReply();
+      closeMentions();
+      resize();
+      updateCounter();
+      void syncCommandQuery();
+    },
+
+    /**
+     * 进入引用态（右键「引用」/ 左滑气泡）。
+     * @param {null | { id: string, from: string, from_name?: string, preview?: string, kind?: string }} target
+     * @param {null | { id: string, name: string, kind?: string }} [mention] 群聊要自动 @ 的人
+     */
+    setReply(target, mention = null) {
+      enterReply(target, mention);
+    },
+
+    /** 追加提及（右键头像「@ 张三」、手机长按头像）：群聊写 `@<UID> `，私聊写 `@名字 ` */
+    appendMention(member) {
+      insertMention(member);
+    },
+
+    /**
+     * 「引用群聊消息时自动 @ 发送者」的本机偏好（默认开）。
+     * 设置页/聊天页想接一个开关时直接调它，读写的是同一个 kv 键（QUOTE_AUTO_MENTION_KEY）。
+     */
+    setAutoMention(next) {
+      setAutoMention(next);
+    },
+
+    /** 当前偏好（测试与设置页回显用） */
+    get autoMention() {
+      return autoMention;
+    },
+
+    /** 当前引用目标（未引用时为 null） */
+    get reply() {
+      return reply;
+    },
+
+    /**
+     * 设置 @ 面板的候选来源（群聊才有；私聊传 null 关闭该能力）。
+     * @param {null | (() => Array<{ id: string, name: string, kind?: string }>)} source
+     */
+    setMentionSource(source) {
+      mentionSource = typeof source === 'function' ? source : null;
+      if (!mentionSource) closeMentions();
+    },
+
+    /** Bot 指令建议来源以及按权限读取配置的回调 */
+    setCommandSource(source, loader) {
+      commandSource = typeof source === 'function' ? source : null;
+      commandLoader = typeof loader === 'function' ? loader : null;
+      commandConfigCache.clear();
+      closeCommands();
+      if (commandSource && commandLoader) void syncCommandQuery();
+    },
+
+    refreshCommandSuggestions() {
+      void syncCommandQuery();
+    },
+
+    setEnabled(nextEnabled, placeholder) {
+      enabled = Boolean(nextEnabled);
+      if (!enabled) closeMentions();
+      else void syncCommandQuery();
+      // 被禁言/退群的瞬间可能正好在打字：同一出口把「正在输入」收掉
+      if (!enabled) stopTyping();
+      // 禁用态统一算（含「正在压缩」这一项）：压缩结束后 setCompressing(false) 会再算一次，
+      // 所以这里不能只写死 input/sendBtn，否则工具栏会留在置灰状态
+      syncControls();
+      form.classList.toggle('is-disabled', !enabled);
+      if (placeholder) input.placeholder = placeholder;
+      else input.placeholder = enabled ? '写点什么…' : '无法发送消息';
+      // 失能时正在录音就取消，避免对着一个已被禁用的会话说话
+      if (!enabled && recording) void endRecording(false);
+    },
+
+    focus() {
+      if (enabled) input.focus();
+    },
+
+    /** 挂载/布局变化后重算一次输入框高度与字数（未挂载时 scrollHeight 恒为 0） */
+    refreshLayout() {
+      resize();
+      updateCounter();
+    },
+
+    clear() {
+      input.value = '';
+      pendingMentions.clear();
+      closeMentions();
+      stopTyping();
+      resize();
+      updateCounter();
+    },
+
+    /** 视图销毁时调用：释放麦克风、取消压缩与全局监听 */
+    destroy() {
+      // 离开会话时如果刚还在打字，替对端把指示器收掉（离线/断线时 sendTyping 会静默跳过）
+      stopTyping();
+      document.removeEventListener('keydown', onGlobalKeydown, true);
+      document.removeEventListener('paste', onPaste);
+      dropZone.destroy();
+      if (recorder) {
+        recorder.cancel();
+        recorder = null;
+      }
+      if (compressing) compressController?.abort();
+      compressController = null;
+      closeMentions();
+      recording = false;
+    },
+
+    get value() {
+      return input.value;
+    },
+
+    get isRecording() {
+      return recording;
+    },
+
+    get isCompressing() {
+      return compressing;
+    },
+  };
+}

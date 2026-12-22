@@ -1,0 +1,1100 @@
+/**
+ * 会话独立设置页（v75，#13/#14）。
+ *
+ * 路由：
+ *   - `/chat/:id/settings`        → 用户 / Bot 会话
+ *   - `/chat/group/:id/settings`  → 群会话
+ *   Lead 在 main.js 里调用 `createChatSettingsView({ peerId, kind })`。
+ *
+ * 内容：
+ *   - 会话资料头（头像 / 名字 / 类型 / 成员数）；
+ *   - 备注 / 群备注 + 置顶 + 免打扰：本地即时生效，并 PUT /api/contacts/prefs
+ *     （置顶与免打扰长期保留、绑定账号；备注云端只是短期副本）；
+ *   - 群会话：群成员（可跳 /user）、邀请成员、群公告、群设置、管理员审核入口、
+ *     清空聊天记录、退出/解散、删除会话；
+ *   - 用户会话：复制 ID、查看主页、清空聊天记录、删除会话、删除好友。
+ *
+ * v75.2 的语义边界：
+ *   - 清空聊天记录 = 删本机消息，**会话行保留**；
+ *   - 删除会话 = 删本机消息并把会话从列表隐藏，**好友关系不动**；
+ *   - 删除好友 = 只解除服务端好友关系，**会话与聊天记录保留**。
+ *
+ * 所有用户内容只走 textContent；错误统一 humanError() + toast。
+ */
+
+import { api, avatarUrl, contactCk, getToken, humanError } from '../api.js';
+import { copyText, el, truncate } from '../dom.js';
+import { icon } from '../icons.js';
+import { chatPath, navigate } from '../router.js';
+import { store } from '../store.js';
+import { toast } from '../toast.js';
+import { avatar } from '../components/avatar.js';
+import { openConfirmDialog, openDialog } from '../components/dialog.js';
+import { createGroupPanel } from '../components/group-panel.js';
+import {
+  openAnnouncementDialog,
+  openGroupAccessDialog,
+  openGroupSettingsDialog,
+  openInviteDialog,
+  openLeaveOrDisbandDialog,
+  pickAndUploadGroupAvatar,
+} from '../components/group-dialogs.js';
+import {
+  clearHistory,
+  deleteConversation,
+  markPeerNotFriend,
+  refreshGroupMembers,
+  refreshGroupView,
+} from '../actions.js';
+import { groupConvKey, isGroupConv, rawGroupIdOf } from '../conversation.js';
+import {
+  isAdminRole,
+  memberCountText,
+  memberName,
+  roleLabel,
+  sortMembers,
+} from '../groups.js';
+import * as db from '../db.js';
+
+const NOTE_MAX = 64;
+const MEMBER_PREVIEW = 12;
+
+let styleReady = false;
+
+function ensureStyle() {
+  if (styleReady) return;
+  styleReady = true;
+  if (document.querySelector('link[data-user-style], link[href$="/user.css"]')) return;
+  const link = el('link', { rel: 'stylesheet', href: '/assets/css/user.css' });
+  link.dataset.userStyle = 'true';
+  document.head.append(link);
+}
+
+function callApi(name, ...args) {
+  const fn = api[name];
+  if (typeof fn !== 'function') {
+    const err = new Error(`这个功能还没有就绪（api.${name}）`);
+    err.code = 'unsupported';
+    throw err;
+  }
+  return fn.apply(api, args);
+}
+
+function clampNote(value) {
+  return Array.from(String(value ?? '').trim()).slice(0, NOTE_MAX).join('');
+}
+
+function roleBadge(member) {
+  const label = roleLabel(member?.role);
+  if (member?.role === 'owner') {
+    return el('span', { class: 'badge badge--accent cs__role' }, icon('crown', { size: 10 }), label);
+  }
+  if (member?.role === 'admin') {
+    return el('span', { class: 'badge cs__role' }, icon('shield', { size: 10 }), label);
+  }
+  return el('span', { class: 'badge cs__role', text: label });
+}
+
+export function createChatSettingsView({ peerId: rawPeerId, kind: rawKind } = {}) {
+  ensureStyle();
+
+  const raw = String(rawPeerId ?? '').trim();
+  const isGroup = rawKind === 'group' || isGroupConv(raw);
+  const targetId = isGroup ? rawGroupIdOf(raw) : raw;
+  const ck = isGroup ? groupConvKey(targetId) : targetId;
+
+  let peer = store.state.peers.get(ck) ?? null;
+  let remoteGroup = null;
+  let remoteMembers = [];
+  let remoteProfile = null;
+
+  let pref = { note: null, muted: false, pinned: false };
+  let noteDirty = false;
+  let muted = false;
+  // v79：置顶与免打扰同一条 contactPrefs 行，随账号同步（local 权威 → 云端副本）
+  let pinned = false;
+  let cloudDirty = false;
+  let destroyed = false;
+  let leavingHandled = false;
+  let saveTimer = 0;
+  let saving = false;
+  let pendingSave = false;
+  let groupRefreshTimer = 0;
+  /** F4 的成员面板（含「我的头衔 / 改名片」）；同一时间只保留一个 */
+  let groupPanel = null;
+
+  const unsubscribers = [];
+  const selfId = () => store.state.session?.user?.id ?? null;
+
+  /* ------------------------------- 基础数据 -------------------------------- */
+
+  function groupData() {
+    return peer?.group ?? remoteGroup ?? {};
+  }
+
+  function members() {
+    if (Array.isArray(peer?.members)) return peer.members;
+    return Array.isArray(remoteMembers) ? remoteMembers : [];
+  }
+
+  function myRole() {
+    return peer?.group?.my_role ?? remoteGroup?.my_role ?? '';
+  }
+
+  function displayName() {
+    if (isGroup) return groupData().name || peer?.name || `群 ${targetId}`;
+    return peer?.name || remoteProfile?.name || `用户 ${targetId}`;
+  }
+
+  function kindOfSession() {
+    if (isGroup) return 'group';
+    if (peer?.kind === 'bot') return 'bot';
+    if (remoteProfile?.kind === 'bot') return 'bot';
+    return 'user';
+  }
+
+  function kindLabel() {
+    return { group: '群聊', bot: 'Bot', user: '用户' }[kindOfSession()] ?? '会话';
+  }
+
+  function peerView() {
+    if (peer && !isGroup) return peer;
+    if (peer) {
+      return {
+        ...peer,
+        name: displayName(),
+        group: { ...groupData(), ...(peer.group || {}) },
+        members: members(),
+      };
+    }
+    return {
+      id: targetId,
+      name: displayName(),
+      kind: isGroup ? 'group' : kindOfSession(),
+      group: groupData(),
+      members: members(),
+      ...(remoteProfile?.avatar_updated_at
+        ? { avatarUpdatedAt: remoteProfile.avatar_updated_at }
+        : {}),
+    };
+  }
+
+  function avatarSrc() {
+    if (isGroup) {
+      const version = groupData().avatar_updated_at;
+      return version ? avatarUrl('group', targetId, version) : '';
+    }
+    const kind = kindOfSession();
+    const version = peer?.avatarUpdatedAt ?? remoteProfile?.avatar_updated_at;
+    return version ? avatarUrl(kind === 'bot' ? 'bot' : 'user', targetId, version) : '';
+  }
+
+  function userPath(id = targetId) {
+    const query = isGroup ? `?from=${encodeURIComponent(`group:${targetId}`)}` : '';
+    return `/user/${encodeURIComponent(id)}${query}`;
+  }
+
+  function backToChat() {
+    const kind = isGroup ? 'group' : kindOfSession();
+    navigate(chatPath(targetId, kind));
+  }
+
+  /* --------------------------------- 页面骨架 ------------------------------- */
+
+  const root = el('div', {
+    class: 'settings scroll chat-settings',
+    dataset: { settingsPeer: targetId, settingsKind: isGroup ? 'group' : kindOfSession() },
+    'aria-label': '会话设置',
+  });
+  const inner = el('div', { class: 'settings__inner chat-settings__inner' });
+  root.append(inner);
+
+  if (!targetId) {
+    inner.append(
+      el(
+        'div',
+        { class: 'user-page__error' },
+        icon('message-square', { size: 24 }),
+        el('h1', { text: '缺少会话 ID' }),
+        el('p', { text: '这个链接不完整，返回会话列表重新打开。' }),
+        el('button', { type: 'button', class: 'btn', onClick: () => navigate('/chat') }, '返回会话列表'),
+      ),
+    );
+    return { element: root, destroy() {} };
+  }
+
+  const head = el(
+    'div',
+    { class: 'settings__head chat-settings__head' },
+    el(
+      'div',
+      {},
+      el('h1', { text: '会话设置' }),
+      el('p', { text: isGroup ? '群资料、群管理、备注与本地数据。' : '备注、置顶与本地数据。' }),
+    ),
+    el(
+      'div',
+      { class: 'chat-settings__head-actions' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--sm',
+          dataset: { chatSettingsBack: '' },
+          onClick: () => backToChat(),
+        },
+        icon('message-square', { size: 14 }),
+        '返回聊天',
+      ),
+    ),
+  );
+
+  const hero = el('section', { class: 'cs__hero', 'aria-label': '会话资料' });
+  const heroFooter = el('p', { class: 'cs__hero-hint' });
+
+  /* ------------------------------- 备注 / 免打扰 ----------------------------- */
+
+  const noteLabel = isGroup ? '群备注' : '备注名';
+  const noteInput = el('input', {
+    class: 'input',
+    type: 'text',
+    maxlength: String(NOTE_MAX),
+    value: '',
+    placeholder: isGroup ? '群备注（留空清除）' : '备注名（留空清除）',
+    'aria-label': noteLabel,
+    autocomplete: 'off',
+  });
+  const saveState = el('span', { class: 'cs__save-state', role: 'status', 'aria-live': 'polite' });
+  const muteSwitch = el('button', {
+    type: 'button',
+    class: 'switch',
+    role: 'switch',
+    'aria-checked': 'false',
+    'aria-label': '免打扰',
+  });
+  /** v79：置顶开关（与免打扰并列；公告优先于置顶，文案见下面的说明行） */
+  const pinSwitch = el('button', {
+    type: 'button',
+    class: 'switch',
+    role: 'switch',
+    'aria-checked': 'false',
+    'aria-label': '会话置顶',
+  });
+
+  const noteInputHandler = () => {
+    noteDirty = true;
+    setSaveState('未保存', 'dirty');
+    queueSave(600);
+  };
+  noteInput.addEventListener('input', noteInputHandler);
+  noteInput.addEventListener('blur', () => void flushSave());
+  noteInput.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    void flushSave();
+    noteInput.blur();
+  });
+
+  muteSwitch.addEventListener('click', () => {
+    muted = !muted;
+    muteSwitch.setAttribute('aria-checked', muted ? 'true' : 'false');
+    setSaveState('未保存', 'dirty');
+    void flushSave();
+  });
+
+  pinSwitch.addEventListener('click', () => {
+    pinned = !pinned;
+    pinSwitch.setAttribute('aria-checked', pinned ? 'true' : 'false');
+    setSaveState('未保存', 'dirty');
+    void flushSave();
+  });
+
+  const saveBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => void flushSave() },
+    '保存',
+  );
+
+  const prefSection = el(
+    'section',
+    { class: 'settings__section cs__section' },
+    el('div', { class: 'settings__label', text: isGroup ? '备注与提醒' : '备注与提醒' }),
+    el(
+      'div',
+      { class: 'cs__field' },
+      el(
+        'div',
+        { class: 'field__label' },
+        el('span', { text: noteLabel }),
+        el('span', { class: 'cs__counter', text: `${NOTE_MAX} 字以内` }),
+      ),
+      el('div', { class: 'cs__field-row' }, noteInput, saveBtn),
+      el('span', {
+        class: 'cs__hint',
+        text: `只改你这边看到的${isGroup ? '群名' : '名字'}，不会通知对方；本机立即生效，备注的云端副本最多保留 7 天（置顶 / 免打扰不受此限制）。`,
+      }),
+    ),
+    el(
+      'div',
+      { class: 'settings__row' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title', text: '置顶' }),
+        el('span', {
+          class: 'settings__row-desc',
+          text: '置顶后排在未读公告之后、其它会话之前；与免打扰一样绑定账号，换设备会恢复。',
+        }),
+      ),
+      pinSwitch,
+    ),
+    el(
+      'div',
+      { class: 'settings__row' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title', text: '免打扰' }),
+        el('span', {
+          class: 'settings__row-desc',
+          text: '开启后这个会话不弹提醒、不增加未读、不更新标题；仍会正常收消息。',
+        }),
+      ),
+      muteSwitch,
+    ),
+    el('div', { class: 'cs__save-line' }, saveState),
+  );
+
+  /* --------------------------------- 群成员 -------------------------------- */
+
+  const membersSection = el('section', {
+    class: 'settings__section cs__section cs__members',
+  });
+
+  function memberRow(member, { onPick } = {}) {
+    const id = String(member?.user_id ?? member?.id ?? '').trim();
+    if (!id) return null;
+    const isBotMember = member.kind === 'bot';
+    const src = member.avatar_updated_at
+      ? avatarUrl(isBotMember ? 'bot' : 'user', id, member.avatar_updated_at)
+      : '';
+    const you = String(selfId() ?? '') === id;
+    const name = memberName(member);
+    return el(
+      'button',
+      {
+        type: 'button',
+        class: 'cs__member',
+        title: `打开 ${name} 的用户主页`,
+        onClick: () => {
+          if (onPick) onPick(id);
+          else navigate(userPath(id));
+        },
+      },
+      avatar({
+        name,
+        seed: id,
+        kind: isBotMember ? 'bot' : 'user',
+        size: 'sm',
+        ...(src ? { src } : {}),
+        ...(isBotMember ? { showBadge: member.badge_hidden !== true } : {}),
+      }),
+      el(
+        'span',
+        { class: 'cs__member-main' },
+        el(
+          'span',
+          { class: 'cs__member-name' },
+          el('span', { text: name }),
+          you ? el('span', { class: 'badge cs__you', text: '我' }) : null,
+        ),
+        el(
+          'span',
+          { class: 'cs__member-sub' },
+          el('span', { text: isBotMember ? `Bot · ID ${id}` : `ID ${id}` }),
+        ),
+      ),
+      roleBadge(member),
+      icon('chevron-right', { size: 14 }),
+    );
+  }
+
+  function openAllMembers(sorted) {
+    const dialog = openDialog({
+      title: `群成员（${sorted.length}）`,
+      desc: '点击成员可以打开 TA 的用户主页；群主与管理员还能在主页里设置群名片 / 头衔 / 禁言。',
+      body: [
+        el(
+          'div',
+          { class: 'cs__member-list cs__member-list--dialog' },
+          ...sorted
+            .map((member) =>
+              memberRow(member, {
+                onPick: (id) => {
+                  dialog.close();
+                  navigate(userPath(id));
+                },
+              }),
+            )
+            .filter(Boolean),
+        ),
+      ],
+      cancelText: '关闭',
+      confirmText: '知道了',
+      onSubmit: () => {},
+    });
+  }
+
+  function renderMembersSection() {
+    const list = sortMembers(members());
+    const count = list.length || Number(groupData().member_count) || 0;
+    const listEl = el('div', { class: 'cs__member-list' });
+    for (const member of list.slice(0, MEMBER_PREVIEW)) {
+      const row = memberRow(member);
+      if (row) listEl.append(row);
+    }
+
+    const moreBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm cs__members-more',
+        hidden: list.length <= MEMBER_PREVIEW,
+        onClick: () => openAllMembers(list),
+      },
+      `查看全部 ${list.length} 位成员`,
+    );
+
+    const refreshBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--icon',
+        title: '刷新成员列表',
+        'aria-label': '刷新成员列表',
+        onClick: () => void hydrateGroup({ membersOnly: true }),
+      },
+      icon('refresh-cw', { size: 15 }),
+    );
+
+    membersSection.replaceChildren(
+      el(
+        'div',
+        { class: 'cs__section-head' },
+        el('div', { class: 'settings__label', text: '群成员' }),
+        el('div', { class: 'cs__section-tools' }, el('span', { class: 'cs__count', text: `${count} 位` }), refreshBtn),
+      ),
+      list.length > 0 ? listEl : el('p', { class: 'cs__hint', text: '正在读取群成员…' }),
+      moreBtn,
+    );
+  }
+
+  /* -------------------------------- 群会话操作 ------------------------------ */
+
+  const groupSection = el('section', { class: 'settings__section cs__section cs__groups' });
+
+  function actionRow(title, desc, label, iconName, onClick, danger = false) {
+    return el(
+      'div',
+      { class: 'settings__row' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title', text: title }),
+        el('span', { class: 'settings__row-desc', text: desc }),
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: `btn ${danger ? 'btn--danger' : ''} btn--sm`,
+          onClick,
+        },
+        icon(iconName, { size: 14 }),
+        label,
+      ),
+    );
+  }
+
+  function openMembersPanel() {
+    if (!isGroup) return;
+    // F4 的成员面板：群成员 / 我的头衔 / 群名片 / 禁言 / 踢人 / 拉 Bot 都在这里。
+    groupPanel?.destroy?.();
+    groupPanel = createGroupPanel({
+      peerId: targetId,
+      onClose: () => {
+        groupPanel = null;
+      },
+    });
+    root.append(groupPanel.element);
+  }
+
+  function renderGroupSection() {
+    const group = groupData();
+    const admin = isAdminRole(myRole());
+    const announcement = typeof group.announcement === 'string' ? group.announcement.trim() : '';
+    const rows = [
+      /**
+       * v77：群资料 / 群设置放在群会话的第一行。
+       * 以前它排在成员列表后面（而成员列表又有「查看全部」），手机上要滚很久才看到，
+       * 用户就以为「新 UI 里根本改不了群头像和群名」。
+       */
+      actionRow(
+        '群设置',
+        admin
+          ? '群名、群头像、我在本群的昵称 / 头衔、全员禁言、可搜索性（群主可解散群聊）。'
+          : '群名、群头像、我在本群的昵称；群主与管理员可修改群名 / 头像。',
+        admin ? '编辑' : '查看',
+        'settings',
+        () => openGroupSettingsDialog({ peer: peerView() }),
+      ),
+      actionRow(
+        '群公告',
+        announcement
+          ? `当前公告：${truncate(announcement, 60)}`
+          : '这个群还没有公告；群主与管理员可以发布。',
+        '查看',
+        'megaphone',
+        () =>
+          openAnnouncementDialog({
+            groupId: targetId,
+            group,
+            canEdit: admin,
+          }),
+      ),
+      actionRow(
+        '邀请成员',
+        '把好友或任意账号邀请进这个群；群若开启审核，还要等管理员通过。',
+        '邀请',
+        'user-plus',
+        () => openInviteDialog({ groupId: targetId, groupName: displayName() }),
+      ),
+      actionRow(
+        '群成员',
+        '打开成员面板：查看成员、设置我的头衔 / 群名片、禁言、踢人。',
+        '打开',
+        'users',
+        () => openMembersPanel(),
+      ),
+    ];
+
+    if (admin) {
+      rows.push(
+        actionRow(
+          '进群审核与黑名单',
+          '处理待审核的入群申请、设置审核规则、管理群黑名单。',
+          '管理',
+          'shield',
+          () => openGroupAccessDialog({ peer: peerView() }),
+        ),
+      );
+    }
+
+    groupSection.replaceChildren(
+      el('div', { class: 'settings__label', text: '群资料与成员' }),
+      ...rows,
+    );
+  }
+
+  /* ------------------------------- 本地 / 危险 ------------------------------ */
+
+  const localSection = el('section', { class: 'settings__section cs__section cs__local' });
+
+  function renderLocalSection() {
+    const copyLabel = isGroup ? '复制群号' : '复制 ID';
+    const copyDesc = isGroup ? `群号 ${targetId}：可以发给别人用于搜索 / 邀请。` : `账号 ID ${targetId}：发给对方即可加好友。`;
+    const rows = [
+      actionRow(copyLabel, copyDesc, '复制', 'copy', async () => {
+        const ok = await copyText(targetId);
+        toast(ok ? `${isGroup ? '群号' : '账号 ID'}已复制` : '复制失败', {
+          tone: ok ? 'ok' : 'danger',
+        });
+      }),
+    ];
+
+    if (!isGroup) {
+      rows.push(
+        actionRow(
+          '用户主页',
+          '查看对方的资料卡背景、动态、在线状态；群管理还能设置群名片与禁言。',
+          '打开',
+          'user',
+          () => navigate(userPath()),
+        ),
+      );
+    }
+
+    rows.push(
+      actionRow(
+        '清空聊天记录',
+        '只清空这台设备上的聊天记录；会话仍保留在列表，服务端没有副本，也不会通知对方。',
+        '清空',
+        'trash-2',
+        () => {
+          openConfirmDialog({
+            title: '清空聊天记录',
+            desc: '只会删除这台设备上的聊天记录；会话仍保留在会话列表，服务端没有副本，也不会通知对方。',
+            confirmText: '清空',
+            onConfirm: async () => {
+              await clearHistory(ck);
+            },
+          });
+        },
+        true,
+      ),
+      actionRow(
+        '删除此会话',
+        '从会话列表隐藏并清空本地聊天记录；不会删除好友，之后可从好友列表重新打开。',
+        '删除',
+        'x',
+        () => {
+          openConfirmDialog({
+            title: '删除此会话',
+            desc: `${displayName()} 会从会话列表隐藏，本地聊天记录一并清空；好友关系保留，之后仍可从好友列表打开。`,
+            confirmText: '删除',
+            onConfirm: async () => {
+              await deleteConversation(ck);
+              navigate('/chat', { replace: true });
+            },
+          });
+        },
+        true,
+      ),
+    );
+
+    if (!isGroup && peer?.friend === true) {
+      rows.push(
+        actionRow(
+          '删除好友',
+          '解除双向好友关系，需要重新发送好友申请；会话与本地聊天记录会保留。',
+          '删除好友',
+          'trash-2',
+          () => {
+            openConfirmDialog({
+              title: '删除好友',
+              desc: `删除后「${displayName()}」会从双方的好友列表里消失，需要重新发送好友申请。会话与本地聊天记录不受影响。`,
+              confirmText: '删除好友',
+              onConfirm: async () => {
+                const token = getToken();
+                if (!token) {
+                  toast('登录已过期，请重新登录', { tone: 'danger' });
+                  return;
+                }
+                await api.removeFriend(token, targetId);
+                await markPeerNotFriend(ck);
+                window.dispatchEvent(
+                  new CustomEvent('eim:friend-updated', {
+                    detail: { action: 'removed', friend: { id: targetId, name: displayName() } },
+                  }),
+                );
+                toast('已删除好友；会话与聊天记录仍保留', { tone: 'ok' });
+                renderLocalSection();
+              },
+            });
+          },
+          true,
+        ),
+      );
+    }
+
+    if (isGroup) {
+      const owner = myRole() === 'owner';
+      rows.push(
+        actionRow(
+          owner ? '解散群聊' : '退出群聊',
+          owner
+            ? '解散后所有成员都会收到通知；本地聊天记录仍保留在这台设备上。'
+            : '退出后不再收到这个群的消息；本地聊天记录仍保留在这台设备上。',
+          owner ? '解散' : '退出',
+          'log-out',
+          () => openLeaveOrDisbandDialog({ peer: peerView() }),
+          true,
+        ),
+      );
+    }
+
+    localSection.replaceChildren(
+      el('div', { class: 'settings__label', text: '本地数据与操作' }),
+      ...rows,
+    );
+  }
+
+  /* --------------------------------- 渲染 ---------------------------------- */
+
+  /**
+   * 会话资料头里的「更换群头像」。
+   *
+   * 与群设置对话框共用 `pickAndUploadGroupAvatar()`：点一次 → 系统选图 → 裁剪 → 上传，
+   * 不会出现「选完图又弹一次选择器」（v77 修）。上传成功后服务端会广播 group.updated，
+   * 本页订阅了 peers / group，头像会自己换掉；这里只负责把正在上传的状态反馈出来。
+   */
+  let avatarBusy = false;
+  async function changeGroupAvatar() {
+    if (avatarBusy || !isGroup) return;
+    avatarBusy = true;
+    try {
+      const at = await pickAndUploadGroupAvatar(targetId);
+      if (!at) return;
+      toast('群头像已更新', { tone: 'ok' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '群头像上传失败' });
+    } finally {
+      avatarBusy = false;
+    }
+  }
+
+  function renderHero() {
+    const name = displayName();
+    const kind = kindOfSession();
+    const src = avatarSrc();
+    const meta = [el('span', { class: `badge cs__kind cs__kind--${isGroup ? 'group' : kind}`, text: kindLabel() })];
+
+    if (isGroup) {
+      meta.push(
+        el('span', {
+          class: 'cs__meta',
+          text: memberCountText(peerView()),
+        }),
+      );
+      const role = myRole();
+      if (role) meta.push(el('span', { class: 'cs__meta', text: `我的身份：${roleLabel(role)}` }));
+    } else {
+      meta.push(el('span', { class: 'cs__meta', text: `ID ${targetId}` }));
+    }
+
+    const actions = el('div', { class: 'cs__hero-actions' });
+    if (isGroup) {
+      const admin = isAdminRole(myRole());
+      /**
+       * v77：群头像 / 群名原本只能从「群会话 → 群设置」进，新 UI 里入口埋在长列表下面，
+       * 用户会觉得「没法改群资料」。这里在会话资料头直接给两个动作：
+       *   - 「群资料」所有人可开（群名片/头衔/公告都能看，能改的项只对有权的人显示）；
+       *   - 「更换群头像」只给群主/管理员，点了直接进裁剪器再上传。
+       */
+      actions.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm',
+            title: '打开群资料：群名、群头像、我的群名片 / 头衔、全员禁言',
+            onClick: () => openGroupSettingsDialog({ peer: peerView() }),
+          },
+          icon('settings', { size: 14 }),
+          '群资料',
+        ),
+      );
+      if (admin) {
+        actions.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--primary btn--sm',
+              title: '选择图片并裁剪成群头像（≤512KB）',
+              'aria-label': '更换群头像',
+              onClick: () => void changeGroupAvatar(),
+            },
+            icon('image', { size: 14 }),
+            '更换群头像',
+          ),
+        );
+      }
+    } else {
+      actions.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm',
+            onClick: () => navigate(userPath()),
+          },
+          icon('user', { size: 14 }),
+          '查看主页',
+        ),
+      );
+    }
+
+    hero.replaceChildren(
+      el(
+        'div',
+        { class: 'cs__hero-avatar' },
+        avatar({
+          name,
+          seed: isGroup ? `group:${targetId}` : targetId,
+          kind: isGroup ? 'group' : kind === 'bot' ? 'bot' : 'user',
+          size: 'lg',
+          ...(src ? { src } : {}),
+          ...(kind === 'bot' ? { showBadge: peer?.badgeHidden !== true } : {}),
+        }),
+      ),
+      el(
+        'div',
+        { class: 'cs__hero-main' },
+        el('h2', { class: 'cs__hero-name', text: name }),
+        el('div', { class: 'cs__hero-meta' }, ...meta),
+      ),
+      actions,
+    );
+
+    if (!peer) {
+      heroFooter.textContent = isGroup
+        ? '这个群会话还不在本机，成员与群设置以服务端返回为准。'
+        : '这个会话还不在本机；备注与免打扰仍可保存，聊天记录要等建立会话后才有。';
+      heroFooter.hidden = false;
+    } else {
+      heroFooter.hidden = true;
+      heroFooter.textContent = '';
+    }
+  }
+
+  function setSaveState(text, tone = '') {
+    saveState.textContent = text;
+    if (tone) saveState.dataset.tone = tone;
+    else delete saveState.dataset.tone;
+  }
+
+  function queueSave(delay = 500) {
+    window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => void flushSave(), delay);
+  }
+
+  async function flushSave() {
+    if (destroyed) return;
+    if (saving) {
+      pendingSave = true;
+      return;
+    }
+    const note = clampNote(noteInput.value);
+    if (
+      !cloudDirty &&
+      note === (pref.note ?? '') &&
+      muted === pref.muted &&
+      pinned === pref.pinned
+    ) {
+      noteDirty = false;
+      setSaveState('', '');
+      return;
+    }
+
+    saving = true;
+    pendingSave = false;
+    setSaveState('正在保存…', 'busy');
+    const row = {
+      targetKind: isGroup ? 'group' : 'user',
+      targetId,
+      note,
+      muted: muted === true,
+      pinned: pinned === true,
+      updatedAt: Date.now(),
+    };
+
+    try {
+      try {
+        await db.putContactPref(row);
+      } catch (err) {
+        console.warn('[chat-settings] 写入本地备注失败', err);
+      }
+      await applyPrefToPeer(row);
+      pref = { note: note || null, muted, pinned };
+      noteDirty = false;
+
+      const token = getToken();
+      if (!token) {
+        setSaveState('已保存（未登录云端）', 'ok');
+      } else {
+        try {
+          await api.putContactPref(
+            token,
+            isGroup ? 'group' : 'user',
+            targetId,
+            { note: note || null, muted, pinned },
+          );
+          setSaveState('已保存', 'ok');
+          cloudDirty = false;
+        } catch (err) {
+          cloudDirty = true;
+          setSaveState('云端同步失败（本机已生效）', 'error');
+          toast(humanError(err), { tone: 'danger', title: '云端同步失败（本机已生效）' });
+        }
+      }
+    } catch (err) {
+      setSaveState(humanError(err), 'error');
+      toast(humanError(err), { tone: 'danger', title: '保存备注失败' });
+    } finally {
+      saving = false;
+      if (pendingSave) {
+        pendingSave = false;
+        queueSave(200);
+      }
+    }
+  }
+
+  /** 本地即时生效：会话列表名字 / 静音状态立即更新，不依赖云端往返 */
+  async function applyPrefToPeer(row) {
+    const live = store.state.peers.get(ck);
+    if (!live) return;
+    const serverName =
+      live.serverName ||
+      (live.kind === 'group' ? live.group?.name : live.name) ||
+      live.name ||
+      targetId;
+    const next = {
+      ...live,
+      serverName,
+      note: row.note || '',
+      muted: row.muted === true,
+      // v79：置顶同样即时写回 peer，peerList() 的下一次排序就能把它提到前面
+      pinned: row.pinned === true,
+      name: row.note || serverName || live.name || targetId,
+    };
+    if (live.kind === 'group' && live.group) {
+      next.group = { ...live.group, name: live.group.name || serverName };
+    }
+    try {
+      await db.putPeer(next);
+    } catch (err) {
+      console.warn('[chat-settings] 保存会话备注失败', err);
+    }
+    store.state.peers.set(ck, next);
+    store.emit('peers');
+  }
+
+  async function loadPref() {
+    try {
+      const row = await db.getContactPref(contactCk(isGroup ? 'group' : 'user', targetId));
+      pref = {
+        note: row && typeof row.note === 'string' && row.note ? row.note : null,
+        muted: row?.muted === true,
+        pinned: row?.pinned === true,
+      };
+    } catch (err) {
+      console.warn('[chat-settings] 读取本地备注失败', err);
+      pref = { note: null, muted: false, pinned: false };
+    }
+    if (!noteDirty) noteInput.value = pref.note ?? '';
+    muted = pref.muted === true;
+    muteSwitch.setAttribute('aria-checked', muted ? 'true' : 'false');
+    pinned = pref.pinned === true;
+    pinSwitch.setAttribute('aria-checked', pinned ? 'true' : 'false');
+  }
+
+  async function hydrateGroup({ membersOnly = false } = {}) {
+    const token = getToken();
+    if (!isGroup || !token) return;
+    if (!membersOnly && !peer) {
+      try {
+        const data = await callApi('getGroup', token, targetId);
+        remoteGroup = data?.group ?? null;
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '群资料加载失败' });
+      }
+    }
+    /**
+     * v77：**不管本地有没有 peer 都拉一次最新群资料**。
+     * 之前只在「本机没有这个会话」时才 GET /api/groups/:id，本地群视图一旦是旧的
+     * （比如在别的设备上被降为普通成员、群名/头像刚被改），这里就会一直画旧角色，
+     * 群设置对话框也跟着显示成「没有权限改」——看起来就是「改不了群头像和群名」。
+     */
+    void refreshGroupView(targetId);
+    try {
+      const data = await callApi('listGroupMembers', token, targetId);
+      remoteMembers = Array.isArray(data?.members) ? data.members : [];
+    } catch (err) {
+      if (!membersOnly) toast(humanError(err), { tone: 'danger', title: '群成员加载失败' });
+    }
+    // 有本地会话时让 actions 走 WS 刷新（结果通过 group 帧回写 peer.members）
+    if (peer) void refreshGroupMembers(targetId);
+    renderHero();
+    renderMembersSection();
+    renderGroupSection();
+    renderLocalSection();
+  }
+
+  async function hydrateRemoteUser() {
+    const token = getToken();
+    if (!token) {
+      toast('登录已过期，请重新登录', { tone: 'danger' });
+      return;
+    }
+    if (peer) return;
+    try {
+      const data = await callApi('getUserProfile', token, targetId);
+      remoteProfile = data?.user ?? data;
+      renderHero();
+      renderLocalSection();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '会话资料加载失败' });
+    }
+  }
+
+  /* --------------------------------- 订阅 ---------------------------------- */
+
+  unsubscribers.push(
+    store.subscribe((topic, detail) => {
+      if (destroyed) return;
+      if (topic === 'peers') {
+        peer = store.state.peers.get(ck) ?? null;
+        if (!peer || peer.left === true) {
+          if (!leavingHandled) {
+            leavingHandled = true;
+            navigate('/chat', { replace: true });
+          }
+          return;
+        }
+        renderHero();
+        renderLocalSection();
+        return;
+      }
+      if (isGroup && topic === 'group' && detail?.groupId === targetId) {
+        window.clearTimeout(groupRefreshTimer);
+        groupRefreshTimer = window.setTimeout(() => {
+          if (destroyed) return;
+          peer = store.state.peers.get(ck) ?? peer;
+          renderHero();
+          renderMembersSection();
+          renderGroupSection();
+          renderLocalSection();
+        }, 200);
+      }
+    }),
+  );
+
+  /* -------------------------------- 初始渲染 ------------------------------- */
+
+  inner.append(
+    head,
+    el(
+      'div',
+      { class: 'cs__hero-wrap' },
+      hero,
+      heroFooter,
+    ),
+    prefSection,
+    // v77：群资料 / 群设置排在成员预览之前 —— 手机上成员预览很长，群设置会沉到折叠线以下
+    ...(isGroup ? [groupSection, membersSection] : []),
+    localSection,
+  );
+
+  renderHero();
+  renderLocalSection();
+  if (isGroup) {
+    renderMembersSection();
+    renderGroupSection();
+  }
+  void loadPref();
+  if (isGroup) void hydrateGroup();
+  else void hydrateRemoteUser();
+
+  return {
+    element: root,
+    destroy() {
+      destroyed = true;
+      for (const off of unsubscribers) off();
+      window.clearTimeout(saveTimer);
+      window.clearTimeout(groupRefreshTimer);
+      groupPanel?.destroy?.();
+      groupPanel = null;
+    },
+  };
+}

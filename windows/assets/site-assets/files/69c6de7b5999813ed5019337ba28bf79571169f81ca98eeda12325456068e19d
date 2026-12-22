@@ -1,0 +1,1334 @@
+/**
+ * 登录 / 注册。
+ *
+ * 本版新增（与后端 src/auth/routes.ts 对应）：
+ *   - 自建人机验证：每次敏感请求（登录 / 注册 / 发验证码）都要先做 N 轮 PoW，
+ *     界面显示跨轮次的「总进度」，状态文字附带当前第几次；
+ *   - 注册强制邮箱：配置了 SMTP 的实例必须收验证码，未配置时邮箱仍然必填；
+ *   - 登录两种方式：**邮箱或 5–20 位账号 UID** + 密码，或邮箱 + 验证码；
+ *     用户名允许重名、还能在设置页随时改，因此不再是登录标识（v27，与
+ *     src/auth/store.ts#findByIdentifier 一致：含 @ 当邮箱，纯数字当 UID）；
+ *   - 密码框右侧的眼睛按钮可切换明文显示（仅影响本机显示，不改变提交内容）。
+ *
+ * 视觉：左侧品牌与原则（桌面端），右侧表单卡片；移动端只保留卡片。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+import { toggleTheme } from '../theme.js';
+import { ApiError, api, humanError } from '../api.js';
+import { login, loginWithEmailCode, register } from '../actions.js';
+import { store } from '../store.js';
+import { navigate } from '../router.js';
+import { solvePow, progressText } from '../pow.js';
+import { createPowProgress } from '../components/pow-progress.js';
+
+/**
+ * 「登录后回到哪」（v24，与 main.js 的 RETURN_PATH_KEY 对应）。
+ *
+ * 只接受**同源绝对路径**：`/red/<id>`、`/chat/<id>`、`/settings` 可以；
+ * `//evil.com`、`https://evil.com`、带控制字符的一律拒绝（防开放重定向）。
+ */
+const RETURN_PATH_KEY = 'eim.returnTo';
+
+function safeReturnPath(raw) {
+  const path = String(raw ?? '').trim();
+  if (!path.startsWith('/') || path.startsWith('//') || path.startsWith('/\\')) return null;
+  if (path.includes('\\')) return null;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(path)) return null;
+  return path;
+}
+
+/**
+ * 用户名规则与服务端保持一致（src/auth/store.ts）：
+ * 支持所有语言，只排除 emoji 与不可见控制字符；2–32 个码点；NFC 归一化。
+ *
+ * v27 起用户名只是「昵称」：允许与他人重名、可以随时改，**但不用于登录**；
+ * 注册时仍然必填（登录标识是邮箱或 5–20 位账号 UID）。
+ */
+const USERNAME_MIN_CHARS = 2;
+const USERNAME_MAX_CHARS = 32;
+const EMOJI_RE =
+  /[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Regional_Indicator}\p{Emoji_Modifier}\u20E3\uFE0F\u200D\u{E0020}-\u{E007F}]/u;
+const INVISIBLE_RE = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u;
+const FORMAT_RE = /\p{Cf}/u;
+const ALLOWED_FORMAT_CHARS = new Set(['\u200C', '\u200E', '\u200F', '\u061C']);
+const MEANINGFUL_RE = /[\p{L}\p{N}\p{M}]/u;
+
+/** 与服务端同构的邮箱形态校验（所有权靠验证码证明） */
+const EMAIL_RE =
+  /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+function normalizeUsernameInput(value) {
+  return value.normalize('NFC').trim().replace(/\s+/gu, ' ');
+}
+
+function isValidUsername(value) {
+  const chars = Array.from(value);
+  if (chars.length < USERNAME_MIN_CHARS || chars.length > USERNAME_MAX_CHARS) return false;
+  if (INVISIBLE_RE.test(value)) return false;
+  for (const char of chars) {
+    if (FORMAT_RE.test(char) && !ALLOWED_FORMAT_CHARS.has(char)) return false;
+  }
+  if (EMOJI_RE.test(value)) return false;
+  return MEANINGFUL_RE.test(value);
+}
+
+function isValidEmail(value) {
+  const trimmed = String(value ?? '').trim();
+  return trimmed.length > 0 && trimmed.length <= 254 && EMAIL_RE.test(trimmed);
+}
+
+/**
+ * 密码登录的标识只有两种形态：邮箱，或账号 UID。
+ *
+ * 规则与服务端 src/auth/store.ts#findByIdentifier 的形态判定保持一致：
+ *   * 含 `@` → 当邮箱；
+ *   * 5–20 位十进制且首位非 0 → 当账号 UID（src/auth/store.ts#USER_ID_RE）；
+ *   * 其它一律不合法 —— 用户名只是可改可重名的展示名，不能用来登录。
+ * 这里先在本地挡一层，服务端仍会按「账号或密码错误」统一拒绝（不泄露账号是否存在）。
+ */
+const UID_RE = /^[1-9]\d{4,19}$/;
+
+function isValidLoginIdentifier(value) {
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed) return false;
+  return isValidEmail(trimmed) || UID_RE.test(trimmed);
+}
+
+/** 带「眼睛」按钮的输入框：密码框旁边一键看明文 */
+function secretInput({ name, placeholder, autocomplete, label, maxlength = 128 }) {
+  const input = el('input', {
+    class: 'input input--secret',
+    type: 'password',
+    name,
+    autocomplete,
+    placeholder,
+    maxlength,
+    'aria-label': label,
+  });
+
+  const toggle = el('button', {
+    type: 'button',
+    class: 'input-eye',
+    title: '显示密码',
+    'aria-label': '显示密码',
+    'aria-pressed': 'false',
+    onClick: (event) => {
+      // 阻止冒泡，避免 label 的默认行为顺带把焦点跳到输入框再触发一次
+      event.preventDefault();
+      event.stopPropagation();
+      const visible = input.type === 'password';
+      input.type = visible ? 'text' : 'password';
+      toggle.replaceChildren(icon(visible ? 'eye-off' : 'eye', { size: 16 }));
+      toggle.setAttribute('aria-pressed', visible ? 'true' : 'false');
+      toggle.setAttribute('aria-label', visible ? '隐藏密码' : '显示密码');
+      toggle.title = visible ? '隐藏密码' : '显示密码';
+      input.focus({ preventScroll: true });
+      const end = input.value.length;
+      try {
+        input.setSelectionRange(end, end);
+      } catch {
+        /* 某些浏览器在 type 切换瞬间不允许设置选区 */
+      }
+    },
+  });
+  toggle.append(icon('eye', { size: 16 }));
+
+  return {
+    input,
+    toggle,
+    element: el(
+      'label',
+      { class: 'field' },
+      el('span', { class: 'field__label', text: label }),
+      el('div', { class: 'input-affix' }, input, toggle),
+    ),
+  };
+}
+
+export function createAuthView() {
+  let mode = 'login'; // login | register
+  let loginMethod = 'password'; // password | email_code
+  let config = null; // GET /api/auth/config
+  /** 平台能力是否已经拿到：loading | ready | failed（拿不到时不能当「未配置」用） */
+  let configState = 'loading';
+  let busy = false;
+  let countdownTimer = 0;
+  let resendReadyAt = 0;
+  /* v15 忘记密码：identify = 先确认邮箱有没有账号，reset = 填验证码 + 新密码 */
+  let resetStage = 'identify'; // identify | reset
+  let resetEmail = '';
+  let resetCountdownTimer = 0;
+  let resetResendReadyAt = 0;
+  /**
+   * `?next=` 必须在创建视图时抓下来：actions.login() 成功后会立刻 navigate('/chat')，
+   * 等它返回时地址栏里的 next 已经没了。
+   */
+  const nextPath = safeReturnPath(new URLSearchParams(window.location.search).get('next'));
+
+  /**
+   * 登录 / 注册成功后的落点。
+   *
+   * actions.login/register 内部已经跳到 /chat，这里再按 next / 暂存路径改一次落点：
+   *   * `/red/<id>` 是服务端单独发的 HTML（不在 SPA 路由表里），**必须整页跳转** ——
+   *     用 pushState 会留在聊天壳子里，领取页永远出不来；
+   *   * 认识的站内页面走软跳转；
+   *   * 其它未知路径交回浏览器（由服务端决定 404 还是页面）。
+   */
+  function goAfterAuth() {
+    let stored = null;
+    try {
+      stored = window.sessionStorage.getItem(RETURN_PATH_KEY);
+      window.sessionStorage.removeItem(RETURN_PATH_KEY);
+    } catch {
+      /* 隐私模式读不到就只用 ?next= */
+    }
+    const target = nextPath ?? safeReturnPath(stored);
+    if (!target) return;
+    if (target === '/red' || target.startsWith('/red/')) {
+      window.location.replace(target);
+      return;
+    }
+    if (/^\/(chat|settings|bots|bugs|admin)(\/|\?|$)/.test(target)) {
+      navigate(target, { replace: true });
+      return;
+    }
+    window.location.replace(target);
+  }
+
+  /* --------------------------------- 文案 ---------------------------------- */
+
+  const title = el('h1', { class: 'auth__title', text: '欢迎回来' });
+  const desc = el('p', { class: 'auth__desc', text: '继续你只留在本机的对话。' });
+
+  const errorBox = el('div', { class: 'auth__error', hidden: true, role: 'alert' });
+  const noticeBox = el('div', { class: 'auth__notice', hidden: true });
+
+  /* --------------------------------- 输入框 -------------------------------- */
+
+  // 同一个输入框在「密码登录」时填邮箱或账号 UID，在「注册」时填用户名（昵称），
+  // 标签 / placeholder / aria-label 由 renderMode() 按当前模式切换。
+  const usernameInput = el('input', {
+    class: 'input',
+    type: 'text',
+    name: 'username',
+    autocomplete: 'username',
+    placeholder: '邮箱，或 5–20 位账号 UID',
+    maxlength: 64,
+    'aria-label': '邮箱或账号 UID',
+  });
+
+  const emailInput = el('input', {
+    class: 'input',
+    type: 'email',
+    name: 'email',
+    autocomplete: 'email',
+    inputmode: 'email',
+    placeholder: 'you@example.com',
+    maxlength: 254,
+    'aria-label': '邮箱',
+  });
+
+  const codeInput = el('input', {
+    class: 'input',
+    type: 'text',
+    name: 'code',
+    inputmode: 'numeric',
+    autocomplete: 'one-time-code',
+    placeholder: '6 位数字',
+    maxlength: 6,
+    'aria-label': '邮箱验证码',
+  });
+
+  const password = secretInput({
+    name: 'password',
+    autocomplete: 'current-password',
+    placeholder: '至少 8 位',
+    label: '密码',
+  });
+
+  const confirm = secretInput({
+    name: 'confirm',
+    autocomplete: 'new-password',
+    placeholder: '再输入一次',
+    label: '确认密码',
+  });
+
+  /* --------------------------- v15 忘记密码控件 --------------------------- */
+
+  const forgotLink = el(
+    'button',
+    {
+      type: 'button',
+      class: 'auth__link',
+      onClick: () => setMode('reset'),
+    },
+    '忘记密码？',
+  );
+  // 挂在「密码」字段下面（只在「密码登录」时显示）
+  const forgotRow = el('div', { class: 'auth__helper-row' }, forgotLink);
+
+  const resetEmailInput = el('input', {
+    class: 'input',
+    type: 'email',
+    name: 'reset-email',
+    autocomplete: 'email',
+    inputmode: 'email',
+    placeholder: '注册时使用的邮箱',
+    maxlength: 254,
+    'aria-label': '注册邮箱',
+  });
+
+  const resetCodeInput = el('input', {
+    class: 'input',
+    type: 'text',
+    name: 'reset-code',
+    inputmode: 'numeric',
+    autocomplete: 'one-time-code',
+    placeholder: '6 位数字',
+    maxlength: 6,
+    'aria-label': '重置密码验证码',
+  });
+
+  const resetPassword = secretInput({
+    name: 'reset-password',
+    autocomplete: 'new-password',
+    placeholder: '至少 8 位',
+    label: '新密码',
+  });
+
+  const resetConfirm = secretInput({
+    name: 'reset-confirm',
+    autocomplete: 'new-password',
+    placeholder: '再输入一次新密码',
+    label: '确认新密码',
+  });
+
+  const resetSendBtn = el('button', {
+    type: 'button',
+    class: 'btn btn--sm code-send',
+    onClick: () => void sendResetCode(),
+  });
+  resetSendBtn.append(icon('mail', { size: 14 }), el('span', { text: '获取验证码' }));
+
+  const resetEmailField = el(
+    'label',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: '注册邮箱' }),
+    resetEmailInput,
+  );
+
+  const resetCodeField = el(
+    'div',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: '邮箱验证码' }),
+    el('div', { class: 'code-row' }, resetCodeInput, resetSendBtn),
+  );
+
+  const resetErrorBox = el('div', { class: 'auth__error', hidden: true, role: 'alert' });
+  const resetNoticeBox = el('div', { class: 'auth__notice', hidden: true });
+
+  const resetPrimaryBtn = el('button', { type: 'submit', class: 'btn btn--primary btn--block' }, '查询账号');
+
+  const resetPowProgress = createPowProgress({
+    onEvent: (event) => {
+      if (event.phase === 'challenge') {
+        resetPrimaryBtn.textContent = '正在领取挑战…';
+        return;
+      }
+      if (event.phase === 'round' || event.phase === 'round-done') {
+        resetPrimaryBtn.textContent = powLabel(event);
+        return;
+      }
+      if (event.phase === 'verify') resetPrimaryBtn.textContent = '正在校验人机验证…';
+    },
+  });
+
+  const resetBackBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'auth__link',
+      onClick: () => {
+        if (resetStage === 'reset') {
+          // 从「填验证码」退回「确认邮箱」，保留邮箱方便改错
+          resetStage = 'identify';
+          hideResetError();
+          renderReset();
+          return;
+        }
+        setMode('login');
+      },
+    },
+    '← 返回登录',
+  );
+
+  const termsCheckbox = el('input', {
+    type: 'checkbox',
+    name: 'terms',
+    'aria-describedby': 'auth-terms-copy',
+  });
+  const termsBox = el(
+    'label',
+    { class: 'auth__terms' },
+    el('span', { class: 'checkbox' }, termsCheckbox),
+    el(
+      'span',
+      { id: 'auth-terms-copy' },
+      '我已阅读并同意',
+      el('a', {
+        class: 'auth__terms-link',
+        href: '/docs/terms',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: '《用户协议》',
+        onClick: (event) => event.stopPropagation(),
+      }),
+      '和',
+      el('a', {
+        class: 'auth__terms-link',
+        href: '/docs/privacy',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: '《隐私政策》',
+        onClick: (event) => event.stopPropagation(),
+      }),
+      '。',
+    ),
+  );
+
+  const usernameField = el(
+    'label',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: '用户名' }),
+    usernameInput,
+  );
+
+  const emailField = el(
+    'label',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: '邮箱' }),
+    emailInput,
+  );
+
+  /* ------------------------------ 发送验证码 ------------------------------- */
+
+  const sendCodeBtn = el('button', {
+    type: 'button',
+    class: 'btn btn--sm code-send',
+    onClick: () => void sendCode(),
+  });
+  sendCodeBtn.append(icon('mail', { size: 14 }), el('span', { text: '获取验证码' }));
+
+  const codeField = el(
+    'div',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: '邮箱验证码' }),
+    el('div', { class: 'code-row' }, codeInput, sendCodeBtn),
+  );
+
+  /* ------------------------------ 人机验证进度 ----------------------------- */
+
+  /**
+   * 总进度（所有轮次累计，状态里附带第几次）。组件在 components/pow-progress.js，
+   * 与「设置页换绑邮箱」共用，保证两处行为完全一致。
+   */
+  const powProgress = createPowProgress({
+    onEvent: (event) => {
+      if (event.phase === 'challenge') {
+        setSubmitLabel(event.rounds ? '正在准备人机验证…' : '正在领取挑战…');
+        return;
+      }
+      if (event.phase === 'round' || event.phase === 'round-done') {
+        setSubmitLabel(powLabel(event));
+        return;
+      }
+      if (event.phase === 'verify') setSubmitLabel('正在校验人机验证…');
+    },
+  });
+
+  /* --------------------------------- 选项卡 -------------------------------- */
+
+  const tabs = el(
+    'div',
+    { class: 'auth__tabs', role: 'tablist', dataset: { mode } },
+    el('span', { class: 'auth__thumb', 'aria-hidden': 'true' }),
+    el(
+      'button',
+      { type: 'button', class: 'auth__tab', role: 'tab', 'aria-selected': 'true', onClick: () => setMode('login') },
+      '登录',
+    ),
+    el(
+      'button',
+      { type: 'button', class: 'auth__tab', role: 'tab', 'aria-selected': 'false', onClick: () => setMode('register') },
+      '注册',
+    ),
+  );
+
+  const methodTabs = el(
+    'div',
+    { class: 'auth__methods', role: 'tablist', 'aria-label': '登录方式' },
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'auth__method',
+        role: 'tab',
+        dataset: { method: 'password' },
+        'aria-selected': 'true',
+        onClick: () => setLoginMethod('password'),
+      },
+      icon('key-round', { size: 13 }),
+      el('span', { text: '密码登录' }),
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'auth__method',
+        role: 'tab',
+        dataset: { method: 'email_code' },
+        'aria-selected': 'false',
+        onClick: () => setLoginMethod('email_code'),
+      },
+      icon('mail-check', { size: 13 }),
+      el('span', { text: '邮箱验证码' }),
+    ),
+  );
+
+  /* --------------------------------- 表单 ---------------------------------- */
+
+  const submitBtn = el('button', { type: 'submit', class: 'btn btn--primary btn--block' }, '登录');
+
+  const form = el(
+    'form',
+    {
+      class: 'auth__form',
+      novalidate: true,
+      onSubmit: async (event) => {
+        event.preventDefault();
+        await submit();
+      },
+    },
+    usernameField,
+    emailField,
+    codeField,
+    password.element,
+    confirm.element,
+    forgotRow,
+    termsBox,
+    noticeBox,
+    powProgress.element,
+    errorBox,
+    submitBtn,
+  );
+
+  /**
+   * 忘记密码表单（v15）：
+   *   第一步 identify：邮箱 + 人机验证 -> 查询账号是否存在；
+   *   第二步 reset：验证码 + 新密码 + 确认。
+   * 两步共用同一个表单，靠 resetStage 切换字段可见性。
+   */
+  const resetForm = el(
+    'form',
+    {
+      class: 'auth__form',
+      hidden: true,
+      novalidate: true,
+      onSubmit: async (event) => {
+        event.preventDefault();
+        if (resetStage === 'identify') await checkResetAccount();
+        else await submitReset();
+      },
+    },
+    el('div', { class: 'auth__helper-row' }, resetBackBtn),
+    resetEmailField,
+    resetCodeField,
+    resetPassword.element,
+    resetConfirm.element,
+    resetNoticeBox,
+    resetPowProgress.element,
+    resetErrorBox,
+    resetPrimaryBtn,
+  );
+
+  const themeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      'data-theme-toggle': '',
+      'aria-label': '切换深色或浅色主题',
+      onClick: (event) => toggleTheme(event),
+    },
+    icon('moon', { size: 17 }),
+  );
+
+  function syncThemeIcon() {
+    const dark = document.documentElement.getAttribute('data-theme') !== 'light';
+    themeBtn.replaceChildren(icon(dark ? 'sun' : 'moon', { size: 17 }));
+    themeBtn.title = dark ? '切换到浅色' : '切换到深色';
+  }
+
+  /* ------------------------------ 状态与渲染 ------------------------------- */
+
+  const smtpReady = () => config?.email?.smtp_configured === true;
+  const verificationRequired = () => config?.email?.verification_required === true;
+  const bootstrap = () => config?.registration?.bootstrap === true;
+
+  /**
+   * 重新拉一次平台能力。
+   *
+   * 为什么必须在提交前拉：SMTP / 验证码要求在「服务端」是事实，前端这份只是快照。
+   * 页面可能开着很久（手机切后台）、也可能打开时那次请求就失败了 —— 用旧快照决定
+   * 「要不要填验证码」会把用户卡在 400 上（v23 的真实事故，见 renderMode 的注释）。
+   */
+  async function loadConfig({ force = false } = {}) {
+    if (configState === 'ready' && !force) return config;
+    if (!config) configState = 'loading';
+    try {
+      config = await api.authConfig();
+      configState = 'ready';
+    } catch {
+      configState = 'failed';
+      // 有旧快照就继续用它（比什么都没有强），否则保持 null
+    }
+    renderMode();
+    return config;
+  }
+
+  /**
+   * 按钮文案跟着人机验证走。
+   *
+   * 注意「第几次」必须用 event.done（已完成轮数）而不是 event.round：
+   * 多轮是并行求解的，round 会 1/2/3/4 乱跳，直接显示就是按钮文字每秒抖几十次。
+   */
+  function setSubmitLabel(text) {
+    if (submitBtn.textContent !== text) submitBtn.textContent = text;
+  }
+
+  /** 「人机验证 42% · 已完成 3/12 次」——进度百分比 + 已完成次数，两者都单调 */
+  function powLabel(event) {
+    return `人机验证 ${progressText(event.total)} · 已完成 ${event.done ?? 0}/${event.rounds} 次`;
+  }
+
+  function defaultSubmitLabel() {
+    if (mode === 'register') return '注册并进入';
+    return loginMethod === 'email_code' ? '验证码登录' : '登录';
+  }
+
+  function setMode(next) {
+    mode = next;
+    if (next === 'reset') {
+      resetStage = 'identify';
+      resetEmail = '';
+      resetEmailInput.value = '';
+      resetCodeInput.value = '';
+      resetPassword.input.value = '';
+      resetConfirm.input.value = '';
+      hideResetError();
+    }
+    tabs.dataset.mode = next === 'register' ? 'register' : 'login';
+    const [loginTab, registerTab] = tabs.querySelectorAll('.auth__tab');
+    loginTab?.setAttribute('aria-selected', next === 'login' ? 'true' : 'false');
+    registerTab?.setAttribute('aria-selected', next === 'register' ? 'true' : 'false');
+
+    title.textContent =
+      next === 'reset' ? '找回密码' : next === 'login' ? '欢迎回来' : '创建账号';
+    desc.textContent =
+      next === 'reset'
+        ? '用注册邮箱验证身份，设置一个新密码；重置后所有旧登录会立即失效。'
+        : next === 'login'
+          ? '继续你只留在本机的对话。'
+          : '用户名 + 邮箱 + 密码，不需要手机号。';
+    password.input.autocomplete = next === 'login' ? 'current-password' : 'new-password';
+    setSubmitLabel(defaultSubmitLabel());
+    hideError();
+    renderMode();
+  }
+
+  function setLoginMethod(next) {
+    loginMethod = next;
+    for (const button of methodTabs.querySelectorAll('.auth__method')) {
+      button.setAttribute('aria-selected', button.dataset.method === next ? 'true' : 'false');
+    }
+    setSubmitLabel(defaultSubmitLabel());
+    hideError();
+    renderMode();
+  }
+
+  /** 按「登录方式 / 注册 / 找回密码」切换字段可见性，并给出平台能力提示 */
+  function renderMode() {
+    const isRegister = mode === 'register';
+    const isEmailLogin = mode === 'login' && loginMethod === 'email_code';
+    const isReset = mode === 'reset';
+
+    // 找回密码是独立流程：隐藏登录/注册的选项卡与表单
+    tabs.hidden = isReset;
+    methodTabs.hidden = isReset || isRegister;
+    form.hidden = isReset;
+    resetForm.hidden = !isReset;
+    forgotRow.hidden = !(mode === 'login' && loginMethod === 'password');
+
+    if (isReset) {
+      renderReset();
+      return;
+    }
+
+    usernameField.hidden = isEmailLogin;
+    emailField.hidden = !isRegister && !isEmailLogin;
+    codeField.hidden = !isEmailLogin && !(isRegister && verificationRequired());
+    password.element.hidden = isEmailLogin;
+    confirm.element.hidden = !isRegister;
+    termsBox.hidden = !isRegister;
+
+    // 同一个输入框两副身份：注册=用户名（昵称，允许重名），密码登录=邮箱或账号 UID。
+    // 登录侧不能再写「用户名或邮箱」——用户名已经不能用来登录（v27）。
+    usernameInput.placeholder = isRegister
+      ? '2–32 个字符，支持各国文字'
+      : '邮箱，或 5–20 位账号 UID';
+    usernameInput.autocomplete = 'username';
+    // 注册只收 2–32 码点的昵称；登录可能是邮箱（最长 254），不能沿用 64 的截断
+    usernameInput.maxLength = isRegister ? 64 : 254;
+    usernameInput.setAttribute('aria-label', isRegister ? '用户名' : '邮箱或账号 UID');
+    usernameField.querySelector('.field__label').textContent = isRegister ? '用户名' : '邮箱或 UID';
+    emailInput.placeholder = isRegister ? '用于接收验证码与登录' : '已绑定的邮箱';
+
+    // 登录方式提示：平台没配 SMTP 时禁用「邮箱验证码」入口（点出来也只能看到 503）
+    const emailMethodBtn = methodTabs.querySelector('[data-method="email_code"]');
+    if (emailMethodBtn) {
+      // 配置还没拉回来时先别禁用：拉回来后再按真实能力处理
+      emailMethodBtn.disabled = Boolean(config) && !smtpReady();
+      emailMethodBtn.title = emailMethodBtn.disabled ? '平台还没有配置 SMTP，暂时无法发送登录验证码' : '';
+    }
+    if (mode === 'login' && loginMethod === 'email_code' && !smtpReady() && config) {
+      // 配置加载完成后如果发现不可用，自动退回密码登录
+      loginMethod = 'password';
+      for (const button of methodTabs.querySelectorAll('.auth__method')) {
+        button.setAttribute('aria-selected', button.dataset.method === 'password' ? 'true' : 'false');
+      }
+      usernameField.hidden = false;
+      emailField.hidden = true;
+      codeField.hidden = true;
+      password.element.hidden = false;
+      setSubmitLabel(defaultSubmitLabel());
+    }
+
+    // 平台提示：引导期 / SMTP 未配置 / 首次注册即根管理员
+    const notes = [];
+    /**
+     * 平台能力还没拿到时**不能猜**。
+     *
+     * v23 事故：`/api/auth/config` 失败（弱网/离线/旧页面）时 `config` 是 null，
+     * 旧代码据此认定「没有配置 SMTP」——于是既不给验证码输入框，又直接把注册请求发出去，
+     * 服务端的真实配置要求验证码 → 400 `email_code_required`，用户卡死在「请先获取验证码」
+     * 这句提示上，而页面上根本没有那个按钮。
+     */
+    if (!config) {
+      notes.push(
+        configState === 'failed'
+          ? '读取平台配置失败（网络或服务暂时不可用）：请检查网络后点右上角刷新重试。'
+          : '正在读取平台配置…',
+      );
+    }
+    if (config && isRegister && bootstrap()) {
+      notes.push(
+        '这是本实例的第一个账号：注册成功后会自动成为根管理员，可在「管理」页配置 SMTP 与人机验证次数。',
+      );
+    }
+    if (config && isRegister && !verificationRequired()) {
+      notes.push(
+        smtpReady()
+          ? '当前平台已开通发信通道，但邮箱验证未启用。'
+          : '当前部署还没有配置 SMTP 发信通道：邮箱仍然必填，但暂时无法收发验证码；配置后即可换绑验证。',
+      );
+    }
+    if (config && isRegister && verificationRequired()) {
+      notes.push('注册需要通过邮箱验证码确认真实收件地址，验证码 10 分钟内有效。');
+    }
+    if (isRegister) {
+      // 用户名允许重名，所以只能当昵称用；登录标识是邮箱或账号 UID（v27）
+      notes.push('用户名只是昵称：允许与他人重名，注册后可在「设置 → 账户」里修改；登录请用邮箱或账号 UID。');
+    }
+    if (config && isEmailLogin && !smtpReady()) {
+      notes.push('平台还没有配置 SMTP，无法发送登录验证码；请改用密码登录或联系管理员。');
+    }
+    if (config && isEmailLogin && smtpReady()) {
+      notes.push('我们会向已绑定的邮箱发送一次性验证码，不需要输入密码。');
+    }
+    if (notes.length > 0) {
+      noticeBox.hidden = false;
+      noticeBox.replaceChildren(
+        icon('triangle-alert', { size: 14 }),
+        el('span', { text: notes.join(' ') }),
+      );
+    } else {
+      noticeBox.hidden = true;
+      noticeBox.replaceChildren();
+    }
+
+    // 发码按钮：不可用时禁用（比让用户点出一个 503 更友好）
+    const codeNeeded = isEmailLogin || (isRegister && verificationRequired());
+    sendCodeBtn.hidden = !codeNeeded;
+    sendCodeBtn.disabled = busy || !codeNeeded || !smtpReady();
+    if (codeNeeded) syncCountdown();
+  }
+
+  /* ------------------------- v15 忘记密码状态与渲染 ------------------------ */
+
+  const resetAvailable = () => config?.account?.password_reset === true;
+
+  function renderReset() {
+    const identify = resetStage === 'identify';
+    const available = resetAvailable();
+
+    resetEmailInput.disabled = busy || !identify;
+    resetCodeField.hidden = identify;
+    resetPassword.element.hidden = identify;
+    resetConfirm.element.hidden = identify;
+    resetSendBtn.hidden = identify;
+
+    resetPrimaryBtn.textContent = identify ? '查询账号' : '重置密码';
+    resetPrimaryBtn.disabled = busy || !available;
+    resetBackBtn.textContent = identify ? '← 返回登录' : '← 换个邮箱';
+
+    resetNoticeBox.hidden = false;
+    if (!available) {
+      resetNoticeBox.replaceChildren(
+        icon('triangle-alert', { size: 14 }),
+        el('span', {
+          text: '平台还没有配置 SMTP 发信通道，暂时无法通过邮箱重置密码；请联系管理员。',
+        }),
+      );
+    } else if (identify) {
+      resetNoticeBox.replaceChildren(
+        icon('key-round', { size: 14 }),
+        el('span', {
+          text: '先填写注册邮箱并完成人机验证，我们会确认这个邮箱有没有账号。',
+        }),
+      );
+    } else {
+      resetNoticeBox.replaceChildren(
+        icon('mail', { size: 14 }),
+        el('span', {
+          text: `验证码会发送到 ${resetEmail}；10 分钟内有效。重置成功后，所有旧登录会立即失效。`,
+        }),
+      );
+    }
+
+    syncResetCountdown();
+  }
+
+  function showResetError(message) {
+    resetErrorBox.hidden = false;
+    resetErrorBox.replaceChildren(icon('triangle-alert', { size: 14 }), el('span', { text: message }));
+  }
+
+  function hideResetError() {
+    resetErrorBox.hidden = true;
+    resetErrorBox.replaceChildren();
+    resetEmailInput.removeAttribute('aria-invalid');
+    resetCodeInput.removeAttribute('aria-invalid');
+    resetPassword.input.removeAttribute('aria-invalid');
+    resetConfirm.input.removeAttribute('aria-invalid');
+  }
+
+  function syncResetCountdown() {
+    if (!resetResendReadyAt) {
+      resetSendBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '获取验证码' }));
+      resetSendBtn.disabled = busy || resetStage === 'identify' || !resetAvailable();
+      return;
+    }
+    const left = Math.ceil((resetResendReadyAt - Date.now()) / 1000);
+    if (left <= 0) {
+      resetResendReadyAt = 0;
+      resetSendBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '重新发送' }));
+      resetSendBtn.disabled = busy || !resetAvailable();
+      return;
+    }
+    resetSendBtn.replaceChildren(icon('clock', { size: 14 }), el('span', { text: `${left}s 后重发` }));
+    resetSendBtn.disabled = true;
+  }
+
+  function startResetCountdown(ms) {
+    window.clearInterval(resetCountdownTimer);
+    resetResendReadyAt = Date.now() + Math.max(1000, Number(ms) || 60_000);
+    syncResetCountdown();
+    resetCountdownTimer = window.setInterval(() => {
+      syncResetCountdown();
+      if (!resetResendReadyAt) window.clearInterval(resetCountdownTimer);
+    }, 1000);
+  }
+
+  async function checkResetAccount() {
+    if (busy) return;
+    hideResetError();
+
+    const email = resetEmailInput.value.trim();
+    if (!isValidEmail(email)) {
+      resetEmailInput.setAttribute('aria-invalid', 'true');
+      resetEmailInput.focus();
+      showResetError('请先填写有效的邮箱地址');
+      return;
+    }
+    if (!resetAvailable()) {
+      showResetError('平台还没有配置 SMTP 发信通道，暂时无法找回密码');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      resetPowProgress.reset();
+      const powResult = await solvePow({ onProgress: resetPowProgress.handle });
+      resetPrimaryBtn.textContent = '正在查询账号…';
+      const result = await api.checkPasswordAccount({ email, powProof: powResult.proof });
+      if (!result?.exists) {
+        showResetError('这个邮箱还没有注册账号。请检查拼写，或先注册一个新账号。');
+        return;
+      }
+      resetEmail = email;
+      resetStage = 'reset';
+      resetCodeInput.value = '';
+      resetPassword.input.value = '';
+      resetConfirm.input.value = '';
+      hideResetError();
+      toast('账号已确认，请获取邮箱验证码', { tone: 'ok' });
+      window.setTimeout(() => resetCodeInput.focus(), 50);
+    } catch (err) {
+      showResetError(humanError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function sendResetCode() {
+    if (busy) return;
+    hideResetError();
+
+    const email = resetEmail || resetEmailInput.value.trim();
+    if (!isValidEmail(email)) {
+      showResetError('请先返回上一步填写有效的注册邮箱');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      resetPowProgress.reset();
+      const powResult = await solvePow({ onProgress: resetPowProgress.handle });
+      const result = await api.sendPasswordResetCode({ email, powProof: powResult.proof });
+      startResetCountdown(result?.resend_after_ms);
+      toast(`验证码已发送到 ${result?.masked_email ?? email}`, { tone: 'ok', title: '请查收邮箱' });
+    } catch (err) {
+      showResetError(humanError(err));
+    } finally {
+      setBusy(false);
+      if (resetResendReadyAt) syncResetCountdown();
+    }
+  }
+
+  async function submitReset() {
+    if (busy) return;
+    hideResetError();
+
+    const email = resetEmail || resetEmailInput.value.trim();
+    const code = resetCodeInput.value.trim();
+    const nextPassword = resetPassword.input.value;
+
+    if (!/^\d{6}$/.test(code)) {
+      resetCodeInput.setAttribute('aria-invalid', 'true');
+      resetCodeInput.focus();
+      showResetError('请填写 6 位邮箱验证码');
+      return;
+    }
+    if (nextPassword.length < 8) {
+      resetPassword.input.setAttribute('aria-invalid', 'true');
+      resetPassword.input.focus();
+      showResetError('新密码至少 8 位');
+      return;
+    }
+    if (nextPassword !== resetConfirm.input.value) {
+      resetConfirm.input.setAttribute('aria-invalid', 'true');
+      resetConfirm.input.focus();
+      showResetError('两次输入的新密码不一致');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      resetPowProgress.reset();
+      const powResult = await solvePow({ onProgress: resetPowProgress.handle });
+      resetPrimaryBtn.textContent = '正在重置密码…';
+      await api.resetPassword({
+        email,
+        code,
+        newPassword: nextPassword,
+        powProof: powResult.proof,
+      });
+      toast('密码已重置，请用新密码重新登录', { tone: 'ok', title: '重置成功' });
+      // 回到密码登录，并预填邮箱（邮箱可以直接作为登录标识）
+      setMode('login');
+      setLoginMethod('password');
+      usernameInput.value = email;
+      password.input.value = '';
+      password.input.focus();
+    } catch (err) {
+      showResetError(humanError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function setBusy(next) {
+    busy = next;
+    submitBtn.disabled = next;
+    for (const input of [
+      usernameInput,
+      emailInput,
+      codeInput,
+      password.input,
+      confirm.input,
+      termsCheckbox,
+      resetEmailInput,
+      resetCodeInput,
+      resetPassword.input,
+      resetConfirm.input,
+    ]) {
+      input.disabled = next;
+    }
+    sendCodeBtn.disabled =
+      next || !(mode === 'login' ? loginMethod === 'email_code' : verificationRequired()) || !smtpReady();
+    password.toggle.disabled = next;
+    confirm.toggle.disabled = next;
+    resetPassword.toggle.disabled = next;
+    resetConfirm.toggle.disabled = next;
+    resetPrimaryBtn.disabled = next;
+    resetSendBtn.disabled = next || resetStage === 'identify' || !resetAvailable();
+    if (!next) {
+      setSubmitLabel(defaultSubmitLabel());
+      // 重置阶段：把字段可见性 / 文案 / 倒计时恢复成当前步骤应有的样子
+      resetPrimaryBtn.textContent = resetStage === 'identify' ? '查询账号' : '重置密码';
+      renderReset();
+    }
+  }
+
+  function showError(message) {
+    errorBox.hidden = false;
+    errorBox.replaceChildren(icon('triangle-alert', { size: 14 }), el('span', { text: message }));
+  }
+
+  function hideError() {
+    errorBox.hidden = true;
+    errorBox.replaceChildren();
+    for (const input of [usernameInput, emailInput, codeInput, password.input, confirm.input, termsCheckbox]) {
+      input.removeAttribute('aria-invalid');
+    }
+  }
+
+  function markInvalid(input) {
+    input.setAttribute('aria-invalid', 'true');
+    input.focus();
+  }
+
+  /* ------------------------------ 验证码倒计时 ----------------------------- */
+
+  function syncCountdown() {
+    if (!resendReadyAt) {
+      sendCodeBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '获取验证码' }));
+      return;
+    }
+    const left = Math.ceil((resendReadyAt - Date.now()) / 1000);
+    if (left <= 0) {
+      resendReadyAt = 0;
+      sendCodeBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '重新发送' }));
+      return;
+    }
+    sendCodeBtn.replaceChildren(icon('clock', { size: 14 }), el('span', { text: `${left}s 后重发` }));
+  }
+
+  function startCountdown(ms) {
+    window.clearInterval(countdownTimer);
+    resendReadyAt = Date.now() + Math.max(1000, Number(ms) || 60_000);
+    syncCountdown();
+    countdownTimer = window.setInterval(() => {
+      syncCountdown();
+      if (!resendReadyAt) window.clearInterval(countdownTimer);
+    }, 1000);
+  }
+
+  /* --------------------------------- 动作 ---------------------------------- */
+
+  /** 发验证码：先完成人机验证，再请求服务端发信 */
+  async function sendCode() {
+    if (busy) return;
+    hideError();
+
+    const email = emailInput.value.trim();
+    if (!isValidEmail(email)) {
+      markInvalid(emailInput);
+      showError('请先填写有效的邮箱地址');
+      return;
+    }
+
+    const purpose = mode === 'register' ? 'register' : 'login';
+    setBusy(true);
+    try {
+      powProgress.reset();
+      const powResult = await solvePow({ onProgress: powProgress.handle });
+      setSubmitLabel('正在发送验证码…');
+      const result = await api.sendEmailCode({ email, purpose, powProof: powResult.proof });
+      startCountdown(result?.resend_after_ms);
+      toast(`验证码已发送到 ${result?.masked_email ?? email}`, { tone: 'ok', title: '请查收邮箱' });
+    } catch (err) {
+      const message = humanError(err);
+      showError(message);
+      toast(message, { tone: 'danger', title: '验证码发送失败' });
+    } finally {
+      setBusy(false);
+      if (resendReadyAt) syncCountdown();
+    }
+  }
+
+  function validate() {
+    const isRegister = mode === 'register';
+    const isEmailLogin = mode === 'login' && loginMethod === 'email_code';
+
+    // 平台能力未知时不要提交：否则会在服务端撞到 400，用户还看不到该填哪一格
+    if (!config && configState === 'loading') return '正在读取平台配置，请稍候再提交';
+    if (!config && configState === 'failed') return '读取平台配置失败：请检查网络后刷新页面重试';
+
+    if (isRegister || !isEmailLogin) {
+      if (isRegister) {
+        // 注册仍然要填用户名（昵称），规则与注册页/服务端一致
+        const username = normalizeUsernameInput(usernameInput.value);
+        if (!isValidUsername(username)) {
+          markInvalid(usernameInput);
+          return '用户名需为 2–32 个字符（支持各国文字，不能包含 emoji）';
+        }
+      } else if (!isValidLoginIdentifier(usernameInput.value)) {
+        // 密码登录：只接受邮箱或 5–20 位账号 UID —— 用户名已不能用于登录（v27）
+        markInvalid(usernameInput);
+        return '请填写邮箱，或 5–20 位账号 UID（用户名不能用于登录）';
+      }
+    }
+
+    if (isRegister || isEmailLogin) {
+      if (!isValidEmail(emailInput.value)) {
+        markInvalid(emailInput);
+        return '请填写有效的邮箱地址';
+      }
+    }
+
+    if (isEmailLogin || (isRegister && verificationRequired())) {
+      if (!/^\d{6}$/.test(codeInput.value.trim())) {
+        markInvalid(codeInput);
+        return '请填写 6 位邮箱验证码';
+      }
+    }
+
+    if (!isEmailLogin) {
+      if (!password.input.value || password.input.value.length < 8) {
+        markInvalid(password.input);
+        return '密码至少 8 位';
+      }
+      if (isRegister) {
+        if (password.input.value !== confirm.input.value) {
+          markInvalid(confirm.input);
+          return '两次输入的密码不一致';
+        }
+        if (!termsCheckbox.checked) {
+          markInvalid(termsCheckbox);
+          return '请先阅读并勾选同意《用户协议》和《隐私政策》';
+        }
+      }
+    }
+
+    return null;
+  }
+
+  async function submit() {
+    if (busy) return;
+    hideError();
+    const problem = validate();
+    if (problem) {
+      showError(problem);
+      return;
+    }
+
+    setBusy(true);
+    try {
+      /**
+       * 先对齐一次平台能力：页面可能开着很久（手机切后台），也可能打开时那次请求就失败了。
+       * 注册前一律强制刷新 —— 服务端才是「要不要验证码」的事实来源，
+       * 用旧快照决定会在 400 上把用户卡死（v23 真实事故）。
+       */
+      if (!config || configState !== 'ready' || mode === 'register') {
+        await loadConfig({ force: true });
+        const again = validate();
+        if (again) {
+          showError(again);
+          setBusy(false);
+          return;
+        }
+      }
+
+      powProgress.reset();
+      const powResult = await solvePow({ onProgress: powProgress.handle });
+
+      if (mode === 'login' && loginMethod === 'email_code') {
+        setSubmitLabel('正在登录…');
+        await loginWithEmailCode({
+          email: emailInput.value.trim(),
+          code: codeInput.value.trim(),
+          powProof: powResult.proof,
+        });
+        goAfterAuth();
+        return;
+      }
+
+      if (mode === 'login') {
+        setSubmitLabel('正在登录…');
+        await login({
+          // 邮箱或账号 UID：只做 trim + NFC（不含空白折叠，两者都不允许空格）
+          identifier: usernameInput.value.trim().normalize('NFC'),
+          password: password.input.value,
+          powProof: powResult.proof,
+        });
+        goAfterAuth();
+        return;
+      }
+
+      setSubmitLabel('正在创建账号…');
+      await register({
+        username: normalizeUsernameInput(usernameInput.value),
+        password: password.input.value,
+        email: emailInput.value.trim(),
+        emailCode: verificationRequired() ? codeInput.value.trim() : undefined,
+        agreedToTerms: termsCheckbox.checked,
+        powProof: powResult.proof,
+      });
+      goAfterAuth();
+    } catch (err) {
+      const message = humanError(err);
+      if (err instanceof ApiError) {
+        // 登录标识的校验错误：服务端历史上叫 username，v27 起也可能叫 identifier
+        if (err.field === 'username' || err.field === 'identifier') {
+          usernameInput.setAttribute('aria-invalid', 'true');
+        }
+        if (err.field === 'email') emailInput.setAttribute('aria-invalid', 'true');
+        if (err.field === 'password') password.input.setAttribute('aria-invalid', 'true');
+        if (err.field === 'code') codeInput.setAttribute('aria-invalid', 'true');
+        if (err.code === 'invalid_credentials' && mode === 'login' && loginMethod === 'email_code') {
+          showError('验证码无效或已过期，或该邮箱还没有绑定账号');
+          toast('验证码无效或已过期', { tone: 'danger', title: '登录失败' });
+          setBusy(false);
+          return;
+        }
+        /**
+         * 服务端要求验证码、而界面上没有验证码框（说明我们手上的平台能力是旧的）：
+         * 刷新一次能力，把验证码框和「获取验证码」按钮显示出来，并告诉用户下一步做什么。
+         * 这才是 v23 那个「请先获取并填写邮箱验证码」死循环的正确处理。
+         */
+        if (err.code === 'email_code_required' || err.code === 'smtp_not_configured') {
+          await loadConfig({ force: true });
+          if (verificationRequired()) {
+            showError('这次注册需要邮箱验证码：请先点「获取验证码」，把 6 位验证码填进验证码框再提交。');
+            toast('需要邮箱验证码', { tone: 'warn', title: '请先获取验证码' });
+            setBusy(false);
+            powProgress.reset();
+            return;
+          }
+        }
+      }
+      showError(message);
+      toast(message, { tone: 'danger', title: mode === 'login' ? '登录失败' : '注册失败' });
+      setBusy(false);
+      powProgress.reset();
+    }
+  }
+
+  /* ------------------------------- 页面骨架 ------------------------------- */
+
+  const art = el(
+    'aside',
+    { class: 'auth__art' },
+    el(
+      'div',
+      { class: 'auth__brand' },
+      el('span', { class: 'auth__brand-mark' }, icon('leaf', { size: 22 })),
+      el(
+        'div',
+        {},
+        el('div', { class: 'auth__brand-name', text: '栖鸟' }),
+        el('div', { class: 'auth__brand-sub', text: 'EPHEMERAL' }),
+      ),
+    ),
+    el(
+      'div',
+      {},
+      el(
+        'h2',
+        { class: 'auth__headline' },
+        '对话散场后，',
+        el('br'),
+        '只留在这台',
+        el('em', { text: '设备' }),
+        '上。',
+      ),
+      el(
+        'ul',
+        { class: 'auth__points' },
+        point('自建人机验证：每次登录 / 注册都要先完成若干轮计算，让脚本刷不动。'),
+        point('注册必须绑定邮箱：验证码由平台自己的 SMTP 发出，只用于证明邮箱属于你。'),
+        point('服务端不留历史：只在你离线时加密暂存待收消息，最多 7 天；没有历史查询接口。'),
+      ),
+    ),
+    el('div', { class: 'auth__foot', text: 'LOCAL-FIRST · NO THIRD-PARTY PROTOCOL · NO THIRD-PARTY ANALYTICS' }),
+  );
+
+  const card = el(
+    'div',
+    { class: 'auth__card' },
+    el('div', { class: 'auth__card-head' }, el('div', {}, title, desc), themeBtn),
+    tabs,
+    methodTabs,
+    form,
+    resetForm,
+    el('p', {
+      class: 'auth__legal',
+      text: '登录即表示你知晓：本项目不保存服务端聊天历史；记录只保存在这台设备，可以自行导出备份。',
+    }),
+  );
+
+  const panel = el('div', { class: 'auth__panel' }, card);
+  const root = el('div', { class: 'auth' }, art, panel);
+
+  const unsubscribe = store.subscribe((topic) => {
+    if (topic === 'theme') syncThemeIcon();
+  });
+
+  syncThemeIcon();
+  setMode('login');
+
+  // 拉一次平台认证能力：决定「要不要验证码」「PoW 几轮」「是不是首个账号」
+  // 失败时不能假装「未配置 SMTP」——renderMode 会明确提示「配置读取失败」
+  loadConfig();
+
+  return {
+    element: root,
+    focus() {
+      usernameInput.focus();
+    },
+    destroy() {
+      unsubscribe();
+      window.clearInterval(countdownTimer);
+      window.clearInterval(resetCountdownTimer);
+    },
+  };
+}
+
+function point(text) {
+  return el('li', {}, icon('check', { size: 15, stroke: 2 }), el('span', { text }));
+}

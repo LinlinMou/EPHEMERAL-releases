@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 站点品牌色（与 public/assets/css/tokens.css 保持一致） -->
+    <color name="brand_bg">#0A0B0C</color>
+    <color name="brand_bg_elevated">#171C18</color>
+    <color name="brand_green">#B7D47F</color>
+    <color name="brand_text">#F4F3EE</color>
+    <color name="brand_text_dim">#9AA39B</color>
+</resources>

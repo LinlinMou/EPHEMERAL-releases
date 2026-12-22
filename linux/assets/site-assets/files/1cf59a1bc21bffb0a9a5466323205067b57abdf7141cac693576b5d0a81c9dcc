@@ -1,0 +1,1674 @@
+/**
+ * 管理面板「站点 LLM」分区（根管理员专属）。
+ *
+ * 管理面板的分区是**自注册**的：public/assets/js/views/admin.js 会用动态 import
+ * 依次加载 admin-*.js，读 default 导出；default 为 null 表示该分区还没实现（直接跳过）。
+ *
+ * 分区模块的形状（契约，不要改）：
+ *   export default {
+ *     id: 'llm',            // 唯一分区 id
+ *     title: '站点 LLM',     // 侧边/标签上显示的名字
+ *     order: 40,            // 排序，数字小的在前
+ *     mount(container),     // 把界面画进 container；可以返回 Promise
+ *     unmount?(),           // 可选：清理定时器/监听
+ *   };
+ *
+ * 这个分区配置的是**全站唯一**的那份模型凭据（src/llm/config.ts 的 PlatformSetting
+ * `llm.config`），客服 Bot 与 Bug 反馈分级都从这里取模型：
+ *   - 接口地址 / 协议（OpenAI 兼容 或 Anthropic 原生）；
+ *   - API Key：**只写不回显**，服务端只回 `has_api_key` 与末四位提示（这里照样明文
+ *     不落 DOM、不进 localStorage、不进日志）；
+ *   - 模型：可以「拉取模型列表」后下拉选，也可以手填（自建网关常常列不全）；
+ *   - 上下文长度（contextTokens）与默认压缩百分比（10–100，默认 80）：
+ *     阈值 = contextTokens × 百分比，达到就把较早的对话压成摘要；
+ *   - 测试连接：真的发一条最短请求，能回话才算通。
+ *
+ * 权限：只有**根管理员**能读写（服务端 requireRole(['root'])）。非根账号看到的应该
+ * 是「无权限」而不是红错框 —— 走进这个分区很可能只是手输了 /admin 地址。
+ *
+ * 约定：
+ *   1) 不写内联样式、不改 admin.css：类名一律复用管理面板已有的 `.admin__*`；
+ *   2) 错误文案走 humanError()/toast()，服务端 message 是英文（面向通用协议客户端）；
+ *   3) 不改 api.js：需要的方法（adminLlm/adminSaveLlm/adminClearLlm/adminLlmModels/
+ *      adminLlmTest）它已经有了，这里只调用，不重复实现。
+ */
+
+import { ApiError, api, getToken, humanError } from '../api.js';
+import { openConfirmDialog } from '../components/dialog.js';
+import { apiUrl } from '../config.js';
+import { el, fmtFull } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+
+/** 与服务端 src/llm/config.ts 的边界保持一致（超范围会在保存时 400，前端先拦一道更清楚） */
+const CONTEXT_TOKENS_MIN = 1024;
+const CONTEXT_TOKENS_MAX = 4000000;
+/** 默认 128k：与 src/llm/config.ts 的 DEFAULT_CONTEXT_TOKENS 对齐 */
+const CONTEXT_TOKENS_DEFAULT = 131072;
+const PERCENT_MIN = 10;
+const PERCENT_MAX = 100;
+const PERCENT_DEFAULT = 80;
+const TEMPERATURE_MIN = 0;
+const TEMPERATURE_MAX = 2;
+const TEMPERATURE_DEFAULT = 0.6;
+/**
+ * 单次回复上限：**不设业务上限**（产品要求）。默认 32k，只留一个「明显是手滑」的天花板，
+ * 真正的约束交给模型/网关自己报错 —— 面板替它设一个 32000 的硬顶只会把长回答截断。
+ */
+const MAX_TOKENS_MIN = 1;
+const MAX_TOKENS_MAX = CONTEXT_TOKENS_MAX;
+const MAX_TOKENS_DEFAULT = 32768;
+
+/** 协议：与 src/llm/client.ts 实际支持的两个协议一一对应，多一个都不写 */
+const PROTOCOLS = [
+  {
+    value: 'openai',
+    label: 'OpenAI 兼容（/chat/completions）',
+    hint: 'OpenAI / DeepSeek / Kimi / Qwen / Ollama / one-api 这类网关都选这个。',
+  },
+  {
+    value: 'anthropic',
+    label: 'Anthropic 原生（/v1/messages）',
+    hint: 'Claude 官方接口与兼容层；模型列表走 /v1/models。',
+  },
+];
+
+/** 手填模型的哨兵值：下拉框里选它才显示文本框 */
+const MANUAL_MODEL = '__manual__';
+
+/** 分区当前挂载的根节点：unmount 是**分区级**（不是 mount 的返回值） */
+let mountedRoot = null;
+/** 当前分区实例的清理钩子（切走分区时停掉在途渲染） */
+let cleanup = null;
+
+function isPermissionError(err) {
+  if (err instanceof ApiError) {
+    return (
+      err.status === 403 ||
+      err.status === 401 ||
+      err.code === 'forbidden' ||
+      err.code === 'unauthorized' ||
+      err.code === 'admin_required'
+    );
+  }
+  return false;
+}
+
+function clampInt(value, min, max, fallback) {
+  const num = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
+/** 128000 → "128k"：下拉框里省地方，又一眼能看出量级 */
+function fmtTokenCount(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 1024) return '';
+  return `${Math.round(num / 1024)}k`;
+}
+
+/** 把服务端的 400 兜成一句人话（字段名已经在前端拦过，这里只是兜底） */
+function saveErrorMessage(err) {
+  if (err instanceof ApiError && err.status === 400 && err.field) {
+    const field = String(err.field);
+    const label =
+      {
+        base_url: '接口地址',
+        model: '模型',
+        api_key: 'API Key',
+        context_tokens: '上下文长度',
+        compress_percent: '压缩百分比',
+        temperature: '温度',
+        max_tokens: '单次回复上限',
+        protocol: '协议',
+      }[field] ?? field;
+    return `${label}不符合要求，请检查后重试`;
+  }
+  return humanError(err);
+}
+
+/**
+ * LLM 调用失败的**人话**（v53）。
+ *
+ * 服务端 `POST /api/admin/llm/test` 失败时回 502 `bot_api_unavailable`，并在 `details` 里
+ * 带上机器可读的分类（`llm_reason` / `llm_status` / `llm_retryable`）。只看这个错误码的话，
+ * `humanError` 会给出「官方 Bot 的模型接口暂时不可用」——而那既可能是「上游网关 524，
+ * 等一会儿就好」，也可能是「Key 没有权限，重试一万次也没用」，处置完全相反。
+ * 中文文案只在客户端（服务端 message 保持英文，见 Agent.md 的错误文案规则）。
+ */
+const LLM_FAILURE_TEXT = {
+  timeout: '上游模型超时：等满了单次超时时间还没有返回，请求可能被网关掐断',
+  network: '连不上上游模型接口：检查网络 / DNS / TLS，或接口地址是否还活着',
+  rate_limited: '上游限流（429）：额度或并发用满了',
+  gateway: '上游网关超时或无响应（502/504/520–524 这类）：网关先放弃了这次请求',
+  upstream: '上游模型接口报错（5xx）',
+  config: '配置问题：Key 是否有效、模型名是否存在、协议/权限是否匹配',
+  protocol: '上游返回的不是 JSON：可能被网关拦截，或中转站返回了错误页',
+  unknown: '模型调用失败',
+};
+
+function llmFailureMessage(err) {
+  const details = err instanceof ApiError && err.details ? err.details : null;
+  const reason = details && typeof details.llm_reason === 'string' ? details.llm_reason : '';
+  const status = details && typeof details.llm_status === 'string' ? details.llm_status : '';
+  // 服务端把「none」当作「没有状态码」（超时/网络），别把它显示成 HTTP none
+  const statusText = status && status !== 'none' ? `HTTP ${status}` : '没有收到响应';
+  const text = LLM_FAILURE_TEXT[reason];
+  if (!text) return saveErrorMessage(err);
+  const advice =
+    details?.llm_retryable === '1'
+      ? '这类错误稍后重试可能就好了（不是配置问题）'
+      : '这类错误重试没用，先改配置再试';
+  return `${text}（${statusText}）；${advice}`;
+}
+
+/* ------------------------------ Token 统计 ------------------------------ */
+
+/**
+ * 消耗统计的取数：`GET /api/admin/llm/usage`（仅 root）。
+ *
+ * 为什么这里自己发一次 fetch、而不是加进 `api.js`：`api.js` 不在本次改动的文件范围内
+ * （由别人维护，多人同时改一个 1086 行的文件必然冲突）。这里只用一个只读的 GET，
+ * 同源请求、不带 body，不引入新的约定；等 api.js 的所有者下次动它时，
+ * 可以把 `adminLlmUsage` 挪进去，本函数的签名可以原样保留。
+ */
+async function fetchUsage(token) {
+  let response;
+  try {
+    response = await fetch(apiUrl('/admin/llm/usage'), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch {
+    throw new ApiError({ code: 'network', message: '无法连接服务器，请检查网络或服务是否已启动' });
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    throw new ApiError({
+      status: response.status,
+      code: data?.error ?? 'http_error',
+      message: data?.message ?? `请求失败 (${response.status})`,
+    });
+  }
+  return data;
+}
+
+/** 1000 → "1,000"：统计卡片要一眼看出量级，但不能因为本地化把逗号变成空格 */
+function fmtNum(value) {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return '0';
+  return Math.trunc(num).toLocaleString('en-US');
+}
+
+/** 0.1234 → "12.3%"（服务端的 cache_hit_ratio 是 0–1 的小数） */
+function fmtRatio(value) {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return '—';
+  const percent = num * 100;
+  return `${percent.toFixed(percent >= 10 ? 0 : 1)}%`;
+}
+
+/* ------------------------------ 用户额度（v24） ------------------------------ */
+
+/**
+ * 额度接口的两种命名都要能读：
+ *   - 契约（本面板按它写）：{ user_id, token_limit, call_limit, tokens, calls, ... }
+ *   - 服务端目前实现（camelCase）：{ userId, limits:{tokenLimit,callLimit}, usage:{tokens,calls}, ... }
+ * 后端在并行改动，前端不该因为字段大小写不同就整块空白。
+ */
+function quotaLimitOf(value) {
+  const num = typeof value === 'number' ? value : Number.parseInt(String(value ?? '0'), 10);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.trunc(num);
+}
+
+function pickFinite(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === '') continue;
+    const num = Number(value);
+    if (Number.isFinite(num)) return num;
+  }
+  return 0;
+}
+
+function pickMaybeFinite(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === '') continue;
+    const num = Number(value);
+    if (Number.isFinite(num)) return num;
+  }
+  return null;
+}
+
+function normalizeQuotaItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const userId = String(raw.user_id ?? raw.userId ?? '');
+  if (!userId) return null;
+  const limits = raw.limits && typeof raw.limits === 'object' ? raw.limits : {};
+  const usage = raw.usage && typeof raw.usage === 'object' ? raw.usage : {};
+  const tokenLimit = quotaLimitOf(raw.token_limit ?? limits.tokenLimit ?? limits.token_limit);
+  const callLimit = quotaLimitOf(raw.call_limit ?? limits.callLimit ?? limits.call_limit);
+  const inputTokens = pickFinite(raw.input_tokens, usage.inputTokens, usage.input_tokens);
+  const outputTokens = pickFinite(raw.output_tokens, usage.outputTokens, usage.output_tokens);
+  const tokens = pickFinite(raw.tokens, usage.tokens, inputTokens + outputTokens);
+  const calls = pickFinite(raw.calls, usage.calls);
+  const remainingTokens = pickMaybeFinite(raw.remaining_tokens, raw.remainingTokens);
+  const remainingCalls = pickMaybeFinite(raw.remaining_calls, raw.remainingCalls);
+  return {
+    userId,
+    username: String(raw.username ?? ''),
+    role: String(raw.role ?? ''),
+    tokenLimit,
+    callLimit,
+    hasOverride: raw.has_override === true || raw.hasOverride === true,
+    tokens,
+    calls,
+    inputTokens,
+    outputTokens,
+    remainingTokens: remainingTokens === null && tokenLimit > 0 ? Math.max(0, tokenLimit - tokens) : remainingTokens,
+    remainingCalls: remainingCalls === null && callLimit > 0 ? Math.max(0, callLimit - calls) : remainingCalls,
+    limited: tokenLimit > 0 || callLimit > 0,
+  };
+}
+
+function normalizeQuotaPayload(data) {
+  const defaultLimits = data?.default && typeof data.default === 'object' ? data.default : {};
+  const items = Array.isArray(data?.items)
+    ? data.items.map(normalizeQuotaItem).filter((item) => item !== null)
+    : [];
+  return {
+    default: {
+      tokenLimit: quotaLimitOf(defaultLimits.token_limit ?? defaultLimits.tokenLimit),
+      callLimit: quotaLimitOf(defaultLimits.call_limit ?? defaultLimits.callLimit),
+    },
+    items,
+  };
+}
+
+/** 「不限」/「剩余 x」的统一说法 */
+function quotaRemainingText(value) {
+  if (value === null || value === undefined) return '不限';
+  return fmtNum(Math.max(0, Number(value)));
+}
+
+/** 今天相对昨天的变化：昨天是 0 时给「—」（除以 0 没有意义，也不该显示 +∞） */
+function deltaOf(todayTotal, yesterdayTotal) {
+  if (!Number.isFinite(todayTotal) || !Number.isFinite(yesterdayTotal) || yesterdayTotal <= 0) {
+    return { text: '—', tone: 'flat' };
+  }
+  const ratio = (todayTotal - yesterdayTotal) / yesterdayTotal;
+  const percent = Math.abs(ratio) * 100;
+  const shown = percent >= 100 ? percent.toFixed(0) : percent.toFixed(1);
+  if (Math.abs(ratio) < 0.0005) return { text: '0%', tone: 'flat' };
+  return { text: `${ratio > 0 ? '+' : '-'}${shown}%`, tone: ratio > 0 ? 'up' : 'down' };
+}
+
+const llmSection = {
+  id: 'llm',
+  title: '站点 LLM',
+  // 放在最前面：客服 Bot / Bug 分级都依赖它，没配好时后面几个分区都没意义
+  order: 40,
+
+  mount(container) {
+    // 切分区回来时旧根可能还挂着（admin.js 只负责调 unmount，挡一次重复挂载）
+    if (mountedRoot && mountedRoot.isConnected) mountedRoot.remove();
+
+    let disposed = false;
+    let view = null;
+    let loading = true;
+    let denied = false;
+    let errorText = '';
+    /** 已拉到的模型列表（空数组 = 还没拉过 / 拉取失败） */
+    let models = [];
+    /** 模型 → 接口自己报的上下文长度（token）；没报的模型不在这个 Map 里 */
+    let modelContexts = new Map();
+    let modelsFetched = false;
+    let busy = '';
+    /** Token 消耗统计（`GET /api/admin/llm/usage`）；null = 还没拉到 / 拉失败 */
+    let usage = null;
+    let usageLoading = false;
+    let usageError = '';
+    /** 用户额度（`GET /api/admin/llm/quota`）；null = 还没拉到 / 拉失败 */
+    let quota = null;
+    let quotaLoading = false;
+    let quotaError = '';
+    /** 当前搜索词（用户 id / 用户名） */
+    let quotaQuery = '';
+
+    /* -------------------------------- 结构 -------------------------------- */
+
+    const statusBox = el('div', { class: 'admin__status', dataset: { llmStatus: '1' }, text: '加载中…' });
+    const errorBox = el('div', { class: 'admin__error', hidden: true, role: 'alert' });
+
+    /* -------- Token 消耗统计（只统计站点统一 LLM 的调用） -------- */
+
+    const usageGrid = el('div', { class: 'admin__stats', dataset: { llmUsageGrid: '1' } });
+    const usageMeta = el('span', { class: 'admin__row-desc', dataset: { llmUsageMeta: '1' }, text: '' });
+    const usageRefreshBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm',
+        onClick: () => void refreshUsage(),
+        dataset: { llmUsageRefresh: '1' },
+      },
+      icon('refresh-cw', { size: 13 }),
+      '刷新统计',
+    );
+
+    const usageSection = el(
+      'div',
+      { class: 'admin__usage', dataset: { llmUsage: '1' } },
+      el(
+        'div',
+        { class: 'admin__row' },
+        el(
+          'div',
+          { class: 'admin__row-main' },
+          el('div', { class: 'admin__label', text: 'Token 消耗 · 站点统一 LLM' }),
+          el('span', {
+            class: 'admin__row-desc',
+            text:
+              '只统计走站点统一 LLM 的调用（客服 Bot 出话、上下文压缩的站点分支、Bug 反馈分级）；' +
+              'Bot 主人自己填的接口地址不算。',
+          }),
+        ),
+        el('div', { class: 'admin__controls' }, usageRefreshBtn),
+      ),
+      usageGrid,
+      usageMeta,
+      el('p', {
+        class: 'admin__hint',
+        dataset: { llmUsageHint: '1' },
+        text:
+          '数据以 36 进制字符串（每 6 位一块）分块累加，存在 PlatformSetting 的 llm.usage 里；' +
+          '「今天」从本机 00:00 起算，跨过本地 00:00 时把 today 整桶挪到「昨天」后归零，累计不受影响。',
+      }),
+    );
+
+    /* --------------------------- 用户额度（v24） --------------------------- */
+
+    const quotaDefaultTokenInput = el('input', {
+      class: 'input admin__number',
+      type: 'number',
+      min: '0',
+      step: '1000',
+      'aria-label': '新用户默认 token 限额（0 = 不限）',
+    });
+    const quotaDefaultCallInput = el('input', {
+      class: 'input admin__number',
+      type: 'number',
+      min: '0',
+      step: '1',
+      'aria-label': '新用户默认调用次数限额（0 = 不限）',
+    });
+    const quotaSaveDefaultBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm',
+        onClick: () => void saveQuotaDefault(),
+        dataset: { llmQuotaDefault: '1' },
+      },
+      icon('check', { size: 13 }),
+      '保存默认',
+    );
+    const quotaSearchInput = el('input', {
+      class: 'input',
+      type: 'search',
+      name: 'llm-quota-query',
+      autocomplete: 'off',
+      placeholder: '用户 ID 或用户名',
+      'aria-label': '搜索用户额度',
+      onKeydown: (event) => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        searchQuota();
+      },
+    });
+    const quotaSearchBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--sm', onClick: () => searchQuota() },
+      icon('search', { size: 13 }),
+      '查询',
+    );
+    const quotaRefreshBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm',
+        onClick: () => void refreshQuota(),
+        dataset: { llmQuotaRefresh: '1' },
+      },
+      icon('refresh-cw', { size: 13 }),
+      '刷新',
+    );
+    const quotaListBox = el('div', { class: 'llmq-list', dataset: { llmQuotaList: '1' } });
+    const quotaMeta = el('span', { class: 'admin__row-desc', dataset: { llmQuotaMeta: '1' }, text: '' });
+
+    const quotaSection = el(
+      'div',
+      { class: 'admin__usage', dataset: { llmQuota: '1' } },
+      el(
+        'div',
+        { class: 'admin__row' },
+        el(
+          'div',
+          { class: 'admin__row-main' },
+          el('div', { class: 'admin__label', text: '用户额度 · 站点统一 LLM' }),
+          el('span', {
+            class: 'admin__row-desc',
+            text:
+              '按自然月累计（输入 + 输出）。0 = 不限；单独设置只影响这个用户，' +
+              '「清除覆盖」后重新跟随默认值，用量不会被清零。',
+          }),
+        ),
+        el('div', { class: 'admin__controls' }, quotaRefreshBtn),
+      ),
+      el(
+        'div',
+        { class: 'admin__row' },
+        el(
+          'div',
+          { class: 'admin__row-main' },
+          el('span', { class: 'admin__row-title', text: '新用户默认限额（0 = 不限）' }),
+          el('span', {
+            class: 'admin__row-desc',
+            text: '没有单独设置额度的用户都跟随这一组值；改动立刻生效（不需要重启）。',
+          }),
+        ),
+        el(
+          'div',
+          { class: 'admin__controls' },
+          el('span', { class: 'admin__row-desc', text: 'tokens' }),
+          quotaDefaultTokenInput,
+          el('span', { class: 'admin__row-desc', text: '调用' }),
+          quotaDefaultCallInput,
+          quotaSaveDefaultBtn,
+        ),
+      ),
+      el(
+        'div',
+        { class: 'admin__controls llmq-search' },
+        quotaSearchInput,
+        quotaSearchBtn,
+        quotaMeta,
+      ),
+      quotaListBox,
+      el('p', {
+        class: 'admin__hint',
+        text:
+          '额度只统计走「站点统一 LLM」的调用（用户自己的 API / Token 红包不算）。' +
+          '「重置本月用量」只清空当月的计数，限额与历史记录不受影响。',
+      }),
+    );
+
+    const reloadBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void load(), dataset: { llmReload: '1' } },
+      icon('refresh-cw', { size: 13 }),
+      '刷新',
+    );
+
+    const baseUrlInput = el('input', {
+      class: 'input input--mono',
+      type: 'text',
+      name: 'llm-base-url',
+      spellcheck: false,
+      autocomplete: 'off',
+      maxlength: '300',
+      placeholder: 'https://api.deepseek.com/v1',
+      'aria-label': '站点 LLM 接口地址',
+    });
+
+    const protocolSelect = el(
+      'select',
+      { class: 'input', name: 'llm-protocol', 'aria-label': '协议' },
+      ...PROTOCOLS.map((item) => el('option', { value: item.value, text: item.label })),
+    );
+    const protocolHint = el('p', {
+      class: 'admin__hint',
+      dataset: { llmProtocolHint: '1' },
+      text: PROTOCOLS[0].hint,
+    });
+
+    const keyInput = el('input', {
+      class: 'input input--mono',
+      type: 'password',
+      name: 'llm-api-key',
+      autocomplete: 'new-password',
+      spellcheck: false,
+      maxlength: '400',
+      placeholder: 'sk-…（只写不回显，保存后只显示末四位）',
+      'aria-label': 'API Key',
+    });
+    const clearKeyInput = el('input', { type: 'checkbox', name: 'llm-clear-key' });
+    const keyState = el('span', { class: 'admin__row-desc', dataset: { llmKeyState: '1' }, text: '' });
+
+    const modelSelect = el(
+      'select',
+      { class: 'input', name: 'llm-model', 'aria-label': '模型' },
+      el('option', { value: '', text: '（还没有拉取模型列表）' }),
+    );
+    const modelInput = el('input', {
+      class: 'input input--mono',
+      type: 'text',
+      name: 'llm-model-manual',
+      spellcheck: false,
+      autocomplete: 'off',
+      maxlength: '120',
+      placeholder: '手动填写模型名，例如 deepseek-chat / gpt-4o-mini',
+      'aria-label': '手动填写模型',
+    });
+
+    const fetchModelsBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm',
+        onClick: () => void fetchModels(),
+        dataset: { llmFetchModels: '1' },
+      },
+      icon('refresh-cw', { size: 13 }),
+      '拉取模型列表',
+    );
+    const modelMeta = el('span', { class: 'admin__row-desc', dataset: { llmModels: '1' }, text: '' });
+
+    const contextInput = el('input', {
+      class: 'input admin__number',
+      type: 'number',
+      name: 'llm-context-tokens',
+      min: String(CONTEXT_TOKENS_MIN),
+      max: String(CONTEXT_TOKENS_MAX),
+      step: '256',
+      'aria-label': '上下文长度（tokens）',
+    });
+
+    const percentInput = el('input', {
+      class: 'input admin__number',
+      type: 'number',
+      name: 'llm-compress-percent',
+      min: String(PERCENT_MIN),
+      max: String(PERCENT_MAX),
+      step: '1',
+      'aria-label': '默认压缩百分比',
+    });
+    const percentHint = el('span', { class: 'admin__row-desc', dataset: { llmPercentHint: '1' }, text: '' });
+
+    const temperatureInput = el('input', {
+      class: 'input admin__number',
+      type: 'number',
+      name: 'llm-temperature',
+      min: String(TEMPERATURE_MIN),
+      max: String(TEMPERATURE_MAX),
+      step: '0.1',
+      'aria-label': '温度',
+    });
+
+    const maxTokensInput = el('input', {
+      class: 'input admin__number',
+      type: 'number',
+      name: 'llm-max-tokens',
+      min: String(MAX_TOKENS_MIN),
+      max: String(MAX_TOKENS_MAX),
+      step: '64',
+      'aria-label': '单次回复上限',
+    });
+
+    const saveBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => void save(), dataset: { llmSave: '1' } },
+      icon('check', { size: 14 }),
+      '保存配置',
+    );
+    const testBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--sm', onClick: () => void testConnection(), dataset: { llmTest: '1' } },
+      icon('sparkles', { size: 14 }),
+      '测试连接',
+    );
+    const clearBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--danger btn--sm', onClick: () => clearConfig(), dataset: { llmClear: '1' } },
+      icon('trash-2', { size: 14 }),
+      '清空配置',
+    );
+
+    const form = el(
+      'div',
+      { class: 'admin__form' },
+      field('接口地址（baseurl）', baseUrlInput, { wide: true }),
+      field('协议', protocolSelect),
+      field('上下文长度（tokens）', contextInput),
+      field('默认压缩百分比（10–100）', percentInput),
+      field('温度（0–2，可留空用默认 0.6）', temperatureInput),
+      field('单次回复上限（tokens，默认 32k，不设上限）', maxTokensInput),
+      el(
+        'label',
+        { class: 'admin__field admin__field--wide' },
+        el('span', { text: 'API Key（只写不回显）' }),
+        keyInput,
+        el('label', { class: 'auth__terms' }, el('span', { class: 'checkbox' }, clearKeyInput), el('span', { text: '清空已保存的 Key' })),
+      ),
+      el(
+        'label',
+        { class: 'admin__field admin__field--wide' },
+        el('span', { text: '模型' }),
+        modelSelect,
+        modelInput,
+      ),
+    );
+
+    const root = el(
+      'section',
+      { class: 'admin__section', dataset: { llm: '1' } },
+      el(
+        'div',
+        { class: 'admin__row' },
+        el(
+          'div',
+          { class: 'admin__row-main' },
+          el('div', { class: 'admin__label', text: '站点 LLM · 全站统一模型（仅根管理员）' }),
+          el('span', {
+            class: 'admin__row-desc',
+            text:
+              '官方客服 Bot 与 Bug 反馈分级都用这份配置出话：Bot 自己不持有 Key。' +
+              '上下文达到「上下文长度 × 压缩百分比」时，较早的对话会被压成摘要。',
+          }),
+          keyState,
+        ),
+        el('div', { class: 'admin__controls' }, reloadBtn),
+      ),
+      statusBox,
+      errorBox,
+      usageSection,
+      quotaSection,
+      form,
+      protocolHint,
+      el('div', { class: 'admin__actions' }, fetchModelsBtn, modelMeta),
+      el('div', { class: 'admin__actions' }, saveBtn, testBtn, clearBtn),
+      percentHint,
+      el('p', {
+        class: 'admin__hint',
+        text:
+          '上下文长度默认 128k：点「拉取模型列表」后，接口报了窗口大小的模型会在下拉框里标出 token 数，' +
+          '选中它就自动回填。单次回复上限默认 32k，不设业务上限（能回多长由模型/网关决定）。',
+      }),
+      el('p', {
+        class: 'admin__hint',
+        text:
+          'Key 用服务端密钥环 AES-256-GCM 加密后入库，任何接口都不会回显（只回「已配置 + 末四位」）；' +
+          '拉取模型列表与测试连接允许先用草稿参数，不必先保存一个半成品配置。',
+      }),
+    );
+
+    mountedRoot = root;
+    container.append(root);
+
+    /* -------------------------------- 渲染 -------------------------------- */
+
+    function field(label, control, { wide = false } = {}) {
+      return el(
+        'label',
+        { class: `admin__field${wide ? ' admin__field--wide' : ''}` },
+        el('span', { text: label }),
+        control,
+      );
+    }
+
+    function renderError() {
+      errorBox.hidden = !errorText;
+      if (!errorText) {
+        errorBox.replaceChildren();
+        return;
+      }
+      errorBox.replaceChildren(icon('triangle-alert', { size: 14 }), el('span', { text: errorText }));
+    }
+
+    /** 非根管理员：只留一句说明，不渲染表单（免得看着像能填） */
+    function renderDenied(reason = 'forbidden') {
+      denied = true;
+      form.hidden = true;
+      saveBtn.hidden = true;
+      testBtn.hidden = true;
+      fetchModelsBtn.hidden = true;
+      clearBtn.hidden = true;
+      reloadBtn.hidden = true;
+      // 消耗统计也是根管理员专属（服务端同样 root only）：和其它控件一起隐藏，
+      // 而不是显示一排「—」（那会让人以为是数据还没跑出来）
+      usageSection.hidden = true;
+      usage = null;
+      usageError = '';
+      // 用户额度同理：整个小节都是 root only，直接不渲染
+      quotaSection.hidden = true;
+      quota = null;
+      quotaError = '';
+      statusBox.replaceChildren(tag(reason === 'expired' ? '登录已过期' : '需要根管理员权限', 'danger'));
+      errorBox.hidden = true;
+      for (const node of root.querySelectorAll('.admin__actions, .admin__hint')) node.hidden = true;
+      for (const node of root.querySelectorAll('[data-llm-denied]')) node.remove();
+      root.append(
+        el('div', {
+          class: 'admin__empty',
+          dataset: { llmDenied: reason },
+          text:
+            reason === 'expired'
+              ? '登录已过期，请重新登录后再配置站点 LLM。'
+              : '只有根管理员可以配置站点 LLM（它决定了全站的模型与额度）。',
+        }),
+      );
+    }
+
+    function tag(text, tone) {
+      return el('span', { class: 'admin__tag', ...(tone ? { dataset: { tone } } : {}), text });
+    }
+
+    function syncProtocolHint() {
+      const found = PROTOCOLS.find((item) => item.value === protocolSelect.value);
+      protocolHint.textContent = found?.hint ?? '';
+    }
+
+    function syncPercentHint() {
+      const tokens = clampInt(contextInput.value, CONTEXT_TOKENS_MIN, CONTEXT_TOKENS_MAX, CONTEXT_TOKENS_DEFAULT);
+      const percent = clampInt(percentInput.value, PERCENT_MIN, PERCENT_MAX, PERCENT_DEFAULT);
+      const threshold = Math.floor((tokens * percent) / 100);
+      percentHint.textContent =
+        `当前阈值：${percent}% × ${tokens} tokens ≈ ${threshold} tokens 时触发压缩` +
+        '（还要扣掉系统提示词与回复预留，实际会更早一点）。单个 Bot 的主人可以在「Bot 设置」里改自己的百分比；官方客服 Bot 固定跟随这里的值。';
+    }
+
+    /** 下拉框 + 手填文本框：两者只能有一个在起作用，规则写在这里，别散在保存逻辑里 */
+    function syncModelManual() {
+      const manual = modelSelect.value === MANUAL_MODEL || modelSelect.value === '';
+      modelInput.hidden = !manual;
+    }
+
+    /**
+     * 填下拉框。
+     *   - 还没拉过列表：只放一个占位项 + 「手动填写」，已保存的模型落在文本框里；
+     *   - 拉过列表：已保存的模型不在列表里（自建网关常这样）时，额外补一条「当前保存」，
+     *     并强制走手填，避免「下拉框显示 A、实际发出去 B」。
+     */
+    function fillModelOptions(selected) {
+      const current = String(selected ?? '').trim();
+      const known = current.length > 0 && models.includes(current);
+      const options = [];
+      if (models.length === 0) {
+        options.push(el('option', { value: '', text: '（还没有拉取模型列表）' }));
+      } else {
+        if (current && !known) options.push(el('option', { value: current, text: `${current}（当前保存）` }));
+        for (const name of models) {
+          // 接口报了上下文长度的模型，直接在选项里标出来（选它就自动回填到「上下文长度」）
+          const ctx = fmtTokenCount(modelContexts.get(name));
+          options.push(el('option', { value: name, text: ctx ? `${name} · ${ctx}` : name }));
+        }
+      }
+      options.push(el('option', { value: MANUAL_MODEL, text: '手动填写模型名…' }));
+      modelSelect.replaceChildren(...options);
+
+      if (current.length === 0) {
+        modelSelect.value = models.length === 0 ? '' : MANUAL_MODEL;
+        modelInput.value = '';
+      } else if (known) {
+        modelSelect.value = current;
+        modelInput.value = current;
+      } else {
+        modelSelect.value = MANUAL_MODEL;
+        modelInput.value = current;
+      }
+      syncModelManual();
+    }
+
+    /**
+     * 按模型自动回填上下文长度（产品要求：能根据 API 拉取的结果自动填写）。
+     * 只有接口真的报了窗口大小才动它；用户手填的值不覆盖（除非他重新选了模型）。
+     */
+    function autoFillContext(model) {
+      const ctx = modelContexts.get(String(model ?? ''));
+      if (!ctx) return false;
+      if (String(contextInput.value) === String(ctx)) return false;
+      contextInput.value = String(ctx);
+      syncPercentHint();
+      return true;
+    }
+
+    function renderView() {
+      const cfg = view ?? {};
+      const hasKey = cfg.has_api_key === true;
+      keyState.textContent = hasKey
+        ? `Key 已配置 ${cfg.api_key_hint ?? ''}（明文不落页面，留空表示保持不变）`
+        : '还没有配置 Key';
+      keyInput.placeholder = hasKey
+        ? `已保存 ${cfg.api_key_hint ?? ''}；留空表示不修改`
+        : 'sk-…（只写不回显，保存后只显示末四位）';
+      // 注意：这里**不清空** keyInput —— 用户可能刚粘上 Key 就去点「拉取模型列表」，
+      // 清掉会让他以为拉列表成功了、其实保存的是旧 Key。真正的清空只在 fillForm 里。
+
+      if (!denied) {
+        statusBox.replaceChildren(
+          cfg.configured ? tag('已配置', 'ok') : tag('未配置（客服 Bot 现在无法回答）', 'danger'),
+          hasKey ? tag('Key 已加密保存') : tag('无 Key', 'danger'),
+          cfg.model ? tag(`模型 ${cfg.model}`) : tag('未选模型'),
+          el('span', {
+            class: 'admin__row-desc',
+            text: cfg.updated_at
+              ? `最近修改 ${fmtFull(cfg.updated_at)}${cfg.updated_by ? ` · 由 ${cfg.updated_by} 修改` : ''}`
+              : '还没有保存过（填好后点「保存配置」立即生效，不需要重启）',
+          }),
+        );
+      }
+
+      modelMeta.textContent = modelsFetched
+        ? `共 ${models.length} 个模型${modelContexts.size > 0 ? `，其中 ${modelContexts.size} 个带上下文长度` : ''}${models.length === 0 ? '（接口没有返回任何模型，可以手填）' : ''}`
+        : '';
+      syncProtocolHint();
+      syncPercentHint();
+      saveBtn.disabled = busy !== '' || loading;
+      testBtn.disabled = busy !== '' || loading;
+      fetchModelsBtn.disabled = busy !== '' || loading;
+      clearBtn.disabled = busy !== '' || loading;
+      saveBtn.classList.toggle('is-busy', busy === 'save');
+      testBtn.classList.toggle('is-busy', busy === 'test');
+      fetchModelsBtn.classList.toggle('is-busy', busy === 'models');
+      renderUsage();
+      renderQuota();
+    }
+
+    /** 一张统计卡：标题 / 大数字 / 一行小字（拆分明细） */
+    function usageCard(key, title, value, sub, tone = '') {
+      return el(
+        'div',
+        { class: 'admin__stat', dataset: { llmUsageCard: key, ...(tone ? { tone } : {}) } },
+        el('div', { class: 'admin__stat-title', text: title }),
+        el('div', { class: 'admin__stat-value', text: value }),
+        el('div', { class: 'admin__stat-sub', text: sub }),
+      );
+    }
+
+    /**
+     * 画统计卡。
+     *
+     * 口径（与服务端 `src/llm/usage.ts` 一致，别在两边各写一套解释）：
+     *   - 「今天」= 本地 00:00 起算；「昨天」= 上一个自然日整日；「累计」= 全时段；
+     *   - 总量 = 输入 + 输出（缓存命中已含在输入里，不重复加）；
+     *   - 「较昨天」= (今天总量 - 昨天总量) / 昨天总量，昨天为 0 时显示「—」；
+     *   - 「缓存命中」的命中率 = 累计 cached / 累计 input；「占输入」用今天的比例，
+     *     两个数放在同一行会太挤，所以一个用累计口径、一个用今天口径，标签里写清楚。
+     */
+    function renderUsage() {
+      if (denied) {
+        usageSection.hidden = true;
+        return;
+      }
+      usageSection.hidden = false;
+      usageRefreshBtn.disabled = usageLoading;
+      usageRefreshBtn.classList.toggle('is-busy', usageLoading);
+
+      const data = usage;
+      if (!data) {
+        usageGrid.replaceChildren(
+          el('div', {
+            class: 'admin__empty',
+            text: usageError
+              ? `消耗统计读取失败：${usageError}`
+              : usageLoading
+                ? '正在读取消耗统计…'
+                : '还没有消耗记录（今天 0 tokens）',
+          }),
+        );
+        usageMeta.textContent = '';
+        return;
+      }
+
+      const today = data.today ?? {};
+      const yesterday = data.yesterday ?? {};
+      const total = data.total ?? {};
+      const todayInput = Number(today.input_num ?? 0);
+      const todayTotal = Number(today.total_num ?? 0);
+      const yesterdayTotal = Number(yesterday.total_num ?? 0);
+      const delta = deltaOf(todayTotal, yesterdayTotal);
+      const todayCacheShare = todayInput > 0 ? Number(today.cached_num ?? 0) / todayInput : 0;
+
+      usageGrid.replaceChildren(
+        usageCard(
+          'today',
+          '今天（自 00:00 起）',
+          `${fmtNum(todayTotal)} tokens`,
+          `输入 ${fmtNum(today.input_num)} · 输出 ${fmtNum(today.output_num)}`,
+        ),
+        usageCard(
+          'yesterday',
+          '较昨天',
+          delta.text,
+          `昨天总量 ${fmtNum(yesterdayTotal)} tokens`,
+          delta.tone === 'flat' ? '' : delta.tone,
+        ),
+        usageCard(
+          'total',
+          '累计',
+          `${fmtNum(total.total_num)} tokens`,
+          `输入 ${fmtNum(total.input_num)} · 输出 ${fmtNum(total.output_num)}`,
+        ),
+        usageCard(
+          'cached',
+          '缓存命中',
+          `${fmtNum(total.cached_num)} tokens`,
+          `命中率 ${fmtRatio(data.cache_hit_ratio)} · 今天占输入 ${fmtRatio(todayCacheShare)}`,
+        ),
+      );
+      usageMeta.textContent = `统计日期 ${data.day ?? '—'}${
+        data.updated_at ? ` · 最近更新 ${fmtFull(data.updated_at)}` : ' · 还没有记录'
+      }`;
+    }
+
+    /* ----------------------------- 用户额度渲染 ----------------------------- */
+
+    /** 行内数字输入：0 = 不限 */
+    function quotaLimitInput(value, label) {
+      const input = el('input', {
+        class: 'input admin__number',
+        type: 'number',
+        min: '0',
+        step: '1000',
+        'aria-label': label,
+      });
+      input.value = String(quotaLimitOf(value));
+      return input;
+    }
+
+    function quotaRow(item) {
+      const tokenInput = quotaLimitInput(item.tokenLimit, `${item.username || item.userId} 的 token 限额`);
+      const callInput = quotaLimitInput(item.callLimit, `${item.username || item.userId} 的调用次数限额`);
+
+      const saveBtn = el(
+        'button',
+        { type: 'button', class: 'btn btn--sm', onClick: () => void saveQuotaUser(item, tokenInput, callInput, saveBtn) },
+        '保存',
+      );
+      const clearBtn = el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm',
+          title: '删除这个用户的单独限额，重新跟随默认值（本月用量保留）',
+          onClick: () => clearQuotaOverride(item),
+        },
+        '清除覆盖',
+      );
+      const resetBtn = el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm',
+          title: '把本月 tokens / 调用次数清零（限额不动）',
+          onClick: () => resetQuotaUsage(item),
+        },
+        '重置本月用量',
+      );
+
+      const exhausted =
+        (item.remainingTokens !== null && item.remainingTokens <= 0) ||
+        (item.remainingCalls !== null && item.remainingCalls <= 0);
+
+      return el(
+        'div',
+        { class: 'llmq-row', dataset: { userId: item.userId } },
+        el(
+          'div',
+          { class: 'llmq-user' },
+          el('div', { class: 'llmq-name', text: item.username || item.userId }),
+          el('div', {
+            class: 'llmq-sub',
+            text: `ID ${item.userId}${item.role ? ` · ${item.role}` : ''}`,
+          }),
+          el(
+            'div',
+            { class: 'llmq-tags' },
+            item.hasOverride ? tag('单独设置') : tag('跟随默认'),
+            item.limited ? tag(item.limited && exhausted ? '已用尽' : '有限额', exhausted ? 'danger' : undefined) : null,
+          ),
+        ),
+        el(
+          'div',
+          { class: 'llmq-usage' },
+          el('div', {
+            text: `本月 tokens ${fmtNum(item.tokens)}${
+              item.tokenLimit > 0 ? ` / ${fmtNum(item.tokenLimit)}` : ''
+            } · 调用 ${fmtNum(item.calls)}${item.callLimit > 0 ? ` / ${fmtNum(item.callLimit)}` : ''}`,
+          }),
+          el('div', {
+            class: 'llmq-sub',
+            text: `剩余 tokens ${quotaRemainingText(item.remainingTokens)} · 剩余调用 ${quotaRemainingText(
+              item.remainingCalls,
+            )}`,
+          }),
+        ),
+        el(
+          'div',
+          { class: 'llmq-limits' },
+          el('label', { class: 'llmq-limit' }, el('span', { text: 'tokens' }), tokenInput),
+          el('label', { class: 'llmq-limit' }, el('span', { text: '调用' }), callInput),
+        ),
+        el('div', { class: 'llmq-actions' }, saveBtn, clearBtn, resetBtn),
+      );
+    }
+
+    function renderQuota() {
+      if (denied) {
+        quotaSection.hidden = true;
+        return;
+      }
+      quotaSection.hidden = false;
+      quotaRefreshBtn.disabled = quotaLoading;
+      quotaRefreshBtn.classList.toggle('is-busy', quotaLoading);
+      quotaSearchBtn.disabled = quotaLoading;
+      quotaSaveDefaultBtn.disabled = quotaLoading || !quota;
+
+      if (!quota) {
+        quotaListBox.replaceChildren(
+          el('div', {
+            class: 'admin__empty',
+            text: quotaError
+              ? `用户额度读取失败：${quotaError}`
+              : quotaLoading
+                ? '正在读取用户额度…'
+                : '还没有额度数据',
+          }),
+        );
+        quotaMeta.textContent = '';
+        return;
+      }
+
+      // 默认值只在用户没在编辑它时回填：刷新列表不该冲掉刚输入的值
+      if (document.activeElement !== quotaDefaultTokenInput) {
+        quotaDefaultTokenInput.value = String(quota.default.tokenLimit);
+      }
+      if (document.activeElement !== quotaDefaultCallInput) {
+        quotaDefaultCallInput.value = String(quota.default.callLimit);
+      }
+
+      quotaMeta.textContent =
+        (quotaQuery ? `搜索「${quotaQuery}」· ` : '') +
+        `${quota.items.length} 个用户` +
+        (quota.items.length >= 100 ? '（最多显示 100 个，用搜索缩小范围）' : '');
+
+      if (quota.items.length === 0) {
+        quotaListBox.replaceChildren(
+          el('div', {
+            class: 'admin__empty',
+            text: quotaQuery ? '没有匹配的用户。' : '还没有用户。',
+          }),
+        );
+        return;
+      }
+      quotaListBox.replaceChildren(...quota.items.map(quotaRow));
+    }
+
+    /** 从数据层拿一次额度（失败只影响这一小节，不换掉整个面板） */
+    async function refreshQuota() {
+      if (denied) return;
+      const token = getToken();
+      if (!token) return;
+      quotaLoading = true;
+      quotaError = '';
+      renderQuota();
+      try {
+        const data = await api.adminLlmQuota(token, {
+          query: quotaQuery,
+          limit: 100,
+          offset: 0,
+        });
+        if (disposed) return;
+        quota = normalizeQuotaPayload(data);
+      } catch (err) {
+        if (disposed) return;
+        quota = null;
+        quotaError = isPermissionError(err)
+          ? '额度接口只对根管理员开放，当前账号读不到（配置部分不受影响）'
+          : humanError(err);
+      } finally {
+        if (!disposed) {
+          quotaLoading = false;
+          renderQuota();
+        }
+      }
+    }
+
+    function searchQuota() {
+      quotaQuery = quotaSearchInput.value.trim();
+      void refreshQuota();
+    }
+
+    function readQuotaInput(input, label) {
+      const raw = input.value.trim();
+      if (!raw) return 0;
+      const num = Number(raw);
+      if (!Number.isInteger(num) || num < 0) {
+        throw new Error(`${label}必须是不小于 0 的整数（0 = 不限）`);
+      }
+      return num;
+    }
+
+    /** 用服务端返回的单条数据就地替换，避免整表重拉把别的行未保存的输入冲掉 */
+    function applyQuotaItem(rawItem) {
+      const normalized = normalizeQuotaItem(rawItem);
+      if (!normalized || !quota) {
+        void refreshQuota();
+        return;
+      }
+      const index = quota.items.findIndex((item) => item.userId === normalized.userId);
+      if (index >= 0) quota.items[index] = normalized;
+      else quota.items.push(normalized);
+      renderQuota();
+    }
+
+    async function saveQuotaUser(item, tokenInput, callInput, button) {
+      const token = getToken();
+      if (!token) {
+        toast('登录已过期，请重新登录', { tone: 'danger' });
+        return;
+      }
+      let tokenLimit;
+      let callLimit;
+      try {
+        tokenLimit = readQuotaInput(tokenInput, 'token 限额');
+        callLimit = readQuotaInput(callInput, '调用限额');
+      } catch (err) {
+        toast(humanError(err), { tone: 'warn', title: '还差一点' });
+        return;
+      }
+      button.disabled = true;
+      button.classList.add('is-busy');
+      try {
+        const data = await api.saveAdminLlmQuota(token, item.userId, { tokenLimit, callLimit });
+        if (disposed) return;
+        applyQuotaItem(data?.item);
+        toast(`已保存 ${item.username || item.userId} 的额度`, { tone: 'ok' });
+      } catch (err) {
+        if (disposed) return;
+        toast(humanError(err), { tone: 'danger', title: '保存额度失败' });
+      } finally {
+        if (!disposed) {
+          button.disabled = false;
+          button.classList.remove('is-busy');
+        }
+      }
+    }
+
+    function clearQuotaOverride(item) {
+      openConfirmDialog({
+        title: `清除 ${item.username || item.userId} 的额度覆盖`,
+        desc: '清除后这个用户重新跟随「新用户默认限额」；本月的用量不会被清零。',
+        confirmText: '清除覆盖',
+        onConfirm: async () => {
+          const token = getToken();
+          if (!token) throw new Error('登录已过期，请重新登录');
+          try {
+            const data = await api.clearAdminLlmQuota(token, item.userId);
+            if (disposed) return;
+            applyQuotaItem(data?.item);
+            toast('已清除覆盖，重新跟随默认限额', { tone: 'info' });
+          } catch (err) {
+            throw new Error(humanError(err));
+          }
+        },
+      });
+    }
+
+    function resetQuotaUsage(item) {
+      openConfirmDialog({
+        title: `重置 ${item.username || item.userId} 的本月用量`,
+        desc: '只清空本月的 tokens / 调用次数计数，限额与历史记录不受影响。这个操作不能撤销。',
+        confirmText: '重置用量',
+        onConfirm: async () => {
+          const token = getToken();
+          if (!token) throw new Error('登录已过期，请重新登录');
+          try {
+            const data = await api.resetAdminLlmQuota(token, item.userId);
+            if (disposed) return;
+            applyQuotaItem(data?.item);
+            toast('本月用量已重置', { tone: 'ok' });
+          } catch (err) {
+            throw new Error(humanError(err));
+          }
+        },
+      });
+    }
+
+    async function saveQuotaDefault() {
+      const token = getToken();
+      if (!token) {
+        toast('登录已过期，请重新登录', { tone: 'danger' });
+        return;
+      }
+      let tokenLimit;
+      let callLimit;
+      try {
+        tokenLimit = readQuotaInput(quotaDefaultTokenInput, '默认 token 限额');
+        callLimit = readQuotaInput(quotaDefaultCallInput, '默认调用限额');
+      } catch (err) {
+        toast(humanError(err), { tone: 'warn', title: '还差一点' });
+        return;
+      }
+      quotaSaveDefaultBtn.disabled = true;
+      quotaSaveDefaultBtn.classList.add('is-busy');
+      try {
+        const data = await api.saveAdminLlmQuotaDefault(token, { tokenLimit, callLimit });
+        if (disposed) return;
+        if (quota) {
+          const defaultLimits = data?.default && typeof data.default === 'object' ? data.default : {};
+          quota.default = {
+            tokenLimit: quotaLimitOf(defaultLimits.token_limit ?? defaultLimits.tokenLimit ?? tokenLimit),
+            callLimit: quotaLimitOf(defaultLimits.call_limit ?? defaultLimits.callLimit ?? callLimit),
+          };
+          // 跟随默认值的那些行要重算「剩余」：拉一次列表最省事，也保证数字来自服务端
+          await refreshQuota();
+        }
+        toast('默认额度已保存，未单独设置的用户立即生效', { tone: 'ok', title: '已保存' });
+      } catch (err) {
+        if (disposed) return;
+        toast(humanError(err), { tone: 'danger', title: '保存默认额度失败' });
+      } finally {
+        if (!disposed) {
+          quotaSaveDefaultBtn.disabled = false;
+          quotaSaveDefaultBtn.classList.remove('is-busy');
+        }
+      }
+    }
+
+    /**
+     * 用服务端的当前配置回填表单。
+     *
+     * 只在「读到配置」与「保存/清空成功」时调用，**不在每次 renderView 时调用**：
+     * 否则点一次「拉取模型列表」就会把用户还没保存的地址/上下文长度冲掉。
+     */
+    function fillForm() {
+      const cfg = view ?? {};
+      baseUrlInput.value = cfg.base_url ?? '';
+      protocolSelect.value = cfg.protocol === 'anthropic' ? 'anthropic' : 'openai';
+      contextInput.value = String(cfg.context_tokens ?? CONTEXT_TOKENS_DEFAULT);
+      percentInput.value = String(cfg.compress_percent ?? PERCENT_DEFAULT);
+      temperatureInput.value = String(cfg.temperature ?? TEMPERATURE_DEFAULT);
+      maxTokensInput.value = String(cfg.max_tokens ?? MAX_TOKENS_DEFAULT);
+      keyInput.value = '';
+      clearKeyInput.checked = false;
+      fillModelOptions(cfg.model ?? '');
+    }
+
+    /* ------------------------------- 数据层 ------------------------------- */
+
+    async function load() {
+      const token = getToken();
+      if (!token) {
+        errorText = '登录已过期，请重新登录';
+        loading = false;
+        renderError();
+        return;
+      }
+      loading = true;
+      errorText = '';
+      renderError();
+      try {
+        view = await api.adminLlm(token);
+        if (disposed) return;
+        denied = false;
+      } catch (err) {
+        if (disposed) return;
+        if (isPermissionError(err)) {
+          const expired =
+            (err instanceof ApiError && err.status === 401) || err?.code === 'unauthorized';
+          renderDenied(expired ? 'expired' : 'forbidden');
+          return;
+        }
+        errorText = humanError(err);
+        statusBox.replaceChildren(tag('读取失败', 'danger'));
+      } finally {
+        if (!disposed) {
+          loading = false;
+          if (!denied) fillForm();
+          renderView();
+          renderError();
+        }
+      }
+    }
+
+    /** 拉 Token 消耗统计（mount 时自动一次，之后靠「刷新统计」按钮） */
+    async function refreshUsage() {
+      if (denied) return;
+      const token = getToken();
+      if (!token) return;
+      usageLoading = true;
+      renderUsage();
+      try {
+        const data = await fetchUsage(token);
+        if (disposed) return;
+        usage = data;
+        usageError = '';
+      } catch (err) {
+        if (disposed) return;
+        // 权限问题**只影响统计卡**：这个分区的表单已经在 load() 里过了一遍权限，
+        // 不能因为统计接口 403 就把整个分区换成「无权限」（v33：那会让人以为界面丢了）。
+        usage = null;
+        usageError = isPermissionError(err)
+          ? '统计只对根管理员开放，当前账号读不到（配置部分不受影响）'
+          : humanError(err);
+      } finally {
+        if (!disposed) {
+          usageLoading = false;
+          renderUsage();
+        }
+      }
+    }
+
+    /** 当前表单的草稿端点（拉模型与测试连接都要能「先填再试」） */
+    function draftEndpoint() {
+      const body = {
+        base_url: baseUrlInput.value.trim(),
+        protocol: protocolSelect.value === 'anthropic' ? 'anthropic' : 'openai',
+      };
+      if (body.base_url.length === 0) {
+        throw new ApiError({ status: 400, code: 'local_invalid', message: '请先填接口地址' });
+      }
+      const key = keyInput.value.trim();
+      if (key.length > 0) body.api_key = key;
+      return body;
+    }
+
+    function currentModel() {
+      if (modelSelect.value === MANUAL_MODEL || modelSelect.value === '') return modelInput.value.trim();
+      return modelSelect.value;
+    }
+
+    async function fetchModels() {
+      const token = getToken();
+      if (!token) {
+        toast('登录已过期，请重新登录', { tone: 'danger' });
+        return;
+      }
+      let draft;
+      try {
+        draft = draftEndpoint();
+      } catch (err) {
+        toast(humanError(err), { tone: 'warn', title: '还差接口地址' });
+        baseUrlInput.focus();
+        return;
+      }
+      busy = 'models';
+      renderView();
+      try {
+        const data = await api.adminLlmModels(token, draft);
+        if (disposed) return;
+        models = Array.isArray(data?.models) ? data.models.map((item) => String(item)) : [];
+        // details 是「同一份列表 + 上下文长度」：能报窗口的模型，选中就自动回填
+        const details = Array.isArray(data?.details) ? data.details : [];
+        modelContexts = new Map();
+        for (const item of details) {
+          const id = String(item?.id ?? '');
+          const ctx = Number(item?.context_tokens);
+          if (id && Number.isFinite(ctx) && ctx >= CONTEXT_TOKENS_MIN) modelContexts.set(id, Math.trunc(ctx));
+        }
+        modelsFetched = true;
+        fillModelOptions(currentModel() || (view?.model ?? ''));
+        toast(
+          models.length > 0
+            ? `拉到 ${models.length} 个模型${modelContexts.size > 0 ? `（${modelContexts.size} 个带上下文长度，选中会自动回填）` : ''}，请在「模型」里选一个`
+            : '接口没有返回任何模型，可以手动填写模型名',
+          { tone: models.length > 0 ? 'ok' : 'warn', title: '模型列表' },
+        );
+      } catch (err) {
+        if (disposed) return;
+        models = [];
+        modelsFetched = false;
+        // v53：同一套「人话 + 可重试/配置错」口径，别让拉列表失败只剩一句泛泛的不可用
+        toast(llmFailureMessage(err), { tone: 'danger', title: '拉取模型列表失败' });
+      } finally {
+        if (!disposed) {
+          busy = '';
+          renderView();
+        }
+      }
+    }
+
+    async function testConnection() {
+      const token = getToken();
+      if (!token) {
+        toast('登录已过期，请重新登录', { tone: 'danger' });
+        return;
+      }
+      let draft;
+      const model = currentModel();
+      if (!model) {
+        toast('请先选择或填写模型', { tone: 'warn' });
+        modelSelect.focus();
+        return;
+      }
+      try {
+        draft = draftEndpoint();
+      } catch (err) {
+        toast(humanError(err), { tone: 'warn', title: '还差接口地址' });
+        return;
+      }
+      busy = 'test';
+      renderView();
+      try {
+        const data = await api.adminLlmTest(token, { ...draft, model });
+        if (disposed) return;
+        /*
+         * v53：`reply` 现在永远非空，`reply_kind` 区分三种情况（服务端绝不伪造模型回复）：
+         *   text           真的回话了；
+         *   reasoning_only 请求成功、正文为空、但有思考过程 —— **连通是通的**
+         *                  （思考型模型把预算烧在 reasoning_content 上，真实反馈 bf7efa79）；
+         *   empty          200 但正文与思考都空，值得人看一眼（上游空包 / 模型名不对）。
+         */
+        const reply = String(data?.reply ?? '').trim();
+        const kind = String(data?.reply_kind ?? 'text');
+        if (kind === 'reasoning_only') {
+          toast(reply || '连通正常，但模型这次只输出了思考过程、没有正文', {
+            tone: 'warn',
+            title: '连通，但没有正文',
+          });
+        } else if (kind === 'empty') {
+          toast(reply || '接口返回成功，但模型没有输出任何内容', {
+            tone: 'warn',
+            title: '连通，但没有内容',
+          });
+        } else {
+          toast(`模型 ${data?.model ?? model} 已回话：${(reply || '（没有正文）').slice(0, 60)}`, {
+            tone: 'ok',
+            title: '连接正常',
+          });
+        }
+      } catch (err) {
+        if (disposed) return;
+        toast(llmFailureMessage(err), { tone: 'danger', title: '连接失败' });
+      } finally {
+        if (!disposed) {
+          busy = '';
+          renderView();
+        }
+      }
+    }
+
+    function readForm() {
+      const baseUrl = baseUrlInput.value.trim();
+      if (!baseUrl) throw new ApiError({ code: 'local_invalid', message: '请填写接口地址（baseurl）' });
+      if (!/^https?:\/\//i.test(baseUrl)) {
+        throw new ApiError({ code: 'local_invalid', message: '接口地址必须是 http(s) 开头的完整地址' });
+      }
+      const model = currentModel();
+      if (!model) throw new ApiError({ code: 'local_invalid', message: '请选择或填写模型' });
+      const contextRaw = Number.parseInt(contextInput.value, 10);
+      if (!Number.isInteger(contextRaw) || contextRaw < CONTEXT_TOKENS_MIN || contextRaw > CONTEXT_TOKENS_MAX) {
+        throw new ApiError({
+          code: 'local_invalid',
+          message: `上下文长度必须是 ${CONTEXT_TOKENS_MIN}–${CONTEXT_TOKENS_MAX} 之间的整数`,
+        });
+      }
+      const percentRaw = Number.parseInt(percentInput.value, 10);
+      if (!Number.isInteger(percentRaw) || percentRaw < PERCENT_MIN || percentRaw > PERCENT_MAX) {
+        throw new ApiError({ code: 'local_invalid', message: `压缩百分比必须是 ${PERCENT_MIN}–${PERCENT_MAX} 之间的整数` });
+      }
+      const temperatureRaw = temperatureInput.value.trim() === ''
+        ? TEMPERATURE_DEFAULT
+        : Number.parseFloat(temperatureInput.value);
+      if (!Number.isFinite(temperatureRaw) || temperatureRaw < TEMPERATURE_MIN || temperatureRaw > TEMPERATURE_MAX) {
+        throw new ApiError({ code: 'local_invalid', message: `温度必须是 ${TEMPERATURE_MIN}–${TEMPERATURE_MAX} 之间的数字` });
+      }
+      const maxTokensRaw = maxTokensInput.value.trim() === ''
+        ? MAX_TOKENS_DEFAULT
+        : Number.parseInt(maxTokensInput.value, 10);
+      if (!Number.isInteger(maxTokensRaw) || maxTokensRaw < MAX_TOKENS_MIN || maxTokensRaw > MAX_TOKENS_MAX) {
+        throw new ApiError({ code: 'local_invalid', message: `单次回复上限必须是 ${MAX_TOKENS_MIN}–${MAX_TOKENS_MAX} 之间的整数` });
+      }
+
+      const body = {
+        base_url: baseUrl,
+        protocol: protocolSelect.value === 'anthropic' ? 'anthropic' : 'openai',
+        model,
+        context_tokens: contextRaw,
+        compress_percent: percentRaw,
+        temperature: temperatureRaw,
+        max_tokens: maxTokensRaw,
+      };
+      const typedKey = keyInput.value.trim();
+      if (clearKeyInput.checked && typedKey.length === 0) {
+        // 显式「清空 Key」：服务端把 null 当清空
+        body.api_key = null;
+      } else if (typedKey.length > 0) {
+        body.api_key = typedKey;
+      }
+      // 既没填也没勾 = 保持原 Key（服务端 undefined 语义）
+      return body;
+    }
+
+    async function save() {
+      const token = getToken();
+      if (!token) {
+        toast('登录已过期，请重新登录', { tone: 'danger' });
+        return;
+      }
+      let body;
+      try {
+        body = readForm();
+      } catch (err) {
+        toast(humanError(err), { tone: 'warn', title: '还差一点' });
+        return;
+      }
+      busy = 'save';
+      renderView();
+      try {
+        view = await api.adminSaveLlm(token, body);
+        if (disposed) return;
+        keyInput.value = '';
+        clearKeyInput.checked = false;
+        fillForm();
+        toast('站点 LLM 配置已保存，客服 Bot 立即使用新配置', { tone: 'ok', title: '已保存' });
+      } catch (err) {
+        if (disposed) return;
+        if (isPermissionError(err)) {
+          renderDenied();
+          return;
+        }
+        toast(saveErrorMessage(err), { tone: 'danger', title: '保存失败' });
+      } finally {
+        if (!disposed) {
+          busy = '';
+          renderView();
+        }
+      }
+    }
+
+    function clearConfig() {
+      openConfirmDialog({
+        title: '清空站点 LLM 配置',
+        desc:
+          '清空后官方客服 Bot 会立刻变成「未配置」，用户发消息会被明确告知没有接入模型；' +
+          'Bug 反馈也不再自动分级。Key 会一起删除，需要重新填写。',
+        confirmText: '清空',
+        danger: true,
+        onConfirm: async () => {
+          const token = getToken();
+          if (!token) throw new Error('登录已过期，请重新登录');
+          try {
+            view = await api.adminClearLlm(token);
+          } catch (err) {
+            throw new Error(saveErrorMessage(err));
+          }
+          if (disposed) return;
+          models = [];
+          modelsFetched = false;
+          keyInput.value = '';
+          clearKeyInput.checked = false;
+          fillForm();
+          renderView();
+          toast('站点 LLM 配置已清空', { tone: 'info' });
+        },
+      });
+    }
+
+    /* -------------------------------- 启动 -------------------------------- */
+
+    protocolSelect.addEventListener('change', () => syncProtocolHint());
+    contextInput.addEventListener('input', () => syncPercentHint());
+    percentInput.addEventListener('input', () => syncPercentHint());
+    modelSelect.addEventListener('change', () => {
+      if (modelSelect.value !== MANUAL_MODEL && modelSelect.value !== '') {
+        modelInput.value = modelSelect.value;
+        // 接口报过这个模型的窗口大小 → 自动回填上下文长度（产品要求）
+        if (autoFillContext(modelSelect.value)) {
+          const ctx = modelContexts.get(modelSelect.value);
+          toast(`上下文长度已按模型自动填为 ${fmtTokenCount(ctx) || ctx}`, { tone: 'info', title: '自动回填' });
+        }
+      }
+      syncModelManual();
+      if (modelSelect.value === MANUAL_MODEL) modelInput.focus();
+    });
+
+    renderView();
+    void load();
+    // 统计、额度与配置是三条独立请求：任意一条失败都只影响自己的小节
+    void refreshUsage();
+    void refreshQuota();
+
+    /*
+     * 回到这个页面/标签时自动重拉一次统计。
+     *
+     * 统计是「累计量」，而聊天里的客服 Bot 出话发生在别的标签页 —— 不刷新的话
+     * 面板上的数字会一直停在打开那一刻（v33：用户会觉得「计数没动」）。
+     * 只刷统计与额度、不碰表单（表单里可能有尚未保存的草稿）。
+     */
+    const onVisible = () => {
+      if (disposed || denied || usageLoading) return;
+      if (document.visibilityState !== 'visible') return;
+      void refreshUsage();
+      if (!quotaLoading) void refreshQuota();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+
+    const attachCleanup = () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+      disposed = true;
+      root.remove();
+    };
+
+    cleanup = attachCleanup;
+    llmSection.__cleanup = cleanup;
+  },
+
+  unmount() {
+    llmSection.__cleanup?.();
+    llmSection.__cleanup = null;
+    cleanup = null;
+  },
+};
+
+export default llmSection;

@@ -1,0 +1,995 @@
+/* =============================================================================
+   用户主页 / 会话设置（v75，F2 独占样式）
+   - /user/:id 的资料卡背景、资料、动态、群内管理
+   - /chat/:id/settings 与 /chat/group/:id/settings
+   视觉沿用站内 Lichen & Ink：只使用 tokens.css 的语义变量，深/浅主题共用一套规则。
+   所有网格列都用 minmax(0, 1fr)，320px 起不出现横向滚动。
+   ========================================================================== */
+
+/* ------------------------------- 用户主页骨架 ------------------------------- */
+.user-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-6) var(--sp-6) var(--sp-8);
+}
+
+.user-page__inner {
+  max-width: 760px;
+  margin: 0 auto;
+  min-width: 0;
+}
+
+.user-page__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-5);
+  min-width: 0;
+}
+
+.user-page__error {
+  display: grid;
+  justify-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-8) var(--sp-4);
+  text-align: center;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.user-page__error .ic {
+  color: var(--text-mute);
+}
+
+.user-page__error h1 {
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 500;
+}
+
+.user-page__error p {
+  max-width: 46ch;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.user-page__back-ic {
+  transform: rotate(180deg);
+}
+
+/* 骨架屏：与全局 .sk 同一套微光 */
+.user-page__loading {
+  position: relative;
+  display: grid;
+  gap: var(--sp-3);
+  padding: var(--sp-4);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.user-page__loading-cover {
+  display: block;
+  width: 100%;
+  height: clamp(140px, 30vw, 220px);
+  border-radius: var(--r-md);
+}
+
+.user-page__loading-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-top: -34px;
+  padding-left: var(--sp-3);
+}
+
+.user-page__loading-avatar {
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  border: 3px solid var(--surface);
+}
+
+.user-page__loading-line {
+  display: block;
+  width: min(320px, 100%);
+  height: 14px;
+  border-radius: var(--r-xs);
+}
+
+.user-page__loading-line--short {
+  width: min(180px, 70%);
+}
+
+.user-page__loading-text {
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+}
+
+/* --------------------------------- 资料卡头 -------------------------------- */
+.user-card {
+  position: relative;
+  min-width: 0;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.user-card__cover {
+  position: relative;
+  height: clamp(150px, 28vw, 260px);
+  /* 无背景图时用按账号 ID 派生的低饱和渐变（avatarColors） */
+  background:
+    radial-gradient(120% 160% at 8% 0%, var(--uc-a, #3d4a33) 0%, transparent 62%),
+    linear-gradient(135deg, var(--uc-a, #3d4a33), var(--uc-b, #232a20));
+}
+
+.user-card__cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(8, 10, 8, 0.32) 0%, rgba(8, 10, 8, 0) 42%, rgba(8, 10, 8, 0.28) 100%);
+  pointer-events: none;
+}
+
+.user-card__cover-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.user-card__cover-img[hidden] {
+  display: none;
+}
+
+.user-card__bar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 10px;
+  min-width: 0;
+}
+
+.user-card__bar-spacer {
+  flex: 1;
+  min-width: 0;
+}
+
+.user-card__bar .btn {
+  color: #eef3e6;
+  background: rgba(12, 16, 12, 0.42);
+  border-color: rgba(240, 246, 232, 0.22);
+  backdrop-filter: blur(6px);
+  flex: none;
+}
+
+.user-card__bar .btn:hover {
+  background: rgba(12, 16, 12, 0.58);
+  border-color: rgba(240, 246, 232, 0.38);
+}
+
+.user-card__back .ic {
+  transform: rotate(180deg);
+}
+
+.user-card__top-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.user-card__top-label {
+  white-space: nowrap;
+}
+
+.user-card__body {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--sp-4);
+  align-items: start;
+  padding: 0 var(--sp-5) var(--sp-5);
+  min-width: 0;
+}
+
+.user-card__avatar-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  margin-top: -38px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--surface);
+  cursor: pointer;
+  flex: none;
+}
+
+.user-card__avatar-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.user-card__id {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding-top: var(--sp-3);
+}
+
+.user-card__name {
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.user-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.user-card__bot {
+  gap: 4px;
+}
+
+.user-card__blocked {
+  border-color: var(--danger-soft);
+  color: var(--danger);
+}
+
+.user-card__presence {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  min-width: 0;
+}
+
+.user-card__presence[hidden] {
+  display: none;
+}
+
+.user-card__custom {
+  overflow-wrap: anywhere;
+}
+
+.user-card__uid {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.user-card__uid code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  padding: 3px 7px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.user-card__copy {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  flex: none;
+}
+
+.user-card__actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding-top: var(--sp-4);
+}
+
+.user-card__actions .btn {
+  min-height: 34px;
+}
+
+.user-card__note {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------------------------- 资料区 --------------------------------- */
+.user-info .settings__row {
+  align-items: flex-start;
+}
+
+.user-info__bio-row {
+  align-items: stretch;
+}
+
+.user-info__bio {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.user-info__value {
+  text-align: right;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  min-width: 0;
+  max-width: 62%;
+  overflow-wrap: anywhere;
+}
+
+.user-info__link {
+  padding-inline: 4px;
+}
+
+.user-info__muted {
+  color: var(--warn);
+}
+
+/* -------------------------------- 群内管理页 ------------------------------- */
+.user-manage {
+  gap: var(--sp-3);
+}
+
+.user-manage__hint {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-mute);
+  line-height: 1.7;
+}
+
+.user-manage__field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.user-manage__field-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.user-manage__field-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.user-manage__field-row .btn {
+  flex: none;
+}
+
+.user-manage__footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: var(--sp-2);
+}
+
+.user-ban__opts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 6px;
+}
+
+.user-ban__opt {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.user-ban__opt[aria-checked="true"] {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* ---------------------------------- 动态 ---------------------------------- */
+.user-posts {
+  gap: var(--sp-3);
+}
+
+.user-posts__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.user-posts__auto {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  overflow-wrap: anywhere;
+}
+
+.user-posts__list {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.user-posts__hint {
+  margin: 0;
+  padding: var(--sp-3) 0;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.user-posts__error {
+  display: grid;
+  justify-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.user-posts__more {
+  justify-self: center;
+}
+
+.user-post {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-soft);
+  background: var(--surface-2);
+}
+
+.user-post__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.user-post__head-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.user-post__name {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.user-post__sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  min-width: 0;
+}
+
+.user-post__time {
+  white-space: nowrap;
+}
+
+.user-post__vis {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  color: var(--text-mute);
+}
+
+.user-post__edited {
+  color: var(--text-mute);
+}
+
+.user-post__body {
+  font-size: var(--text-md);
+  line-height: 1.7;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.user-post__media {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  min-width: 0;
+}
+
+.user-post__media[data-count="1"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.user-post__media[data-count="2"],
+.user-post__media[data-count="4"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.user-post__thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  aspect-ratio: 1 / 1;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  background: var(--surface-3);
+  cursor: pointer;
+}
+
+.user-post__media[data-count="1"] .user-post__thumb {
+  aspect-ratio: 16 / 10;
+  max-height: 340px;
+}
+
+.user-post__thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.user-post__thumb-sk {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+
+.user-post__thumb[data-state="ready"] .user-post__thumb-sk,
+.user-post__thumb[data-state="failed"] .user-post__thumb-sk {
+  display: none;
+}
+
+.user-post__thumb[data-state="failed"]::after {
+  content: "图片已失效";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  background: var(--surface-3);
+}
+
+.user-post__foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+}
+
+.user-post__stat {
+  overflow-wrap: anywhere;
+}
+
+/* -------------------------------- 用户设置弹层 ------------------------------ */
+.user-set__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) 0;
+  min-width: 0;
+}
+
+.user-set__row + .user-set__row {
+  border-top: 1px solid var(--line-soft);
+}
+
+.user-set__main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.user-set__hint {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+/* =============================================================================
+   会话独立设置页
+   ========================================================================== */
+.chat-settings {
+  padding: var(--sp-7) var(--sp-6) var(--sp-8);
+}
+
+.chat-settings__inner {
+  gap: var(--sp-4);
+}
+
+.chat-settings__head {
+  align-items: flex-start;
+}
+
+.chat-settings__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.cs__hero-wrap {
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  padding: var(--sp-4);
+  min-width: 0;
+}
+
+.cs__hero {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.cs__hero-avatar {
+  flex: none;
+}
+
+.cs__hero-main {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cs__hero-name {
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.cs__hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  min-width: 0;
+}
+
+.cs__hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.cs__hero-hint {
+  margin: 10px 0 0;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.cs__hero-hint[hidden] {
+  display: none;
+}
+
+.cs__kind--group {
+  color: var(--text-dim);
+}
+
+.cs__kind--bot {
+  color: var(--accent);
+}
+
+.cs__meta {
+  overflow-wrap: anywhere;
+}
+
+.cs__section {
+  gap: var(--sp-3);
+}
+
+.cs__field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cs__field-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.cs__field-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.cs__field-row .btn {
+  flex: none;
+}
+
+.cs__counter {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.cs__hint {
+  margin: 0;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.cs__save-line {
+  min-height: 16px;
+}
+
+.cs__save-state {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.cs__save-state[data-tone="ok"] {
+  color: var(--ok);
+}
+
+.cs__save-state[data-tone="dirty"] {
+  color: var(--warn);
+}
+
+.cs__save-state[data-tone="error"] {
+  color: var(--danger);
+}
+
+.cs__save-state[data-tone="busy"] {
+  color: var(--text-dim);
+}
+
+.cs__section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.cs__section-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.cs__count {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  white-space: nowrap;
+}
+
+.cs__member-list {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cs__member-list--dialog {
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.cs__member {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.cs__member:hover,
+.cs__member:focus-visible {
+  background: var(--surface-2);
+  border-color: var(--line-soft);
+  outline: none;
+}
+
+.cs__member-main {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cs__member-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cs__member-sub {
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+  overflow-wrap: anywhere;
+}
+
+.cs__role {
+  flex: none;
+  gap: 3px;
+  font-size: var(--text-2xs);
+  padding: 1px 6px;
+}
+
+.cs__you {
+  flex: none;
+  padding: 0 5px;
+  font-size: var(--text-2xs);
+}
+
+.cs__members-more {
+  justify-self: start;
+}
+
+/* 320px：先保证不横向溢出，再收紧间距 */
+@media (max-width: 640px) {
+  .user-page {
+    padding: 14px 12px 28px;
+  }
+
+  .chat-settings {
+    padding: 20px 12px 28px;
+  }
+
+  .user-page__body {
+    gap: var(--sp-4);
+  }
+
+  .user-card__body {
+    padding-inline: 12px;
+  }
+
+  .user-card__top-label {
+    display: none;
+  }
+
+  .user-card__actions .btn {
+    flex: 1 1 140px;
+    justify-content: center;
+  }
+
+  .user-info .settings__row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .user-info__value {
+    max-width: 100%;
+    text-align: left;
+  }
+
+  .chat-settings__head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .cs__hero {
+    flex-wrap: wrap;
+  }
+
+  /* v77：群会话的资料头多了「群资料 / 更换群头像」两个按钮，手机上让它们独占一行，
+     别把群名与成员数挤成一列一列的窄字 */
+  .cs__hero-actions {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .cs__hero-actions .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .cs__field-row {
+    flex-wrap: wrap;
+  }
+
+  .cs__field-row .btn {
+    flex: 0 0 auto;
+  }
+
+  .user-set__row {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 400px) {
+  .user-card__cover {
+    height: 140px;
+  }
+
+  .user-card__avatar-btn {
+    margin-top: -30px;
+  }
+
+  .user-card__body {
+    grid-template-columns: 60px minmax(0, 1fr);
+    column-gap: 10px;
+  }
+
+  .user-card__name {
+    font-size: var(--text-xl);
+  }
+
+  .cs__hero {
+    gap: var(--sp-3);
+  }
+
+  .cs__hero .avatar--lg {
+    width: 56px;
+    height: 56px;
+    font-size: 22px;
+  }
+
+  .user-ban__opts {
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  }
+}

@@ -1,0 +1,853 @@
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { getToken, humanError } from '../api.js';
+import { openDialog } from '../components/dialog.js';
+import { createPager, DEFAULT_PAGE_SIZE, pageCountOf } from '../components/pager.js';
+import { toast } from '../toast.js';
+
+/**
+ * Bug 反馈页（/bugs）。
+ *
+ * 设计原则：
+ *   1) **先讲清楚要写什么**：复现步骤是必填且至少 20 字，表单里直接给例子；
+ *      描述过于简单的反馈会被 agent 直接标成「需要更多信息」，用户白写一遍。
+ *   2) 附件走 multipart 上传（不做 base64），任意格式、最多 5 个、单个 5MB。
+ *   3) 进度完全由服务端 status.json 驱动，前端只负责显示；不缓存、不猜测。
+ *   4) 用独立的 `bugs-*` 类 + 一段注入样式，避免和别处的 settings__* 规则耦合。
+ */
+
+const MAX_FILES = 5;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MIN_STEPS = 20;
+const IMAGE_MIME_RE = /^image\/(png|jpeg|webp|gif|bmp|avif)$/;
+
+const STATUS_TEXT = {
+  received: '已送达',
+  working: '正在处理',
+  need_info: '需要更多信息',
+  intended: '有意为之',
+  fixed: '已处理',
+  rejected: '不作处理',
+};
+
+const STATUS_HINT = {
+  received: '已收到，等待处理。',
+  working: '正在定位/修复中。',
+  need_info: '描述过于简单，请补充更详细的复现步骤后重新提交。',
+  intended: '设计如此，并不是缺陷（说明见下方）。',
+  rejected: '这条反馈不会被处理（原因见下方说明）。',
+  fixed: '已修复（修复方法见下方说明）。',
+};
+
+const SEVERITY_TEXT = { high: '高危', medium: '中危', low: '低危' };
+const AREA_TEXT = { frontend: '前端', backend: '后端' };
+const URGENCY_TEXT = { urgent: '加急', normal: '普通' };
+
+/** 请求封装：错误对象带 code，humanError 才能翻成中文 */
+async function bugsRequest(path, { method = 'GET', body, form } = {}) {
+  const token = getToken();
+  if (!token) {
+    const err = new Error('登录已过期，请重新登录');
+    err.code = 'unauthorized';
+    throw err;
+  }
+  const headers = { authorization: `Bearer ${token}` };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: form ?? (body === undefined ? undefined : JSON.stringify(body)),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error(json?.message ?? `请求失败（${res.status}）`);
+    err.code = json?.error ?? `http_${res.status}`;
+    err.details = json?.details;
+    throw err;
+  }
+  return json;
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const date = new Date(Number(ts));
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function codePointLength(text) {
+  return Array.from(String(text ?? '')).length;
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** 只在第一次挂载时注入一次：CSP 允许 inline style，但不必每帧重建 */
+function ensureStyle() {
+  if (document.getElementById('bugs-style')) return;
+  const style = document.createElement('style');
+  style.id = 'bugs-style';
+  style.textContent = `
+    .bugs__field { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; }
+    .bugs__label { font-size: 13px; font-weight: 600; }
+    .bugs__hint { font-size: 12px; opacity: 0.7; }
+    .bugs__textarea, .bugs__input { width: 100%; box-sizing: border-box; }
+    .bugs__files { display: flex; flex-wrap: wrap; gap: 10px; }
+    .bugs__thumb { position: relative; width: 88px; height: 88px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line, rgba(127,127,127,.35)); }
+    .bugs__thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .bugs__thumb button { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; border-radius: 50%; border: none; cursor: pointer; background: rgba(0,0,0,.6); color: #fff; font-size: 13px; line-height: 1; }
+    .bugs__drop { border: 1px dashed var(--line, rgba(127,127,127,.45)); border-radius: 10px; padding: 14px; text-align: center; font-size: 12px; opacity: .85; }
+    .bugs__drop.is-over { border-color: var(--accent, #4c8bf5); }
+    .bugs__item { display: flex; flex-direction: column; gap: 4px; padding: 12px 0; border-bottom: 1px solid var(--line, rgba(127,127,127,.18)); cursor: pointer; }
+    .bugs__item:last-child { border-bottom: none; }
+    .bugs__item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .bugs__title { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+    .bugs__badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; opacity: .9; }
+    .bugs__badge--fixed { color: #2e9e5b; }
+    .bugs__badge--working { color: #c58a1a; }
+    .bugs__badge--need_info { color: #b3562c; }
+    .bugs__badge--rejected { color: #8a8f98; }
+    .bugs__badge--intended { color: #6f7fa8; }
+    .bugs__badge--spam { color: #b23b3b; }
+    .bugs__badge--pending { color: #6b7280; border-style: dashed; }
+    .bugs__badge--received { color: #4c8bf5; }
+    .bugs__alert { border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 10px; }
+    .bugs__meta { font-size: 12px; opacity: .7; overflow-wrap: anywhere; min-width: 0; }
+    /*
+     * 详情里的「复现步骤」是 <pre>（保留用户写的换行），处理说明/期望/实际是 div，
+     * 两类共用这一个类。必须显式 pre-wrap + anywhere：
+     * 默认 <pre> 是 white-space: pre（永不折行），一行长文本会把 .dialog__body
+     * 的网格列撑到上千像素 —— 弹窗跟着横向可滚，手机上就是「整页向右溢出」（v44 bug）。
+     */
+    .bugs__note { font-size: 12px; opacity: .9; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+    .bugs__thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .bugs__thumbs img { max-width: 180px; border-radius: 8px; display: block; }
+    .bugs__file-link { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px solid var(--line, rgba(127,127,127,.3)); border-radius: 8px; color: inherit; text-decoration: none; font-size: 12px; max-width: 240px; }
+    .bugs__file-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bugs__file-chip { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; width: 108px; height: 88px; padding: 6px; box-sizing: border-box; border: 1px solid var(--line, rgba(127,127,127,.35)); border-radius: 10px; font-size: 11px; text-align: center; overflow: hidden; }
+    .bugs__file-chip span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bugs__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+    .bugs__timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+    /* 时间列定宽 + 正文列 minmax(0,1fr)：1fr 的 min-content 会被长单词顶大，必须从 0 起 */
+    .bugs__timeline-item { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 8px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line, rgba(127,127,127,.18)); }
+    .bugs__timeline-time { font-size: 11px; opacity: .65; font-variant-numeric: tabular-nums; }
+    .bugs__timeline-main { display: grid; gap: 2px; min-width: 0; }
+    .bugs__timeline-status { font-size: 13px; font-weight: 600; }
+    .bugs__timeline-note { font-size: 12px; opacity: .85; white-space: pre-wrap; word-break: break-word; }
+    .bugs__timeline-actions { padding-top: 4px; }
+  `;
+  document.head.append(style);
+}
+
+export function createBugsView() {
+  ensureStyle();
+
+  const files = [];
+  let submitting = false;
+  let items = [];
+  /** 页面被切走/卸载后，后台轮询与自动刷新必须停（否则会对着已销毁的 DOM 写） */
+  let destroyed = false;
+  let refreshTimer = null;
+  let pendingRefreshes = 0;
+  /** 列表分页（v55）：默认每页 10 条，原来是全量返回、页面越刷越长（用户反馈 c437cdb5） */
+  let page = 1;
+  let pageSize = DEFAULT_PAGE_SIZE;
+  /** 我的反馈总数（服务端给的权威值，不是当前页条数） */
+  let total = 0;
+
+  /* -------------------------------- 表单 --------------------------------- */
+
+  const titleInput = el('input', {
+    class: 'input bugs__input',
+    type: 'text',
+    maxlength: '100',
+    placeholder: '一句话说清现象，例如「群聊里点成员头像没有反应」',
+    spellcheck: 'false',
+  });
+
+  const stepsInput = el('textarea', {
+    class: 'textarea bugs__textarea',
+    rows: '6',
+    maxlength: '4000',
+    placeholder: '请写清楚怎么复现：\n1. 打开哪个页面 / 哪个会话\n2. 点了什么、输入了什么\n3. 期望发生什么，实际发生了什么\n（越具体越容易被修，最好能稳定复现）',
+  });
+
+  const expectedInput = el('textarea', {
+    class: 'textarea bugs__textarea',
+    rows: '2',
+    maxlength: '2000',
+    placeholder: '选填。例如「应该弹出成员资料卡」',
+  });
+
+  const actualInput = el('textarea', {
+    class: 'textarea bugs__textarea',
+    rows: '2',
+    maxlength: '2000',
+    placeholder: '选填。例如「什么都不发生，控制台报错 xxx」',
+  });
+
+  const stepsCounter = el('span', { class: 'bugs__hint', text: `0/${MIN_STEPS}` });
+  function updateCounter() {
+    const length = codePointLength(stepsInput.value.trim());
+    stepsCounter.textContent = length >= MIN_STEPS ? `${length} 字` : `${length}/${MIN_STEPS}（至少 ${MIN_STEPS} 字）`;
+  }
+  stepsInput.addEventListener('input', updateCounter);
+
+  /* ------------------------------- 附件上传 ------------------------------- */
+
+  const thumbs = el('div', { class: 'bugs__files' });
+  const fileInput = el('input', {
+    type: 'file',
+    multiple: true,
+    hidden: true,
+  });
+
+  function isImageFile(file) {
+    return IMAGE_MIME_RE.test(String(file.type ?? '').toLowerCase());
+  }
+
+  function renderThumbs() {
+    thumbs.replaceChildren();
+    files.forEach((entry, index) => {
+      const preview = entry.isImage
+        ? el('img', { src: entry.url, alt: entry.file.name })
+        : el(
+            'div',
+            { class: 'bugs__file-chip' },
+            icon('file-text', { size: 20 }),
+            el('span', { text: entry.file.name, title: entry.file.name }),
+          );
+      thumbs.append(
+        el(
+          'div',
+          { class: 'bugs__thumb' },
+          preview,
+          el('button', {
+            type: 'button',
+            title: '移除这个附件',
+            text: '×',
+            onClick: () => {
+              if (entry.url) URL.revokeObjectURL(entry.url);
+              files.splice(index, 1);
+              renderThumbs();
+            },
+          }),
+        ),
+      );
+    });
+  }
+
+  function addFiles(list) {
+    for (const file of list) {
+      if (files.length >= MAX_FILES) {
+        toast(`最多上传 ${MAX_FILES} 个附件`, { tone: 'warn' });
+        break;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        toast(`「${file.name}」超过 ${formatBytes(MAX_FILE_BYTES)}`, { tone: 'warn' });
+        continue;
+      }
+      if (file.size === 0) {
+        toast(`「${file.name}」是空文件`, { tone: 'warn' });
+        continue;
+      }
+      const image = isImageFile(file);
+      files.push({ file, isImage: image, url: image ? URL.createObjectURL(file) : null });
+    }
+    renderThumbs();
+  }
+
+  fileInput.addEventListener('change', () => {
+    addFiles(Array.from(fileInput.files ?? []));
+    fileInput.value = '';
+  });
+
+  const pickBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => fileInput.click() },
+    icon('paperclip', { size: 15 }),
+    '选择附件',
+  );
+
+  const drop = el(
+    'div',
+    { class: 'bugs__drop' },
+    el('div', { text: '把文件拖到这里，或点上面的「选择附件」' }),
+    el('div', {
+      class: 'bugs__hint',
+      text: `任意格式，最多 ${MAX_FILES} 个，单个 ≤ ${formatBytes(MAX_FILE_BYTES)}`,
+    }),
+  );
+
+  drop.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    drop.classList.add('is-over');
+  });
+  drop.addEventListener('dragleave', () => drop.classList.remove('is-over'));
+  drop.addEventListener('drop', (event) => {
+    event.preventDefault();
+    drop.classList.remove('is-over');
+    addFiles(Array.from(event.dataTransfer?.files ?? []));
+  });
+
+  /* ------------------------------- 提交逻辑 ------------------------------- */
+
+  const submitBtn = el('button', { type: 'submit', class: 'btn btn--primary' }, '提交反馈');
+
+  /**
+   * 「自动分级认为这条是垃圾信息」的常驻提示条（v35）。
+   *
+   * 为什么是常驻节点而不是弹窗：v35 起垃圾信息**照常入库**（不再 422 未收录），
+   * 用户必须明确知道两件事：①它确实提交成功了；②它被自动判定为垃圾/无效内容。
+   * 弹窗点一下就没了，容易让人以为「大概没交上去」。表单仍然清空（因为真的收录了），
+   * 想补正就按提示重新写一条。
+   */
+  const spamAlert = el('div', { class: 'bugs__field bugs__alert bugs__alert--spam', hidden: true });
+
+  function hideSpamAlert() {
+    spamAlert.hidden = true;
+    spamAlert.replaceChildren();
+  }
+
+  function showSpamAlert(reason) {
+    const rows = [
+      el(
+        'div',
+        { class: 'bugs__item-head' },
+        el('span', { class: 'bugs__badge bugs__badge--spam', text: '垃圾信息' }),
+        el('span', { class: 'bugs__label', text: '已收录：自动分级认为这条反馈是垃圾信息/无效内容' }),
+      ),
+      el('div', {
+        class: 'bugs__note',
+        text: '它已经出现在下方「我的反馈」里（进度仍是「已送达」，不会被自动处理）。管理员会看这个标记，再决定丢弃还是给结论。这条判断不针对你，也可能是误判——如果是误判，请补充具体的复现步骤（打开哪个页面、点了什么、期望与实际分别是什么）后再提交一次。',
+      }),
+    ];
+    if (reason) rows.push(el('div', { class: 'bugs__hint', text: `判定理由：${reason}` }));
+    spamAlert.replaceChildren(...rows);
+    spamAlert.hidden = false;
+  }
+
+  function resetForm() {
+    titleInput.value = '';
+    stepsInput.value = '';
+    expectedInput.value = '';
+    actualInput.value = '';
+    for (const entry of files) if (entry.url) URL.revokeObjectURL(entry.url);
+    files.length = 0;
+    renderThumbs();
+    updateCounter();
+  }
+
+  /**
+   * 「已提交、后台正在自动分级」的进度条（v36）。
+   *
+   * 提交接口现在**不等 LLM**：点完按钮几乎立刻 201（已送达），分级结论要过几秒才回来。
+   * 如果不给任何提示，用户会疑惑「怎么没有级别了」。所以这里先明确一句
+   * 「已送达 + 分级在后台」，等轮询拿到结论再替换成结论（或换成垃圾信息提示条）。
+   */
+  const triageNotice = el('div', { class: 'bugs__field bugs__alert bugs__alert--triage', hidden: true });
+
+  function hideTriageNotice() {
+    triageNotice.hidden = true;
+    triageNotice.replaceChildren();
+  }
+
+  function showTriageNotice(tone, title, hint) {
+    const toneClass = tone === 'ok' ? 'bugs__badge--received' : tone === 'warn' ? 'bugs__badge--spam' : 'bugs__badge--pending';
+    const toneText = tone === 'ok' ? '自动分级' : tone === 'warn' ? '自动判定' : '后台分级';
+    triageNotice.replaceChildren(
+      el(
+        'div',
+        { class: 'bugs__item-head' },
+        el('span', { class: `bugs__badge ${toneClass}`, text: toneText }),
+        el('span', { class: 'bugs__label', text: title }),
+      ),
+      el('div', { class: 'bugs__hint', text: hint }),
+    );
+    triageNotice.hidden = false;
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /**
+   * 等后台分级的结果（v36）。
+   *
+   * 提交成功时服务端只保证「已入库」，分级在后台队列里排队跑（正常几秒；遇到限流重试
+   * 可能要几分钟）。这里轮询单条详情直到 state 不是 pending：
+   *   - spam        → 常驻提示条（已收录 + 判定理由），列表刷新出红色「垃圾信息」徽标；
+   *   - classified  → 进度条显示结论（高危 · 后端 · 加急）；
+   *   - failed / unconfigured → 明确说「没分级，不影响处理」，而不是留白。
+   * 超过 2 分钟就不再干等（用户可能已经关页面了）：留一句「仍在后台进行」。
+   */
+  async function pollTriageResult(id) {
+    const deadline = Date.now() + 120_000;
+    while (!destroyed && Date.now() < deadline) {
+      await sleep(1500);
+      if (destroyed) return;
+      let detail = null;
+      try {
+        detail = await bugsRequest(`/api/bugs/${encodeURIComponent(id)}`);
+      } catch {
+        continue; // 网络抖一下不中断：下一轮再试
+      }
+      if (!detail) continue;
+      const state = detail.triage_state;
+      if (!state || state === 'pending') continue;
+
+      if (detail.triage?.spam) {
+        // v35：垃圾信息照常收录，用常驻提示条说清「已收录 + 被判垃圾」
+        showSpamAlert(detail.triage.spam_reason || '');
+        hideTriageNotice();
+        toast('已收录，但被自动判定为垃圾信息', { tone: 'warn', title: '自动分级完成' });
+      } else if (state === 'classified') {
+        const labels = Array.isArray(detail.triage?.labels) ? detail.triage.labels : [];
+        showTriageNotice('ok', '自动分级完成', labels.join(' · ') || '已分级');
+        toast('后台自动分级完成，结论见下方「我的反馈」', { tone: 'info', timeout: 3200 });
+      } else if (state === 'unconfigured') {
+        showTriageNotice('muted', '本站没有启用自动分级', '反馈已收录，不影响处理，管理员会人工判断轻重缓急。');
+      } else {
+        showTriageNotice('muted', '后台自动分级没有完成', '反馈已收录，不影响处理，管理员会人工判断轻重缓急。');
+      }
+      await refreshList();
+      return;
+    }
+    if (!destroyed) {
+      showTriageNotice('muted', '分级仍在后台进行', '可以先离开本页；结论会写进这条反馈的详情里（不影响处理）。');
+    }
+  }
+
+  const form = el(
+    'form',
+    {
+      class: 'bugs__form',
+      onSubmit: async (event) => {
+        event.preventDefault();
+        if (submitting) return;
+
+        const title = titleInput.value.trim();
+        const steps = stepsInput.value.trim();
+        if (!title) {
+          toast('请先写一个标题', { tone: 'warn' });
+          titleInput.focus();
+          return;
+        }
+        if (codePointLength(steps) < MIN_STEPS) {
+          toast(`复现步骤太短了：至少 ${MIN_STEPS} 字，写清楚点能少一轮来回`, { tone: 'warn' });
+          stepsInput.focus();
+          return;
+        }
+
+        const formData = new FormData();
+        formData.set('title', title);
+        formData.set('steps', steps);
+        formData.set('expected', expectedInput.value.trim());
+        formData.set('actual', actualInput.value.trim());
+        for (const entry of files) formData.append('images', entry.file, entry.file.name);
+
+        submitting = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = '上传中…';
+        hideSpamAlert();
+        hideTriageNotice();
+        try {
+          // v36：201 只代表「已入库」——分级在后台排队，按钮不需要再转十几秒
+          const result = await bugsRequest('/api/bugs', { method: 'POST', form: formData });
+          resetForm();
+          // 新反馈是「最新一条」：回到第 1 页才看得到它
+          page = 1;
+          await refreshList();
+
+          if (!result?.id) {
+            toast('已提交', { tone: 'ok', title: '感谢反馈' });
+            return;
+          }
+          showTriageNotice(
+            'pending',
+            '已送达：正在后台自动分级…',
+            '反馈已经保存成功，可以先离开本页；分级结论几秒后出现在下方「我的反馈」里（不影响处理）。',
+          );
+          toast('已提交（已送达）', { tone: 'ok', title: '感谢反馈' });
+          // 不 await：让按钮立刻恢复可用，用户想再提交一条就再提交
+          void pollTriageResult(result.id);
+        } catch (err) {
+          toast(humanError(err), { tone: 'danger', title: '提交失败' });
+        } finally {
+          submitting = false;
+          submitBtn.disabled = false;
+          submitBtn.textContent = '提交反馈';
+        }
+      },
+    },
+  );
+
+  /* ------------------------------- 我的反馈 ------------------------------- */
+
+  const listEl = el('div', { class: 'bugs__list' });
+  const listHint = el('span', { class: 'bugs__hint' });
+
+  /**
+   * 分页条（v55）：只负责通知页码变化，数据由 refreshList() 去取。
+   * 换页后把列表滚回顶部 —— 否则停在底部会看到「同一段位置」，以为没翻页。
+   */
+  const pager = createPager({
+    page,
+    pageSize,
+    total,
+    onChange: ({ page: nextPage, pageSize: nextSize }) => {
+      page = nextPage;
+      pageSize = nextSize;
+      listEl.scrollIntoView({ block: 'start' });
+      void refreshList();
+    },
+  });
+
+  async function refreshList() {
+    listHint.textContent = '正在读取…';
+    try {
+      const offset = (page - 1) * pageSize;
+      const data = await bugsRequest(`/api/bugs/mine?limit=${pageSize}&offset=${offset}`);
+      items = Array.isArray(data?.items) ? data.items : [];
+      total = Number.isFinite(Number(data?.total)) ? Number(data.total) : items.length;
+      // 数据变少（过期清理 / 改小每页条数 / 删掉了一条）时会停在已经不存在的页码上：
+      // 夹回最后一页重读一次，而不是给用户看一个空列表。
+      if (items.length === 0 && total > 0 && offset > 0) {
+        page = pageCountOf(total, pageSize);
+        return refreshList();
+      }
+      page = Math.min(page, pageCountOf(total, pageSize));
+      renderList();
+      pager.setState({ total, page, pageSize });
+      listHint.textContent = total === 0 ? '' : `共 ${total} 条 · 保留 7 天`;
+    } catch (err) {
+      listEl.replaceChildren(el('p', { class: 'bugs__meta', text: humanError(err) }));
+      listHint.textContent = '';
+    }
+  }
+
+  /**
+   * 列表里还有「分级中」时自动重读（3s 一次，最多 2 分钟）。
+   *
+   * 用户提交后通常停在页面上等结论；让他自己点刷新很蠢。上限是为了兜底：
+   * 如果某个后台任务卡住了（比如 LLM 一直在重试），不能让页面永远每 3s 打一次接口。
+   */
+  const MAX_PENDING_REFRESH = 40;
+  function schedulePendingRefresh() {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    if (destroyed) return;
+    const hasPending = items.some((item) => item.triage_state === 'pending');
+    if (!hasPending) {
+      pendingRefreshes = 0;
+      return;
+    }
+    if (pendingRefreshes >= MAX_PENDING_REFRESH) return;
+    pendingRefreshes += 1;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (!destroyed) void refreshList();
+    }, 3000);
+  }
+
+  function renderList() {
+    listEl.replaceChildren();
+    if (items.length === 0) {
+      listEl.append(el('p', { class: 'bugs__meta', text: '还没有提交过反馈。' }));
+      return;
+    }
+    for (const item of items) {
+      const head = el(
+        'div',
+        { class: 'bugs__item-head' },
+        el('span', { class: `bugs__badge bugs__badge--${item.status}`, text: STATUS_TEXT[item.status] ?? item.status }),
+        // v36：分级在后台，结论回来之前明确显示「分级中」，不要留白让人以为没有分级
+        item.triage_state === 'pending'
+          ? el('span', { class: 'bugs__badge bugs__badge--pending', text: '分级中' })
+          : null,
+        // v35：垃圾信息是分级结论（不是进度状态），单独一枚红标
+        item.spam ? el('span', { class: 'bugs__badge bugs__badge--spam', text: '垃圾信息' }) : null,
+        el('span', { class: 'bugs__title', text: item.title }),
+        item.severity
+          ? el('span', { class: 'bugs__badge', text: SEVERITY_TEXT[item.severity] ?? item.severity })
+          : null,
+        item.area ? el('span', { class: 'bugs__badge', text: AREA_TEXT[item.area] ?? item.area }) : null,
+        item.urgency === 'urgent' ? el('span', { class: 'bugs__badge', text: URGENCY_TEXT.urgent }) : null,
+      );
+      const meta = el('div', {
+        class: 'bugs__meta',
+        text: `${fmtTime(item.created_at)} · ${item.attachment_count > 0 ? `${item.attachment_count} 个附件 · ` : ''}${STATUS_HINT[item.status] ?? ''}`,
+      });
+      const row = el('div', { class: 'bugs__item' }, head, meta);
+      if (item.note) row.append(el('div', { class: 'bugs__note', text: `说明：${item.note}` }));
+      row.addEventListener('click', () => void openDetail(item.id));
+      listEl.append(row);
+    }
+    schedulePendingRefresh();
+  }
+
+  /* -------------------------------- 详情 --------------------------------- */
+
+  async function openDetail(id) {
+    let detail;
+    try {
+      detail = await bugsRequest(`/api/bugs/${encodeURIComponent(id)}`);
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger' });
+      return;
+    }
+
+    const objectUrls = [];
+    /**
+     * 附件 blob 的释放（v56 修复）：以前只改写了 `dialog.close`，Esc / 点遮罩 / 「关闭」
+     * 走的是 openDialog 内部 close，不会 revoke —— 反复打开带附件的详情会一直占内存。
+     * 这里用「是否已释放」的幂等标记，让 onCancel 与「节点被移除」两条兜底路径都能安全调用。
+     */
+    let released = false;
+    function releaseObjectUrls() {
+      if (released) return;
+      released = true;
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      objectUrls.length = 0;
+    }
+    const body = [
+      el('div', { class: 'bugs__item-head' },
+        el('span', { class: `bugs__badge bugs__badge--${detail.status}`, text: STATUS_TEXT[detail.status] ?? detail.status }),
+        detail.triage?.spam ? el('span', { class: 'bugs__badge bugs__badge--spam', text: '垃圾信息' }) : null,
+        el('span', { class: 'bugs__title', text: detail.title }),
+      ),
+      el('div', { class: 'bugs__meta', text: `${fmtTime(detail.created_at)} · 状态：${STATUS_HINT[detail.status] ?? ''}` }),
+      el('div', { class: 'bugs__label', text: '复现步骤' }),
+      el('pre', { class: 'bugs__note', text: detail.steps }),
+    ];
+    if (detail.expected) {
+      body.push(el('div', { class: 'bugs__label', text: '期望' }), el('div', { class: 'bugs__note', text: detail.expected }));
+    }
+    if (detail.actual) {
+      body.push(el('div', { class: 'bugs__label', text: '实际' }), el('div', { class: 'bugs__note', text: detail.actual }));
+    }
+    if (detail.triage) {
+      // 用 labels 渲染：普通反馈是「高危 · 后端 · 加急」，判成垃圾时服务端只给「垃圾信息」，
+      // 不会把「低危/前端/普通」这些对垃圾没有意义的分组结论摊给用户。
+      const labels = Array.isArray(detail.triage.labels) ? detail.triage.labels : [];
+      const spam = detail.triage.spam === true;
+      const parts = labels.slice();
+      if (!spam && detail.triage.summary) parts.push(detail.triage.summary);
+      body.push(
+        el('div', { class: 'bugs__label', text: spam ? '自动判定' : '自动分级' }),
+        el('div', { class: 'bugs__note', text: parts.join(' · ') || '—' }),
+      );
+      if (spam && detail.triage.spam_reason) {
+        body.push(el('div', { class: 'bugs__hint', text: `判定理由：${detail.triage.spam_reason}` }));
+      }
+    } else if (detail.triage_state === 'pending') {
+      // v36：刚提交的那几秒点开详情是正常的 —— 说清楚「还在后台分级」，别让人以为坏了
+      body.push(
+        el('div', { class: 'bugs__label', text: '自动分级' }),
+        el('div', { class: 'bugs__note', text: '后台自动分级中…' }),
+        el('div', { class: 'bugs__hint', text: '反馈已经收录。分级结论几秒后生成，重新打开这条反馈即可看到（不影响处理）。' }),
+      );
+    }
+    if (detail.note) {
+      body.push(el('div', { class: 'bugs__label', text: '处理说明' }), el('div', { class: 'bugs__note', text: detail.note }));
+    }
+
+    /**
+     * 状态时间线：进度是 agent 一条条推着走的，只显示「当前状态」会让用户怀疑
+     * 「到底有没有人在看」。后端 GET /api/bugs/:id 已经给了 status_history。
+     * need_info 时额外给一个「去补充复现步骤」的入口：本系统没有「回复某条反馈」的接口，
+     * 用户能做的就是补写一条，所以这里直接把标题带过去、焦点给到复现步骤。
+     */
+    let dialogApi = null;
+    if (Array.isArray(detail.status_history) && detail.status_history.length > 0) {
+      body.push(el('div', { class: 'bugs__label', text: '进度时间线' }));
+      const timeline = el('ol', { class: 'bugs__timeline' });
+      for (const event of detail.status_history) {
+        const item = el(
+          'li',
+          { class: 'bugs__timeline-item' },
+          el('span', { class: 'bugs__timeline-time', text: fmtTime(event.at) }),
+          el(
+            'div',
+            { class: 'bugs__timeline-main' },
+            el('span', {
+              class: 'bugs__timeline-status',
+              text: `${STATUS_TEXT[event.status] ?? event.status}${event.by === 'system' ? '' : event.by === 'agent' ? ' · agent' : ' · 管理员'}`,
+            }),
+            event.note ? el('span', { class: 'bugs__timeline-note', text: event.note }) : null,
+          ),
+        );
+        if (event.status === 'need_info' && event === detail.status_history[detail.status_history.length - 1]) {
+          item.append(
+            el(
+              'div',
+              { class: 'bugs__timeline-actions' },
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn--sm',
+                  onClick: () => {
+                    dialogApi?.close();
+                    if (!titleInput.value.trim()) titleInput.value = detail.title;
+                    stepsInput.focus();
+                    toast('把复现步骤补充详细后再提交一条即可（旧反馈会保留 7 天）', {
+                      tone: 'info',
+                      title: '需要更详细的复现步骤',
+                    });
+                  },
+                },
+                icon('pencil', { size: 14 }),
+                '去补充复现步骤',
+              ),
+            ),
+          );
+        }
+        timeline.append(item);
+      }
+      body.push(timeline);
+    }
+
+    if (Array.isArray(detail.attachments) && detail.attachments.length > 0) {
+      const wrap = el('div', { class: 'bugs__thumbs' });
+      body.push(el('div', { class: 'bugs__label', text: '附件' }), wrap);
+      // 附件接口要 JWT：<img src> / <a href> 带不了 Authorization 头，所以先取 blob 再贴
+      void Promise.all(
+        detail.attachments.map(async (att) => {
+          try {
+            const parsedUrl = new URL(String(att.url ?? ''), location.origin);
+            if (parsedUrl.origin !== location.origin || !parsedUrl.pathname.startsWith('/api/')) return;
+            const token = getToken();
+            const res = await fetch(parsedUrl.href, { headers: { authorization: `Bearer ${token}` } });
+            if (!res.ok) return;
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            // 详情可能在附件还在下载时就被关掉：此时 released 已置位，直接释放，别再挂到页面上
+            if (released) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            objectUrls.push(url);
+            const name = String(att.name || att.file || '附件');
+            if (IMAGE_MIME_RE.test(String(att.mime ?? '')) && blob.type.startsWith('image/')) {
+              wrap.append(el('img', { src: url, alt: name }));
+            } else {
+              wrap.append(
+                el(
+                  'a',
+                  { class: 'bugs__file-link', href: url, download: name, title: name },
+                  icon('file-text', { size: 14 }),
+                  el('span', { text: name }),
+                ),
+              );
+            }
+          } catch {
+            /* 单个附件失败不影响其它 */
+          }
+        }),
+      );
+    }
+
+    const dialog = openDialog({
+      title: '反馈详情',
+      body,
+      cancelText: '关闭',
+      onSubmit: null,
+      // 「关闭」按钮 / Esc / 点遮罩 / 全局 closeDialog() 都会触发 onCancel：统一释放 blob
+      onCancel: releaseObjectUrls,
+    });
+    // 时间线里的「去补充复现步骤」按钮需要先关窗再操作表单，这里把 dialog 交出去
+    dialogApi = dialog;
+    /*
+     * 兜底：openDialog 还有一条不经 onCancel 的关闭路径（点「确定」直接 close，
+     * 因为 onSubmit 为 null 时它只负责关窗）。观察弹窗节点是否离开文档，离开就释放；
+     * releaseObjectUrls 幂等，和 onCancel 重复触发也不会 revoke 两次。
+     */
+    const dialogHost = dialog.panel.parentElement?.parentElement ?? document.body;
+    const detachObserver = new MutationObserver(() => {
+      if (dialog.panel.isConnected) return;
+      releaseObjectUrls();
+      detachObserver.disconnect();
+    });
+    detachObserver.observe(dialogHost, { childList: true });
+  }
+
+  /* -------------------------------- 页面 --------------------------------- */
+
+  const head = el(
+    'div',
+    { class: 'settings__head' },
+    el('div', {},
+      el('h1', { text: 'Bug 反馈' }),
+      el('p', { text: '遇到问题？把复现过程写清楚，附日志/截图/文件会更快被修。反馈保留 7 天。' }),
+    ),
+    el('button', { type: 'button', class: 'btn', onClick: () => void refreshList() },
+      icon('refresh-cw', { size: 15 }), '刷新'),
+  );
+
+  const formSection = el(
+    'section',
+    { class: 'settings__section' },
+    el('div', { class: 'settings__label', text: '提交反馈' }),
+    // 「已送达 / 后台分级中」的进度条与垃圾信息提示（默认隐藏，见 showTriageNotice / showSpamAlert）
+    triageNotice,
+    spamAlert,
+    el('div', { class: 'bugs__field' },
+      el('span', { class: 'bugs__label', text: '标题' }), titleInput,
+    ),
+    el('div', { class: 'bugs__field' },
+      el('span', { class: 'bugs__label', text: '复现步骤（必填）' }),
+      el('span', { class: 'bugs__hint', text: '写清楚「打开哪个页面 → 做了什么 → 期望什么 → 实际什么」。只写「打不开」这种描述没法定位。' }),
+      stepsInput,
+      stepsCounter,
+    ),
+    el('div', { class: 'bugs__grid' },
+      el('div', { class: 'bugs__field' }, el('span', { class: 'bugs__label', text: '期望结果（选填）' }), expectedInput),
+      el('div', { class: 'bugs__field' }, el('span', { class: 'bugs__label', text: '实际结果（选填）' }), actualInput),
+    ),
+    el('div', { class: 'bugs__field' },
+      el('span', { class: 'bugs__label', text: '附件（选填）' }),
+      el('div', { class: 'bugs__files' }, pickBtn, fileInput, thumbs),
+      drop,
+    ),
+    el('div', { class: 'bugs__field' }, submitBtn),
+  );
+
+  const listSection = el(
+    'section',
+    { class: 'settings__section' },
+    el('div', { class: 'settings__label' }, el('span', { text: '我的反馈 ' }), listHint),
+    listEl,
+    pager.element,
+  );
+
+  // 表单和列表合在一起：submit 需要同时操作两边，所以用一个真实的 <form> 包裹
+  form.append(formSection, listSection);
+
+  const root = el(
+    'div',
+    { class: 'settings scroll' },
+    el('div', { class: 'settings__inner' }, head, form),
+  );
+
+  updateCounter();
+  renderThumbs();
+  void refreshList();
+
+  return {
+    element: root,
+    destroy() {
+      destroyed = true;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      for (const entry of files) if (entry.url) URL.revokeObjectURL(entry.url);
+      files.length = 0;
+    },
+  };
+}

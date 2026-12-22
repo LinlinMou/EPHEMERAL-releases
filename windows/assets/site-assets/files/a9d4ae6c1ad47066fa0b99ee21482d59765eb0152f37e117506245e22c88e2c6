@@ -1,0 +1,55 @@
+/* 主题引导：在首帧前决定深/浅色，避免闪白。
+   这里是唯一的经典脚本（非 module），因为 module 会在样式之后异步执行，来不及防闪。 */
+(function () {
+  'use strict';
+
+  var KEY = 'ephemeral.theme.v1';
+  var stored = null;
+  try {
+    stored = window.localStorage.getItem(KEY);
+  } catch (err) {
+    stored = null;
+  }
+
+  var system = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+    ? 'light'
+    : 'dark';
+  var theme = stored === 'light' || stored === 'dark' ? stored : system;
+  var src = stored === 'light' || stored === 'dark' ? 'manual' : 'system';
+
+  var root = document.documentElement;
+  root.setAttribute('data-theme', theme);
+  root.setAttribute('data-theme-src', src);
+
+  window.__ephemeralTheme = {
+    key: KEY,
+    stored: stored,
+    theme: theme,
+    system: system,
+  };
+
+  /* 启动期错误兜底：模块加载/解析失败时，把原因写到启动提示上，
+     否则页面会永远停在「正在唤醒栖鸟…」，控制台又可能来不及看。 */
+  function report(reason) {
+    try {
+      var boot = document.getElementById('boot');
+      if (!boot) return;
+      if (window.__ephemeralBoot) {
+        window.__ephemeralBoot.fail(reason);
+        return;
+      }
+      var hint = boot.querySelector('.page-loading__hint, .boot__hint');
+      if (hint) hint.textContent = '启动失败：' + reason;
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  window.addEventListener('error', function (event) {
+    if (event && event.message) report(event.message);
+    else if (event && event.target && event.target.tagName === 'SCRIPT') report('应用脚本下载失败，请重试');
+  }, true);
+  window.addEventListener('unhandledrejection', function (event) {
+    var reason = event && event.reason;
+    report(reason && reason.message ? reason.message : String(reason));
+  });
+})();

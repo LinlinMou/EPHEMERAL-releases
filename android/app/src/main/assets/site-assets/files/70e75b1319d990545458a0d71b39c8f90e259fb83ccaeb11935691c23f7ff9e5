@@ -1,0 +1,140 @@
+/**
+ * sf3 的采样解码：把「每段采样一个 Ogg Vorbis 流」的压缩样本区还原成 PCM。
+ *
+ * 为什么需要它：sf2 的 `smpl` 区是裸 PCM16（124 MB 的 FluidR3 就是这种），sf3 把每段采样
+ * 单独压成 Vorbis（整个 FluidR3 只要 14.6 MB），代价是浏览器里必须先解码才能播放。
+ * 浏览器自带的 `decodeAudioData`（WebAudio）就能解 Ogg Vorbis，不需要额外 WASM 解码器。
+ *
+ * 设计要点：
+ *   - **只解码用到的那几段**：一首曲子通常只触发几十个采样（十几 MB 内存），
+ *     全量解码 1037 段要 100+ MB，手机上会 OOM；
+ *   - 按采样自身的采样率解码（每个源采样率建一个 OfflineAudioContext）：
+ *     `decodeAudioData` 会把音频重采样到 AudioContext 的采样率，用 44100 的上下文解
+ *     22050 的采样会白白多一倍内存、还多一次重采样；
+ *   - 解码结果追加进 `soundfont.pcm`（Int16Array），采样头里的 start/end/loop 换算成
+ *     「帧号 + 追加偏移」，这样 `soundfont-synth.js` 只认 pcm 的播放逻辑完全不用改；
+ *   - 解不出来（浏览器不支持 Ogg / 某段损坏）的采样不抛错，只是没声 —— 一首曲子
+ *     不该因为一个冷门音色整首失败。
+ */
+
+/** 每批并发解码的采样数：太小慢，太大会同时压着一堆 AudioBuffer */
+const BATCH_SIZE = 8;
+
+/** 每个采样率一个离线上下文（1 帧就够，只需要它的 decodeAudioData） */
+const contexts = new Map();
+
+function contextFor(sampleRate) {
+  const rate = Math.round(sampleRate) || 44100;
+  const cached = contexts.get(rate);
+  if (cached) return cached;
+  const Ctor = globalThis.OfflineAudioContext ?? globalThis.webkitOfflineAudioContext;
+  if (!Ctor) throw new Error('浏览器不支持 WebAudio，没法解码 sf3 音色库');
+  const context = new Ctor(1, 1, rate);
+  contexts.set(rate, context);
+  return context;
+}
+
+/**
+ * 解码若干采样并追加进 soundfont.pcm。
+ *
+ * @param {object} soundfont parseSoundFont() 的返回值（必须 sf3: true）
+ * @param {number[]} sampleIds 需要的采样下标（可以重复，内部去重）
+ * @param {{ onProgress?: (done: number, total: number) => void, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ decoded: number, failed: number }>}
+ */
+export async function decodeSamples(soundfont, sampleIds, options = {}) {
+  if (!soundfont?.sf3) return { decoded: 0, failed: 0 };
+  const { onProgress, signal } = options;
+
+  const unique = [...new Set(sampleIds)].filter((id) => {
+    const sample = soundfont.samples[id];
+    return sample && !sample.decoded;
+  });
+  if (unique.length === 0) return { decoded: 0, failed: 0 };
+
+  const total = unique.length;
+  let done = 0;
+  let failed = 0;
+  const pieces = soundfont.pcmChunks ?? [];
+  let offset = soundfont.pcmLength ?? 0;
+
+  for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+    if (signal?.aborted) throw new Error('已取消');
+    const batch = unique.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(batch.map((id) => decodeOne(soundfont, id).catch(() => null)));
+
+    for (let k = 0; k < batch.length; k += 1) {
+      const id = batch[k];
+      const sample = soundfont.samples[id];
+      const decoded = results[k];
+      if (!decoded) {
+        // 解不出来就当「这个音色空着」：不阻断整首曲子
+        sample.decoded = true;
+        sample.start = 0;
+        sample.end = 0;
+        sample.loopStart = 0;
+        sample.loopEnd = 0;
+        failed += 1;
+      } else {
+        const frames = decoded.pcm.length;
+        pieces.push(decoded.pcm);
+        offset += frames;
+        sample.start = offset - frames;
+        sample.end = offset;
+        // shdr 里的 loop 点是「解码后的帧号」（实测 loopEnd ≈ 帧数 − 8），夹一下再落位
+        const loopStart = Math.max(0, Math.min(sample.loopStartFrames ?? 0, frames));
+        const loopEnd = Math.max(loopStart, Math.min(sample.loopEndFrames ?? 0, frames));
+        sample.loopStart = sample.start + loopStart;
+        sample.loopEnd = sample.start + loopEnd;
+        if (decoded.sampleRate > 0) sample.sampleRate = decoded.sampleRate;
+        sample.decoded = true;
+      }
+      done += 1;
+      onProgress?.(done, total);
+    }
+  }
+
+  soundfont.pcmChunks = pieces;
+  soundfont.pcmLength = offset;
+  soundfont.pcm = concatInt16(pieces, offset);
+  return { decoded: done - failed, failed };
+}
+
+/**
+ * 解一段采样：从压缩样本区切出完整的 Ogg 流（sf3 保证每段的起点是 `OggS` 页，
+ * 终点是下一段的起点），交给 `decodeAudioData`。
+ *
+ * @returns {Promise<{ pcm: Int16Array, sampleRate: number } | null>}
+ */
+async function decodeOne(soundfont, id) {
+  const sample = soundfont.samples[id];
+  if (!sample || !soundfont.sampleData) return null;
+  const start = sample.byteStart ?? 0;
+  const end = sample.byteEnd ?? 0;
+  if (end - start < 12) return null;
+
+  // slice() 复制一份独立 ArrayBuffer：decodeAudioData 可能会「转移」它
+  const bytes = soundfont.sampleData.slice(start, end);
+  const context = contextFor(sample.sampleRate);
+  const audio = await context.decodeAudioData(bytes.buffer);
+  const channel = audio.getChannelData(0); // sf3 的样本都是单声道；立体声只取左声道
+  const pcm = new Int16Array(channel.length);
+  for (let i = 0; i < channel.length; i += 1) {
+    // Float32 → Int16：先放大再取整，夹在 ±32767（sf2 的 PCM16 就是这个量纲）
+    const value = Math.round(channel[i] * 32767);
+    pcm[i] = value > 32767 ? 32767 : value < -32768 ? -32768 : value;
+  }
+  return { pcm, sampleRate: audio.sampleRate };
+}
+
+/** 把若干 Int16 片段拼成一整块（很便宜：每个采样只拼一次） */
+function concatInt16(pieces, length) {
+  if (pieces.length === 1) return pieces[0];
+  const merged = new Int16Array(length);
+  let offset = 0;
+  for (const piece of pieces) {
+    merged.set(piece, offset);
+    offset += piece.length;
+  }
+  return merged;
+}

@@ -1,0 +1,1041 @@
+/**
+ * 站点 SPA · 文档页视图（路由 `/docs*` 与 `/admin/docs*` 共用）。
+ *
+ * 挂载契约（由 site/router 调用）：
+ *   export function mount(container, ctx) → cleanup
+ *   ctx = { path, params: { slug }, query, role: 'user'|'admin', navigate(path, options?) }
+ *
+ * 把旧站 docs.js / admin-docs.js / docs.html / admin-docs.html 的能力合并成一份：
+ *   1) 目录：`GET /api/site/docs`（user）或 `GET /api/admin/site/docs`（admin，JWT）；
+ *      按 group 分组、防抖搜索、当前项 aria-current、手机端抽屉；
+ *   2) 正文：`GET /api/site/docs/:slug(/:dir/:slug)` 或 admin 同构接口；
+ *      marked（GFM，breaks:false）解析 → `sanitizeHtml` 白名单重建 → 标题锚点；
+ *   3) 深链接 /docs/:slug、/docs/a/b、/admin/docs/:slug：slug 从 ctx.params.slug 读
+ *      （router 已 decode，允许一层目录）；空 slug 时开第一篇并用 replaceState 补地址；
+ *   4) 门禁：admin 401「请先登录」→ /auth；403「需要管理员权限」→ /；正文 404
+ *      「没有这篇文档」→ 回目录；列表失败 → 重试按钮；
+ *   5) 所有导航动作都交给 `ctx.navigate()`（router 统一 pushState + 重挂载），
+ *      本视图不自己 pushState/popstate，只在「开第一篇补地址」时 replaceState。
+ *
+ * 依赖：`sanitize.js`（无聊天栈依赖）+ `site/api.js`（fetchJson / sessionToken）。
+ * 严禁 import 聊天栈（api.js/db.js/store.js/config.js/markdown.js/media.js 一律不可）。
+ */
+
+import { sanitizeHtml } from '../../sanitize.js';
+import { fetchJson, sessionToken } from '../api.js';
+import { createDocsHeader, lockDocsScroll, unlockDocsScroll } from '../docs-ui.js';
+
+/* ------------------------------- 常量 ---------------------------------- */
+
+/** GFM；文档里手写换行不该被吞掉（breaks:false 与旧实现一致） */
+const MD_OPTIONS = { gfm: true, breaks: false, pedantic: false, silent: true, html: false };
+
+/** marked 用懒加载：401/403 的门禁页不需要它，且失败时还能退化成纯文本 */
+let markedPromise = null;
+
+function loadMarked() {
+  if (markedPromise) return markedPromise;
+  markedPromise = import('/assets/vendor/marked/marked.esm.js')
+    .then((mod) => {
+      const marked = mod.marked ?? mod.default;
+      if (!marked || typeof marked.parse !== 'function') {
+        throw new Error('marked vendor module loaded but export is missing');
+      }
+      return marked;
+    })
+    .catch((err) => {
+      markedPromise = null;
+      throw err;
+    });
+  return markedPromise;
+}
+
+/* ------------------------------- 小工具 -------------------------------- */
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+/**
+ * 标题 id：中文标题没法直接用 slug，这里保留中英文数字并做 URL 编码安全化。
+ * 同一个 id 出现第二次时追加 -2/-3，避免锚点跳到第一个同名标题（沿用旧实现）。
+ */
+function slugifyHeading(text, used) {
+  const base = String(text)
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, '-')
+    .replace(/[^\p{L}\p{N}-]/gu, '')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-|-$/g, '');
+  const seed = base || 'section';
+  let slug = seed;
+  let index = 2;
+  while (used.has(slug)) {
+    slug = `${seed}-${index}`;
+    index += 1;
+  }
+  used.add(slug);
+  return slug;
+}
+
+/** 当前文档的 slug：优先 ctx.params.slug；否则从 ctx.path 剥掉 basePath */
+function slugFromContext(ctx, basePath) {
+  const fromParams = ctx?.params?.slug;
+  if (typeof fromParams === 'string' && fromParams.trim()) {
+    return fromParams.trim().replace(/^\/+|\/+$/g, '');
+  }
+  const rawPath = String(ctx?.path ?? '');
+  const pathname = rawPath.split('?')[0].split('#')[0];
+  if (!pathname.startsWith(basePath)) return '';
+  return pathname.slice(basePath.length).replace(/^\/+/, '');
+}
+
+function isDocMeta(value) {
+  return Boolean(value) && typeof value === 'object' && typeof value.slug === 'string' && value.slug.length > 0;
+}
+
+/** 目录分组：保持服务端排序（数组顺序） */
+function groupDocs(docs) {
+  const groups = new Map();
+  for (const doc of docs) {
+    const key = String(doc.group || '文档');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(doc);
+  }
+  return [...groups.entries()];
+}
+
+/* -------------------------------- 视图 ---------------------------------- */
+
+/**
+ * 挂载文档页。
+ * @param {HTMLElement} container router 提供的容器
+ * @param {{path?: string, params?: {slug?: string}, query?: object, role?: string, navigate?: Function}} ctx
+ * @returns {() => void} cleanup
+ */
+export function mount(container, ctx = {}) {
+  if (!container) return () => {};
+
+  const role = ctx?.role === 'admin' ? 'admin' : 'user';
+  const basePath = role === 'admin' ? '/admin/docs' : '/docs';
+  const docLabel = role === 'admin' ? '管理员文档' : '使用文档';
+  const listUrl = role === 'admin' ? '/admin/site/docs' : '/site/docs';
+  const token = sessionToken();
+  const wanted = slugFromContext(ctx, basePath);
+  const navigate = typeof ctx?.navigate === 'function' ? ctx.navigate : null;
+
+  const bus = {
+    disposed: false,
+    controller: new AbortController(),
+    listeners: [],
+    timers: new Set(),
+    outlineObserver: null,
+  };
+
+  function on(target, type, handler, options) {
+    target.addEventListener(type, handler, options);
+    bus.listeners.push(() => target.removeEventListener(type, handler, options));
+  }
+
+  function later(fn, ms) {
+    const id = setTimeout(() => {
+      bus.timers.delete(id);
+      if (!bus.disposed) fn();
+    }, ms);
+    bus.timers.add(id);
+    return id;
+  }
+
+  function cleanup() {
+    bus.disposed = true;
+    lockBodyScroll(false);
+    bus.controller.abort();
+    if (bus.outlineObserver) {
+      bus.outlineObserver.disconnect();
+      bus.outlineObserver = null;
+    }
+    for (const id of bus.timers) clearTimeout(id);
+    bus.timers.clear();
+    for (const off of bus.listeners.splice(0)) off();
+    if (desktopQuery) {
+      if (typeof desktopQuery.removeEventListener === 'function') {
+        desktopQuery.removeEventListener('change', onViewportChange);
+      } else if (typeof desktopQuery.removeListener === 'function') {
+        desktopQuery.removeListener(onViewportChange);
+      }
+    }
+  }
+
+  /* ------------------------------ 骨架 DOM ------------------------------ */
+
+  const header = createDocsHeader({
+    active: role === 'admin' ? 'admin' : 'guides',
+    title: role === 'admin' ? '平台治理与运维手册' : '从第一次对话，到接入整个生态',
+    description:
+      role === 'admin'
+        ? '面向管理员与根管理员的统一操作手册：平台配置、用户治理、审计、站点 LLM 与运行维护。'
+        : '按真实使用路径整理的中文指南，覆盖注册登录、聊天与群组、好友、备份、OneBot Bot 与桥客户端。需要字段级协议细节时，可一键切换到 API 参考。',
+    version: document.querySelector('meta[name="app-version"]')?.content
+      ? `v${document.querySelector('meta[name="app-version"]').content}`
+      : '当前版本',
+    navigate,
+    action:
+      role === 'admin'
+        ? { href: '/docs', label: '返回使用文档' }
+        : { href: '/docs/api', label: '查看 API 参考' },
+  });
+
+  const root = el('div', 'docs-shell wrap');
+  root.dataset.docsPage = '';
+
+  // 手机端目录开关
+  const bar = el('div', 'docs-bar');
+  const toggle = el('button', 'docs-bar__toggle');
+  toggle.type = 'button';
+  toggle.dataset.tocToggle = '';
+  toggle.setAttribute('aria-expanded', 'false');
+  const toggleIcon = el('span', 'docs-bar__icon');
+  // 写死的图标常量，不含任何接口数据
+  toggleIcon.innerHTML =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h10"/></svg>';
+  toggleIcon.setAttribute('aria-hidden', 'true');
+  toggle.append(toggleIcon, el('span', null, '目录'));
+  const where = el('span', 'docs-bar__where', docLabel);
+  where.dataset.docWhere = '';
+  bar.append(toggle, where);
+
+  // 目录 + 正文的双栏容器（≥1024 双栏，≤1023 目录变抽屉）
+  const grid = el('div', 'docs');
+  grid.dataset.docs = '';
+  grid.dataset.drawer = 'closed';
+
+  const aside = el('aside', 'docs__aside');
+  const tocId = `site-doc-toc-${Math.random().toString(36).slice(2, 8)}`;
+  aside.id = tocId;
+  aside.setAttribute('aria-label', `${docLabel}目录`);
+  toggle.setAttribute('aria-controls', tocId);
+
+  const panel = el('div', 'docs__panel');
+  const drawerHead = el('div', 'docs__drawer-head');
+  drawerHead.append(el('span', 'docs__drawer-title', '文档目录'));
+  const drawerClose = el('button', 'docs__drawer-close', '×');
+  drawerClose.type = 'button';
+  drawerClose.setAttribute('aria-label', '关闭文档目录');
+  drawerHead.append(drawerClose);
+  panel.append(drawerHead);
+  const searchBox = el('div', 'toc__search');
+  const searchIcon = el('span', 'toc__search-icon');
+  searchIcon.innerHTML =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>';
+  searchIcon.setAttribute('aria-hidden', 'true');
+  const search = el('input', 'toc__search-input');
+  search.type = 'search';
+  search.placeholder = '搜索文档标题';
+  search.autocomplete = 'off';
+  search.dataset.docSearch = '';
+  search.setAttribute('aria-label', '搜索文档标题');
+  searchBox.append(searchIcon, search);
+
+  const toc = el('nav', 'toc');
+  toc.dataset.toc = '';
+  toc.setAttribute('aria-label', '文档章节');
+  const tocList = el('div', 'toc__list');
+  tocList.dataset.docList = '';
+  toc.append(tocList);
+  panel.append(searchBox, toc);
+  aside.append(panel);
+
+  // 遮罩：抽屉打开时点它关闭（button 比 div 更容易被键盘/读屏处理）
+  const scrim = el('button', 'docs__scrim');
+  scrim.type = 'button';
+  scrim.dataset.tocScrim = '';
+  scrim.setAttribute('aria-label', '关闭目录');
+  scrim.tabIndex = -1;
+  scrim.hidden = true;
+
+  // 正文区（站点壳已经有唯一 main landmark，这里不能再嵌套 main）
+  const main = el('div', 'doc');
+  main.dataset.docMain = '';
+
+  const skeleton = el('div', 'doc__skeleton');
+  skeleton.dataset.docLoading = '';
+  skeleton.setAttribute('aria-hidden', 'true');
+  skeleton.append(el('span'), el('span'), el('span'), el('span'), el('span'));
+
+  const article = el('article');
+  article.dataset.docArticle = '';
+  article.hidden = true;
+  const articleHead = el('header', 'doc__head');
+  const headingRow = el('div', 'doc__heading-row');
+  const headingCopy = el('div', 'doc__heading-copy');
+  const groupEl = el('p', 'doc__eyebrow', docLabel);
+  groupEl.dataset.docGroup = '';
+  const titleEl = el('h1', 'doc__title');
+  titleEl.dataset.docTitle = '';
+  headingCopy.append(groupEl, titleEl);
+  const copyLink = el('button', 'doc__copy', '复制链接');
+  copyLink.type = 'button';
+  copyLink.dataset.docCopy = '';
+  copyLink.setAttribute('aria-label', '复制当前文档链接');
+  headingRow.append(headingCopy, copyLink);
+  const metaEl = el('p', 'doc__meta');
+  metaEl.dataset.docMeta = '';
+  articleHead.append(headingRow, metaEl);
+  const bodyEl = el('div', 'doc__body');
+  bodyEl.dataset.docBody = '';
+  const pager = el('nav', 'doc__pager');
+  pager.dataset.docPager = '';
+  pager.setAttribute('aria-label', '上一篇与下一篇文档');
+  article.append(articleHead, bodyEl, pager);
+
+  const stateBox = el('div', 'doc__state');
+  stateBox.dataset.docState = '';
+  stateBox.hidden = true;
+  stateBox.setAttribute('role', 'status');
+  stateBox.setAttribute('aria-live', 'polite');
+
+  main.append(skeleton, article, stateBox);
+
+  const contentLayout = el('div', 'doc__layout');
+  const outline = el('aside', 'doc__outline');
+  outline.setAttribute('aria-label', '本页目录');
+  outline.hidden = true;
+  const outlineTitle = el('p', 'doc__outline-title', '本页目录');
+  const outlineList = el('nav', 'doc__outline-list');
+  outlineList.dataset.docOutline = '';
+  outline.append(outlineTitle, outlineList);
+  contentLayout.append(main, outline);
+  grid.append(aside, scrim, contentLayout);
+  root.append(bar, grid);
+  container.replaceChildren(header.element, root);
+
+  /* ------------------------------ 视图状态 ------------------------------ */
+
+  let docs = [];
+  let activeSlug = '';
+  let searchTimer = 0;
+
+  const metaOf = (slug) => docs.find((doc) => doc.slug === slug);
+
+  /* ------------------------------ 加载形态 ------------------------------ */
+
+  function showSkeleton() {
+    skeleton.hidden = false;
+    article.hidden = true;
+    outline.hidden = true;
+    pager.replaceChildren();
+    stateBox.hidden = true;
+    stateBox.replaceChildren();
+    main.setAttribute('aria-busy', 'true');
+  }
+
+  function hideSkeleton() {
+    skeleton.hidden = true;
+    main.setAttribute('aria-busy', 'false');
+  }
+
+  function clearState() {
+    stateBox.hidden = true;
+    stateBox.replaceChildren();
+  }
+
+  /**
+   * 状态区：门禁 / 404 / 列表失败 / 空目录都走这里。
+   * 「重试」用 button（重新请求），「去登录 / 返回首页 / 回目录」用 a（交给 router 软导航）。
+   */
+  function showState({ title, desc, actions }) {
+    hideSkeleton();
+    article.hidden = true;
+    stateBox.replaceChildren();
+    stateBox.append(el('h2', null, title));
+    if (desc) stateBox.append(el('p', null, desc));
+    if (Array.isArray(actions) && actions.length > 0) {
+      const row = el('div', 'doc__state-actions');
+      for (const action of actions) {
+        if (!action) continue;
+        if (action.href) {
+          const link = el('a', 'btn btn--primary', action.label);
+          link.href = action.href;
+          row.append(link);
+        } else if (typeof action.onClick === 'function') {
+          const button = el('button', 'btn btn--primary', action.label);
+          button.type = 'button';
+          on(button, 'click', action.onClick);
+          row.append(button);
+        }
+      }
+      stateBox.append(row);
+    }
+    stateBox.hidden = false;
+    main.setAttribute('aria-busy', 'false');
+  }
+
+  /* ------------------------------- 目录 --------------------------------- */
+
+  function renderToc() {
+    const keyword = search.value.trim().toLowerCase();
+    const visible = keyword
+      ? docs.filter((doc) =>
+          `${doc.title ?? ''} ${doc.group ?? ''}`.toLowerCase().includes(keyword),
+        )
+      : docs;
+
+    tocList.replaceChildren();
+    if (docs.length === 0) {
+      tocList.append(el('p', 'toc__empty', '文档目录还是空的'));
+      return;
+    }
+    if (visible.length === 0) {
+      tocList.append(el('p', 'toc__empty', '没有匹配的标题'));
+      return;
+    }
+
+    for (const [group, items] of groupDocs(visible)) {
+      const section = el('div', 'toc__group');
+      section.append(el('p', 'toc__group-title', group));
+      for (const doc of items) {
+        const link = el('a', 'toc__link', String(doc.title || doc.slug));
+        // 绝对站内路径：既能让 router 全局委托识别，也方便深链接/复制
+        link.href = `${basePath}/${doc.slug}`;
+        link.dataset.slug = String(doc.slug);
+        if (doc.slug === activeSlug) link.setAttribute('aria-current', 'page');
+        section.append(link);
+      }
+      tocList.append(section);
+    }
+  }
+
+  /* ------------------------------ 正文渲染 ------------------------------ */
+
+  /** 标题生成稳定 id + `#` 锚点（锚点悬停出现由 CSS 控制） */
+  function decorateHeadings() {
+    const used = new Set();
+    for (const heading of bodyEl.querySelectorAll('h1, h2, h3, h4')) {
+      const text = heading.textContent ?? '';
+      const id = slugifyHeading(text, used);
+      heading.id = id;
+      heading.tabIndex = -1;
+      // 与文章头重复的首个 H1 只做视觉隐藏（保留 id 供旧深链接），不挂可聚焦锚点。
+      if (heading.classList.contains('doc__body-title-dup')) continue;
+      const anchor = el('a', 'doc__anchor', '#');
+      anchor.href = `#${encodeURIComponent(id)}`;
+      anchor.setAttribute('aria-label', `链接到「${text}」`);
+      heading.append(anchor);
+    }
+  }
+
+  /**
+   * 正文内链接：
+   *   - 站外 http(s)：新窗口 + rel="noreferrer noopener"（sanitize 已设，这里再兜一次）；
+   *   - 同源 http(s)：去掉 target，站点 SPA 路径交给 router 软跳转（本视图调 ctx.navigate），
+   *     其它同源路径（/chat、/auth…）保持整页跳转，绝不跨 SPA 硬塞给站点 router。
+   */
+  function decorateLinks() {
+    for (const anchor of bodyEl.querySelectorAll('a[href]')) {
+      const href = anchor.getAttribute('href') ?? '';
+      let url;
+      try {
+        url = new URL(href, window.location.href);
+      } catch {
+        continue;
+      }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+      if (url.origin === window.location.origin) {
+        anchor.removeAttribute('target');
+        anchor.setAttribute('rel', 'noreferrer noopener');
+      } else {
+        anchor.setAttribute('target', '_blank');
+        anchor.setAttribute('rel', 'noreferrer noopener');
+      }
+    }
+  }
+
+  function setOutlineActive(id) {
+    for (const link of outlineList.querySelectorAll('a[data-heading]')) {
+      const selected = link.dataset.heading === id;
+      link.classList.toggle('is-active', selected);
+      if (selected) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    }
+  }
+
+  /** 从净化后的 h2/h3 生成右侧阅读大纲；没有小节时整列隐藏。 */
+  function renderOutline() {
+    if (bus.outlineObserver) {
+      bus.outlineObserver.disconnect();
+      bus.outlineObserver = null;
+    }
+    outlineList.replaceChildren();
+    const headings = [...bodyEl.querySelectorAll('h2[id], h3[id]')];
+    outline.hidden = headings.length === 0;
+    if (headings.length === 0) return;
+
+    for (const heading of headings) {
+      const link = el('a', `doc__outline-link doc__outline-link--${heading.tagName.toLowerCase()}`);
+      link.href = `#${encodeURIComponent(heading.id)}`;
+      link.dataset.heading = heading.id;
+      // decorateHeadings 会追加一个 # 锚点；克隆后移除它，保留标题里的 inline code 等完整文本。
+      const labelSource = heading.cloneNode(true);
+      labelSource.querySelector('.doc__anchor')?.remove();
+      link.textContent = labelSource.textContent?.trim() || heading.id;
+      outlineList.append(link);
+    }
+    setOutlineActive(headings[0].id);
+
+    if (typeof IntersectionObserver === 'function') {
+      const visible = new Map();
+      bus.outlineObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            visible.set(entry.target.id, entry.isIntersecting ? entry.boundingClientRect.top : null);
+          }
+          let best = null;
+          let distance = Infinity;
+          for (const [id, top] of visible) {
+            if (top === null) continue;
+            const current = Math.abs(top - 110);
+            if (current < distance) {
+              best = id;
+              distance = current;
+            }
+          }
+          if (best) setOutlineActive(best);
+        },
+        { rootMargin: '-90px 0px -68% 0px', threshold: [0, 0.2] },
+      );
+      for (const heading of headings) bus.outlineObserver.observe(heading);
+    }
+  }
+
+  function pagerLink(doc, direction) {
+    const link = el('a', `doc__pager-link doc__pager-link--${direction}`);
+    link.href = `${basePath}/${doc.slug}`;
+    const label = direction === 'prev' ? '上一篇' : '下一篇';
+    link.append(el('span', 'doc__pager-direction', label));
+    link.append(el('strong', 'doc__pager-title', String(doc.title || doc.slug)));
+    return link;
+  }
+
+  function renderPager(slug) {
+    pager.replaceChildren();
+    if (docs.length < 2) return;
+    const index = docs.findIndex((doc) => doc.slug === slug);
+    if (index < 0) return;
+    if (index > 0) pager.append(pagerLink(docs[index - 1], 'prev'));
+    else pager.append(el('span', 'doc__pager-spacer'));
+    if (index < docs.length - 1) pager.append(pagerLink(docs[index + 1], 'next'));
+  }
+
+  async function renderBody(source, title = '') {
+    const text = String(source ?? '');
+    let marked = null;
+    try {
+      marked = await loadMarked();
+    } catch {
+      marked = null;
+    }
+    if (bus.disposed) return false;
+
+    if (!marked) {
+      // marked 没加载出来时退化成纯文本（textContent 天然安全），文档仍然可读
+      bodyEl.replaceChildren(document.createTextNode(text));
+      return false;
+    }
+
+    // marked 的输出是「不可信字符串」，必须整体过白名单重建
+    const html = marked.parse(text, MD_OPTIONS);
+    const fragment = sanitizeHtml(String(html), document);
+    bodyEl.replaceChildren(fragment);
+    // Markdown 首个 H1 常与 frontmatter 标题相同。保留节点和 id（旧 #hash 仍能命中），
+    // 只做视觉隐藏并从读屏树移除，避免正文里再出现一遍大标题。
+    const firstHeading = bodyEl.firstElementChild;
+    if (
+      firstHeading?.tagName === 'H1' &&
+      title &&
+      firstHeading.textContent?.trim() === String(title).trim()
+    ) {
+      firstHeading.classList.add('doc__body-title-dup');
+      firstHeading.setAttribute('aria-hidden', 'true');
+    }
+    // 标题 id 与既有 #hash 深链接必须原样保留；视觉去重只由 CSS 处理，不能删节点。
+    decorateHeadings();
+    decorateLinks();
+    return true;
+  }
+
+  /** 渲染完成后处理 #hash：有目标就滚过去，否则回到顶部 */
+  function scrollToTarget() {
+    const hash = window.location.hash;
+    if (hash.length > 1) {
+      let id = hash.slice(1);
+      try {
+        id = decodeURIComponent(id);
+      } catch {
+        /* 非法编码：按原样试一次 */
+      }
+      const target = document.getElementById(id);
+      if (target) {
+        target.scrollIntoView({ block: 'start' });
+        return;
+      }
+    }
+    // 骨架期页面高度可能不足，router 的第一次恢复会被浏览器钳低。正文已经生成后，
+    // 按当前 history entry 再落位一次；新 push 的 siteScroll=0，旧实现无条件回 0 的问题不会复现。
+    const top = Number(window.history.state?.siteScroll);
+    if (!Number.isFinite(top) || top < 0) return;
+    const root = document.documentElement;
+    const previous = root.style.scrollBehavior;
+    root.style.scrollBehavior = 'auto';
+    try {
+      window.scrollTo({ top, left: 0, behavior: 'instant' });
+    } catch {
+      window.scrollTo(0, top);
+    } finally {
+      root.style.scrollBehavior = previous;
+    }
+  }
+
+  /* ------------------------------ 抽屉逻辑 ------------------------------ */
+
+  /** 桌面断点与 CSS 保持一致（≥1024 固定侧栏，≤1023 抽屉） */
+  const desktopQuery =
+    typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 1024px)') : null;
+
+  function isDesktop() {
+    if (desktopQuery) return desktopQuery.matches;
+    return window.innerWidth >= 1024;
+  }
+
+  function lockBodyScroll(locked) {
+    if (locked) lockDocsScroll();
+    else unlockDocsScroll();
+  }
+
+  function trapDrawerFocus(event) {
+    if (event.key !== 'Tab' || grid.dataset.drawer !== 'open') return;
+    const focusable = [...aside.querySelectorAll('a[href], button:not([disabled]), input:not([disabled])')]
+      .filter((node) => !node.hidden && node.getClientRects().length > 0);
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  /**
+   * 抽屉开合：同时维护 data-drawer（CSS）、aria-expanded（按钮）、
+   * aria-hidden + inert（侧栏），保证关闭时键盘 Tab 不会钻进屏幕外的目录。
+   */
+  function applyDrawer(open, options = {}) {
+    const next = Boolean(open) && !isDesktop();
+    grid.dataset.drawer = next ? 'open' : 'closed';
+    toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+    scrim.hidden = !next;
+    lockBodyScroll(next);
+
+    if (isDesktop()) {
+      aside.removeAttribute('aria-hidden');
+      aside.removeAttribute('aria-modal');
+      aside.removeAttribute('role');
+      aside.removeAttribute('inert');
+    } else {
+      aside.setAttribute('aria-hidden', next ? 'false' : 'true');
+      if (next) {
+        aside.setAttribute('role', 'dialog');
+        aside.setAttribute('aria-modal', 'true');
+        aside.removeAttribute('inert');
+      } else {
+        aside.removeAttribute('aria-modal');
+        aside.removeAttribute('role');
+        aside.setAttribute('inert', '');
+      }
+    }
+
+    if (next) {
+      // 打开后焦点进搜索框：比直接落到第一个链接更符合「找文档」的预期。
+      // 某些浏览器在 visibility 过渡的首帧仍认为元素不可聚焦，下一帧再补一次。
+      const focusSearch = () => {
+        if (bus.disposed || grid.dataset.drawer !== 'open') return;
+        try {
+          search.focus({ preventScroll: true });
+        } catch {
+          search.focus();
+        }
+      };
+      focusSearch();
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(focusSearch);
+      }
+    } else if (options.restoreFocus) {
+      try {
+        toggle.focus({ preventScroll: true });
+      } catch {
+        toggle.focus();
+      }
+    }
+  }
+
+  function onViewportChange() {
+    applyDrawer(grid.dataset.drawer === 'open');
+  }
+
+  /* ------------------------------ 数据加载 ------------------------------ */
+
+  function showGate(status) {
+    const login = status === 401;
+    const admin = role === 'admin';
+    showState({
+      title: login ? '请先登录' : '需要管理员权限',
+      desc: login
+        ? admin
+          ? '管理员文档只对管理员账号开放。请先用管理员账号登录，再回到这个页面。'
+          : '这个文档需要登录后才能查看。请先登录，再回到这个页面。'
+        : admin
+          ? '当前账号不是管理员，无法查看管理员文档。管理员文档包含平台治理细节，只对管理员与根管理员开放。'
+          : '当前账号没有查看这份文档的权限。',
+      actions: login
+        ? [{ href: '/auth', label: '去登录' }]
+        : [{ href: '/', label: '返回首页' }],
+    });
+  }
+
+  function showEmptyDocs() {
+    showState({
+      title: '还没有文档',
+      desc:
+        role === 'admin'
+          ? '把 Markdown 放进 docs/admin/ 并写好 frontmatter，就会出现在这里。'
+          : '文档正在整理中。遇到问题可以先联系站点维护者，或直接去在线聊天试试。',
+      actions:
+        role === 'admin'
+          ? [{ href: '/admin', label: '去管理面板' }]
+          : [{ href: '/chat', label: '去在线聊天' }],
+    });
+  }
+
+  function showListError() {
+    showState({
+      title: '文档目录加载失败',
+      desc: '服务端暂时读不到文档目录，请稍后重试。',
+      actions: [
+        { label: '重试', onClick: () => void boot() },
+      ],
+    });
+  }
+
+  function showDocNotFound(slug) {
+    activeSlug = '';
+    renderToc();
+    showState({
+      title: '没有这篇文档',
+      desc: `「${slug}」不在当前文档目录里，可能已经改名或删除。`,
+      actions: [{ href: basePath, label: '回到文档目录' }],
+    });
+  }
+
+  function showDocError(slug) {
+    showState({
+      title: '文档加载失败',
+      desc: '请稍后重试；若一直失败，请确认服务端能读取文档目录。',
+      actions: [
+        { label: '重试', onClick: () => void loadDoc(slug) },
+        { href: basePath, label: '回到文档目录' },
+      ],
+    });
+  }
+
+  async function loadDoc(slug) {
+    activeSlug = slug;
+    showSkeleton();
+    const path = `${listUrl}/${slug
+      .split('/')
+      .filter(Boolean)
+      .map((part) => encodeURIComponent(part))
+      .join('/')}`;
+    const result = await fetchJson(path, { token, signal: bus.controller.signal });
+    if (bus.disposed) return;
+
+    if (result.status === 401) {
+      showGate(401);
+      return;
+    }
+    if (result.status === 403) {
+      showGate(403);
+      return;
+    }
+    if (result.status === 404) {
+      showDocNotFound(slug);
+      return;
+    }
+    if (!result.ok || !result.data) {
+      showDocError(slug);
+      return;
+    }
+
+    const data = result.data;
+    const meta = metaOf(slug);
+    const title = String(data.title ?? '').trim() || String(meta?.title ?? '').trim() || slug;
+    titleEl.textContent = title;
+    groupEl.textContent = String(meta?.group ?? '').trim() || docLabel;
+    metaEl.textContent = `${basePath}/${slug}`;
+    where.textContent = title;
+
+    try {
+      await renderBody(data.markdown, title);
+    } catch {
+      // marked/净化链路意外失败：退化成纯文本，页面仍然可读
+      if (!bus.disposed) bodyEl.textContent = String(data.markdown ?? '');
+    }
+    if (bus.disposed) return;
+
+    renderOutline();
+    renderPager(slug);
+    article.hidden = false;
+    hideSkeleton();
+    clearState();
+    renderToc();
+    applyDrawer(false, { restoreFocus: false });
+    document.title = `${title} · 栖鸟${role === 'admin' ? '管理员' : '使用'}文档`;
+    scrollToTarget();
+  }
+
+  /**
+   * 地址补全（只 replace，不 push）：
+   * 首次进入 /docs 时打开第一篇后把地址改成 /docs/<slug>，刷新/分享才能落到同一篇。
+   * 优先用 router 的 navigate(..., {replace:true, remount:false})，这样 router 内部
+   * 记录的当前路径也同步；没有 navigate 时退回原生 replaceState。
+   */
+  function replaceUrl(slug) {
+    const target = `${basePath}/${slug}${window.location.hash || ''}`;
+    if (navigate) {
+      try {
+        navigate(target, { replace: true, remount: false });
+        return;
+      } catch {
+        /* 老版 router 不支持 options：退回 replaceState */
+      }
+    }
+    try {
+      window.history.replaceState(window.history.state, '', target);
+    } catch {
+      /* history 不可用时忽略 */
+    }
+  }
+
+  async function boot() {
+    if (bus.disposed) return;
+    showSkeleton();
+
+    // 未登录直接给结论，少一次注定 401 的请求
+    if (role === 'admin' && !token) {
+      showGate(401);
+      return;
+    }
+
+    const result = await fetchJson(listUrl, { token, signal: bus.controller.signal });
+    if (bus.disposed) return;
+
+    if (result.status === 401 || result.status === 403) {
+      showGate(result.status);
+      return;
+    }
+    if (!result.ok) {
+      showListError();
+      return;
+    }
+
+    const rawDocs = Array.isArray(result.data?.docs) ? result.data.docs : [];
+    docs = rawDocs.filter(isDocMeta).map((doc) => ({
+      slug: String(doc.slug),
+      title: String(doc.title ?? ''),
+      group: String(doc.group ?? ''),
+      order: Number(doc.order) || 0,
+    }));
+    renderToc();
+
+    if (docs.length === 0) {
+      showEmptyDocs();
+      return;
+    }
+
+    if (!wanted) {
+      const first = docs[0].slug;
+      // 先补地址再加载正文：即使正文慢，分享/刷新也已经落到具体文档
+      replaceUrl(first);
+      await loadDoc(first);
+      return;
+    }
+
+    await loadDoc(wanted);
+  }
+
+  /* -------------------------------- 事件 -------------------------------- */
+
+  // 目录点击：preventDefault 后调 ctx.navigate（router 看到 defaultPrevented 不会再处理一次）
+  on(toc, 'click', (event) => {
+    const link = event.target instanceof Element ? event.target.closest('a.toc__link') : null;
+    if (!link || !toc.contains(link)) return;
+    // 新标签页/新窗口等交给浏览器默认行为
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const href = link.getAttribute('href');
+    if (!href) return;
+    event.preventDefault();
+    applyDrawer(false);
+    if (navigate) navigate(href);
+    else window.location.assign(href);
+  });
+
+  // 正文内链接与标题锚点
+  on(bodyEl, 'click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+
+    // 1) 标题锚点：滚动 + 只 replace hash（不触发 router 重新拉正文）
+    const anchor = target.closest('a.doc__anchor');
+    if (anchor && bodyEl.contains(anchor)) {
+      event.preventDefault();
+      const raw = anchor.getAttribute('href') ?? '';
+      if (raw.startsWith('#')) {
+        let id = raw.slice(1);
+        try {
+          id = decodeURIComponent(id);
+        } catch {
+          /* 保底 */
+        }
+        const heading = document.getElementById(id);
+        if (heading) {
+          heading.scrollIntoView({ block: 'start' });
+          heading.focus({ preventScroll: true });
+        }
+        try {
+          window.history.replaceState(window.history.state, '', `#${encodeURIComponent(id)}`);
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
+
+    // 2) 正文普通链接：
+    //    · 站外 http(s)：sanitize 已设 target="_blank"，这里保持新窗口；
+    //    · 同源 http(s)：一律交给 ctx.navigate（router 对 /docs* 做软跳转，
+    //      对 /chat、/auth 等非站点路径自己退回整页加载，不会塞错壳子）。
+    const link = target.closest('a[href]');
+    if (!link || !bodyEl.contains(link)) return;
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    let url;
+    try {
+      url = new URL(link.getAttribute('href') ?? '', window.location.href);
+    } catch {
+      return;
+    }
+    if (url.origin !== window.location.origin) return;
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+    event.preventDefault();
+    const next = `${url.pathname}${url.search}${url.hash}`;
+    if (navigate) navigate(next);
+    else window.location.assign(next);
+  });
+
+  // 右侧大纲与标题锚点采用同一种历史策略：滚动定位，只 replace 当前 hash。
+  on(outlineList, 'click', (event) => {
+    const link = event.target instanceof Element ? event.target.closest('a[data-heading]') : null;
+    if (!link) return;
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const id = link.dataset.heading;
+    const heading = id ? document.getElementById(id) : null;
+    if (!id || !heading) return;
+    heading.scrollIntoView({ block: 'start' });
+    heading.focus({ preventScroll: true });
+    setOutlineActive(id);
+    try {
+      window.history.replaceState(window.history.state, '', `#${encodeURIComponent(id)}`);
+    } catch {
+      /* history 不可用时保留滚动 */
+    }
+  });
+
+  on(copyLink, 'click', () => {
+    const value = window.location.href;
+    const done = () => {
+      copyLink.textContent = '已复制';
+      copyLink.dataset.copied = 'true';
+      later(() => {
+        copyLink.textContent = '复制链接';
+        delete copyLink.dataset.copied;
+      }, 1600);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(value).then(done).catch(() => {
+        copyLink.textContent = '复制失败';
+        later(() => { copyLink.textContent = '复制链接'; }, 1600);
+      });
+      return;
+    }
+    const textarea = el('textarea');
+    textarea.value = value;
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    document.body.append(textarea);
+    textarea.select();
+    try {
+      if (document.execCommand('copy')) done();
+      else copyLink.textContent = '复制失败';
+    } catch {
+      copyLink.textContent = '复制失败';
+    } finally {
+      textarea.remove();
+      later(() => { copyLink.textContent = '复制链接'; }, 1600);
+    }
+  });
+
+  // 搜索：只在本地过滤目录，防抖 120ms
+  on(search, 'input', () => {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = later(renderToc, 120);
+  });
+  on(search, 'search', () => {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = later(renderToc, 0);
+  });
+
+  // 抽屉：按钮开合 / 遮罩关闭 / Esc 关闭
+  on(toggle, 'click', () => {
+    applyDrawer(grid.dataset.drawer !== 'open', { restoreFocus: true });
+  });
+  on(scrim, 'click', () => applyDrawer(false, { restoreFocus: true }));
+  on(drawerClose, 'click', () => applyDrawer(false, { restoreFocus: true }));
+  on(document, 'keydown', (event) => {
+    trapDrawerFocus(event);
+    if (event.key === 'Escape' && grid.dataset.drawer === 'open') {
+      applyDrawer(false, { restoreFocus: true });
+    }
+  });
+
+  // 视口跨过 1024：桌面固定侧栏 / 手机抽屉互切时同步 aria 状态
+  if (desktopQuery) {
+    if (typeof desktopQuery.addEventListener === 'function') {
+      desktopQuery.addEventListener('change', onViewportChange);
+    } else if (typeof desktopQuery.addListener === 'function') {
+      desktopQuery.addListener(onViewportChange);
+    }
+  }
+  applyDrawer(false);
+
+  void boot();
+
+  return cleanup;
+}
+
+export default mount;

@@ -1,0 +1,250 @@
+/**
+ * 极小的 DOM 工具。没有框架，但保留「声明式创建 + 文本永远走 textContent」的习惯，
+ * 这样用户输入（消息正文、昵称、自定义状态）不会有机会变成 HTML。
+ */
+
+function appendChildren(node, children) {
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    if (Array.isArray(child)) {
+      appendChildren(node, child);
+      continue;
+    }
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+}
+
+/**
+ * 创建元素。
+ *   el('button', { class: 'btn', onClick: fn }, '文本', icon('send'))
+ * 属性规则：
+ *   text / html（仅限内部常量）/ class / dataset / style(对象) / on* 事件
+ *   aria-*、data-* 与带连字符的属性一律 setAttribute
+ *   布尔属性 true → 同时设 property 与空属性
+ */
+export function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+
+    if (key === 'text') {
+      node.textContent = String(value);
+      continue;
+    }
+    if (key === 'class' || key === 'className') {
+      node.className = String(value);
+      continue;
+    }
+    if (key === 'dataset') {
+      for (const [name, val] of Object.entries(value)) {
+        if (val === null || val === undefined || val === false) continue;
+        node.dataset[name] = String(val);
+      }
+      continue;
+    }
+    if (key === 'style' && typeof value === 'object') {
+      for (const [prop, val] of Object.entries(value)) {
+        if (val === null || val === undefined) continue;
+        node.style.setProperty(
+          prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`),
+          String(val),
+        );
+      }
+      continue;
+    }
+    if (key === 'on' && typeof value === 'object') {
+      for (const [event, handler] of Object.entries(value)) {
+        if (typeof handler === 'function') node.addEventListener(event, handler);
+      }
+      continue;
+    }
+    if (key.startsWith('on') && typeof value === 'function') {
+      node.addEventListener(key.slice(2).toLowerCase(), value);
+      continue;
+    }
+    if (value === true) {
+      node.setAttribute(key, '');
+      try {
+        node[key] = true;
+      } catch {
+        /* 只读属性忽略 */
+      }
+      continue;
+    }
+    if (key.includes('-') || key.startsWith('aria')) {
+      node.setAttribute(key, String(value));
+      continue;
+    }
+    if (key in node) {
+      try {
+        node[key] = value;
+      } catch {
+        node.setAttribute(key, String(value));
+      }
+    } else {
+      node.setAttribute(key, String(value));
+    }
+  }
+
+  appendChildren(node, children);
+  return node;
+}
+
+export function clear(node) {
+  while (node.firstChild) node.firstChild.remove();
+  return node;
+}
+
+/* --------------------------------- 时间 ---------------------------------- */
+
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function pad2(n) {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function startOfDay(ts) {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+export function fmtClock(ts) {
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** 会话列表右上角：今天显示时刻，昨天显示「昨天」，今年显示月日，更早带年份 */
+export function fmtSessionTime(ts) {
+  if (!ts) return '';
+  const now = new Date();
+  const today = startOfDay(now.getTime());
+  const that = startOfDay(ts);
+  const diffDays = Math.round((today - that) / 86400000);
+  if (diffDays <= 0) return fmtClock(ts);
+  if (diffDays === 1) return '昨天';
+  const d = new Date(ts);
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`;
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+/** 消息流里的日期分割线 */
+export function fmtDayLabel(ts) {
+  const now = new Date();
+  const today = startOfDay(now.getTime());
+  const that = startOfDay(ts);
+  const diffDays = Math.round((today - that) / 86400000);
+  if (diffDays === 0) return '今天';
+  if (diffDays === 1) return '昨天';
+  const d = new Date(ts);
+  const md = `${d.getMonth() + 1}月${d.getDate()}日`;
+  if (d.getFullYear() === now.getFullYear()) return `${md} · ${WEEKDAYS[d.getDay()]}`;
+  return `${d.getFullYear()}年${md}`;
+}
+
+export function fmtFull(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${fmtClock(ts)}`;
+}
+
+export function sameDay(a, b) {
+  return startOfDay(a) === startOfDay(b);
+}
+
+/* --------------------------------- 杂项 ---------------------------------- */
+
+export function debounce(fn, ms) {
+  let timer = 0;
+  return (...args) => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => fn(...args), ms);
+  };
+}
+
+export function uuid() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  // 极端老浏览器兜底（不做密码学用途，仅用作本地 id）
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+/** 按 UTF-8 字节数估算，和后端 byteLength 的判定保持接近 */
+export function byteLength(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+export function clampText(text, max) {
+  return Array.from(String(text)).slice(0, max).join('');
+}
+
+export function truncate(text, max) {
+  const arr = Array.from(text);
+  return arr.length <= max ? text : `${arr.slice(0, max).join('')}…`;
+}
+
+export async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* 落到下面的兜底 */
+  }
+  try {
+    const ta = el('textarea', {
+      style: { position: 'fixed', opacity: '0', pointerEvents: 'none' },
+    });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 焦点是否在可输入元素里（供全局快捷键判断，当前未启用全局单键快捷键） */
+export function isEditable(target) {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+export function prefersReducedMotion() {
+  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** 从字符串派生一个稳定的色相，用于生成原创头像底色 */
+export function hueFrom(seed) {
+  let hash = 0;
+  const text = String(seed ?? '');
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash * 31 + text.charCodeAt(i)) % 360000;
+  }
+  return hash % 360;
+}
+
+export function avatarColors(seed) {
+  const hue = hueFrom(seed);
+  const hueB = (hue + 34) % 360;
+  return {
+    a: `hsl(${hue} 34% 34%)`,
+    b: `hsl(${hueB} 30% 18%)`,
+  };
+}
+
+export function nextFrame(fn) {
+  requestAnimationFrame(() => requestAnimationFrame(fn));
+}
+
+export function formatUnread(n) {
+  return n > 99 ? '99+' : String(n);
+}

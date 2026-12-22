@@ -1,0 +1,1791 @@
+/**
+ * 用户主页（v75，#14/#19/#25；v77 群内设置内联）。
+ *
+ * 路由：`/user/:id`（`?from=group:<群号>`、`&manage=1`）
+ *   - 页面头：返回、资料卡背景图（用户可换；Bot 仅主人可换）、头像、名字、UID、
+ *     Bot 徽标 / 主人、在线状态；
+ *   - 资料：简介、注册时间、好友关系；群上下问里多出群名片 / 头衔 / 禁言；
+ *   - 动态：GET /api/space/user/:id?limit=20，公开 / 好友 / 仅自己按服务端可见性返回；
+ *     空结果按 `space_visibility` / `space.can_view` 显示「仅好友可见」「仅自己可见」；
+ *   - 操作：加好友、发消息、编辑自己的资料；右上角「用户设置」打开备注 / 免打扰；
+ *     v77 起群上下文里的群内昵称（群名片）/ 头衔 / 禁言 / 移出**直接展开在这个弹窗**，
+ *     `?manage=1` 二级页保留仅为兼容旧链接（页面里已没有入口）。
+ *
+ * 约束：
+ *   - 所有用户内容只走 el() 的 text / textContent，本文件没有 innerHTML；
+ *   - 资料卡背景是公开图片，但仍按「带 JWT 的 fetch → blob URL」取，保证 CDN/反代
+ *     形态变化时同样能显示；头像沿用全站的 avatarUrl()；
+ *   - 所有 async 错误过 humanError() + toast。
+ */
+
+import { api, avatarUrl, contactCk, getToken, humanError, profileCardUrl } from '../api.js';
+import { avatarColors, copyText, el, fmtFull, fmtSessionTime } from '../dom.js';
+import { icon } from '../icons.js';
+import { navigate } from '../router.js';
+import { store } from '../store.js';
+import { toast } from '../toast.js';
+import {
+  customStatusText,
+  presenceIndicator,
+  presenceOf,
+  publicStateOf,
+  stateLabel,
+} from '../presence.js';
+import { avatar } from '../components/avatar.js';
+import { openAddFriendDialog, openConfirmDialog, openDialog } from '../components/dialog.js';
+import { openLightbox } from '../components/media.js';
+import { mediaObjectUrl } from '../media.js';
+import {
+  addPeer,
+  banGroupMember,
+  kickGroupMember,
+  refreshGroupMembers,
+  setGroupMemberCard,
+  setGroupMemberTitle,
+  uploadMyAvatar,
+} from '../actions.js';
+import * as db from '../db.js';
+import { groupConvKey } from '../conversation.js';
+import {
+  BAN_OPTIONS,
+  canEditMemberCard,
+  canEditMemberTitle,
+  fmtMuteRemain,
+  fmtMuteUntil,
+  isMuted,
+  roleLabel,
+} from '../groups.js';
+
+const POST_LIMIT = 20;
+const NOTE_MAX = 64;
+/** 资料卡背景取景比例（与 components/avatar-crop.js 的裁剪框一致） */
+const CARD_ASPECT = 16 / 9;
+const CARD_MAX_BYTES = 2 * 1024 * 1024;
+const CARD_MAX_SIZE = 1280;
+
+let styleReady = false;
+
+/** index.html 由 Lead 挂 user.css；这里再兜一层，避免样式表尚未接线时裸样式。 */
+function ensureStyle() {
+  if (styleReady) return;
+  styleReady = true;
+  if (document.querySelector('link[data-user-style], link[href$="/user.css"]')) return;
+  const link = el('link', { rel: 'stylesheet', href: '/assets/css/user.css' });
+  link.dataset.userStyle = 'true';
+  document.head.append(link);
+}
+
+/** 新接口由 Lead 并行补进 api.js；缺失时给一句中文提示而不是 `is not a function`。 */
+function callApi(name, ...args) {
+  const fn = api[name];
+  if (typeof fn !== 'function') {
+    const err = new Error(`这个功能还没有就绪（api.${name}）`);
+    err.code = 'unsupported';
+    throw err;
+  }
+  return fn.apply(api, args);
+}
+
+function normalizeFrom(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && typeof value.groupId === 'string') {
+    return value.groupId ? `group:${value.groupId}` : '';
+  }
+  return '';
+}
+
+function groupIdOf(from) {
+  const text = normalizeFrom(from);
+  const prefix = 'group:';
+  if (!text.startsWith(prefix)) return '';
+  return text.slice(prefix.length).trim();
+}
+
+function clampNote(value) {
+  return Array.from(String(value ?? '').trim()).slice(0, NOTE_MAX).join('');
+}
+
+function isBotProfile(profile) {
+  return profile?.kind === 'bot';
+}
+
+function profileKind(profile) {
+  return isBotProfile(profile) ? 'bot' : 'user';
+}
+
+/** 自己 / Bot 主人才能换资料卡背景 */
+function canEditCard(profile, selfId) {
+  if (!profile) return false;
+  if (selfId && String(profile.id) === String(selfId)) return true;
+  if (!isBotProfile(profile)) return false;
+  const ownerId =
+    profile.owner_id ?? profile.owner?.id ?? profile.owner_user_id ?? profile.bot_owner_id ?? '';
+  return (
+    profile.is_owner === true ||
+    profile.can_edit_card === true ||
+    (ownerId !== '' && String(ownerId) === String(selfId))
+  );
+}
+
+/* ------------------------------ 选择 / 裁剪图片 ------------------------------ */
+
+/** 选文件 + 裁剪；组件缺失（F5 尚未落地）时退回系统文件选择，功能不中断。 */
+async function pickCroppedFile({ accept = 'image/*', aspect = 1, maxSize = 512, maxBytes = 512 * 1024, title = '裁剪图片' } = {}) {
+  try {
+    const mod = await import('../components/avatar-crop.js');
+    if (typeof mod.pickCroppedImage === 'function') {
+      return await mod.pickCroppedImage({ accept, aspect, maxSize, maxBytes, title });
+    }
+  } catch (err) {
+    console.warn('[user] avatar-crop 不可用，回退系统文件选择', err);
+  }
+  return pickPlainFile(accept);
+}
+
+function pickPlainFile(accept) {
+  return new Promise((resolve) => {
+    const input = el('input', { type: 'file', accept, hidden: true, 'aria-label': '选择图片' });
+    const finish = (file) => {
+      input.remove();
+      resolve(file);
+    };
+    input.addEventListener('change', () => finish(input.files?.[0] ?? null), { once: true });
+    input.addEventListener('cancel', () => finish(null), { once: true });
+    document.body.append(input);
+    input.click();
+  });
+}
+
+/* --------------------------------- 主页视图 -------------------------------- */
+
+export function createUserView({ userId: rawUserId, from: rawFrom } = {}) {
+  ensureStyle();
+
+  const userId = String(rawUserId ?? '').trim();
+  const from = normalizeFrom(rawFrom);
+  const groupId = groupIdOf(from);
+  const query = new URLSearchParams(window.location.search);
+  const manageMode = query.get('manage') === '1';
+
+  const objectUrls = new Set();
+  const unsubscribers = [];
+  let destroyed = false;
+  let profileLoading = false;
+  let reloadTimer = 0;
+
+  let profile = null;
+  /** v87.2：pinned 必须带在偏好里 —— 这个页面只编辑备注 / 免打扰，保存时不能把置顶清掉 */
+  let pref = { note: null, muted: false, pinned: false };
+
+  /* 动态分页状态 */
+  let posts = [];
+  let postsNext = null;
+  let postsLoading = false;
+  let postsLoaded = false;
+  let postsError = '';
+  let postsSeq = 0;
+  let thumbObserver = null;
+
+  /* 渲染后会被替换的节点引用 */
+  let coverImgEl = null;
+  let presenceEl = null;
+  let actionsEl = null;
+  let postsListEl = null;
+  let postsStateEl = null;
+  let postsMoreEl = null;
+  let coverSeq = 0;
+  let lastCardUrl = '';
+
+  const root = el('div', {
+    class: 'user-page scroll',
+    dataset: { userId, from: from || '' },
+    'aria-label': '用户主页',
+  });
+  const inner = el('div', { class: 'user-page__inner' });
+  const body = el('div', { class: 'user-page__body' });
+  root.append(inner);
+  inner.append(body);
+
+  const selfId = () => store.state.session?.user?.id ?? null;
+  const isSelf = () => Boolean(userId) && String(selfId() ?? '') === userId;
+
+  /* ------------------------------- 返回 / 跳转 ------------------------------ */
+
+  function goBack() {
+    if (manageMode) {
+      const fromQuery = groupId ? `?from=${encodeURIComponent(from)}` : '';
+      navigate(`/user/${encodeURIComponent(userId)}${fromQuery}`);
+      return;
+    }
+    if (window.history.state?.soft === true && window.history.length > 1) {
+      window.history.back();
+      return;
+    }
+    if (groupId) {
+      navigate(`/chat/group/${encodeURIComponent(groupId)}`);
+      return;
+    }
+    if (profile?.is_friend) {
+      navigate(`/chat/${encodeURIComponent(userId)}`);
+      return;
+    }
+    navigate('/chat');
+  }
+
+  /* --------------------------------- 资料加载 ------------------------------- */
+
+  async function loadPref() {
+    try {
+      const row = await db.getContactPref(contactCk('user', userId));
+      return {
+        note: row && typeof row.note === 'string' && row.note ? row.note : null,
+        muted: row?.muted === true,
+        // v87.2：置顶是账号级偏好（会话设置 / 滑动操作栏维护），这里只读来兜底保存
+        pinned: row?.pinned === true,
+      };
+    } catch (err) {
+      console.warn('[user] 读取本地备注失败', err);
+      return { note: null, muted: false, pinned: false };
+    }
+  }
+
+  async function loadProfile({ quiet = false } = {}) {
+    if (profileLoading) return;
+    profileLoading = true;
+    if (!quiet) body.replaceChildren(loadingBlock());
+    try {
+      const token = getToken();
+      if (!token) throw new Error('登录已过期，请重新登录');
+      const data = await callApi('getUserProfile', token, userId, {
+        ...(groupId ? { from: `group:${groupId}` } : {}),
+      });
+      const next = data?.user ?? data;
+      if (!next || !next.id) throw new Error('没有找到这个账号的资料');
+      // 服务端契约：{ user, group?, space? } —— group / space 是顶层字段，不是 user 的子字段
+      if (data?.group && !next.group) next.group = data.group;
+      if (data?.space && !next.space) next.space = data.space;
+      profile = next;
+      // 资料卡接口目前不下发 Bot 主人字段：用「我的 Bot 列表」兜底判断，
+      // 这样 Bot 主人能换背景图，非主人不会看到编辑入口。
+      await detectBotOwnership(token);
+      pref = await loadPref();
+      render();
+      // 资料刷新（身份广播 / 群成员更新）不重拉动态：首屏已经拉过一次
+      if (!postsLoaded) void loadPosts({ reset: true });
+    } catch (err) {
+      if (quiet) {
+        toast(humanError(err), { tone: 'danger', title: '刷新资料失败' });
+      } else {
+        renderError(err);
+      }
+    } finally {
+      profileLoading = false;
+    }
+  }
+
+  function scheduleReload() {
+    window.clearTimeout(reloadTimer);
+    reloadTimer = window.setTimeout(() => {
+      if (!destroyed) void loadProfile({ quiet: true });
+    }, 320);
+  }
+
+  /** Bot 主页：资料卡没有主人字段时，用「我的 Bot」列表判断当前用户是不是主人 */
+  async function detectBotOwnership(token) {
+    if (!isBotProfile(profile) || profile.is_owner === true) return;
+    if (profile.owner_id || profile.owner?.id || profile.owner_user_id) return;
+    try {
+      const data = await callApi('listBots', token);
+      const bots = Array.isArray(data?.bots) ? data.bots : [];
+      if (bots.some((bot) => String(bot?.id ?? '') === userId)) profile.is_owner = true;
+    } catch {
+      /* 列表接口不可用时保持非主人视图（不会误给编辑入口） */
+    }
+  }
+
+  /* -------------------------------- 页面骨架 -------------------------------- */
+
+  function loadingBlock() {
+    return el(
+      'div',
+      { class: 'user-page__loading', role: 'status', 'aria-live': 'polite' },
+      el('span', { class: 'sk user-page__loading-cover', 'aria-hidden': 'true' }),
+      el('div', { class: 'user-page__loading-row' }, el('span', { class: 'sk user-page__loading-avatar', 'aria-hidden': 'true' })),
+      el('span', { class: 'sk user-page__loading-line', 'aria-hidden': 'true' }),
+      el('span', { class: 'sk user-page__loading-line user-page__loading-line--short', 'aria-hidden': 'true' }),
+      el('span', { class: 'user-page__loading-text', text: '正在读取用户资料…' }),
+    );
+  }
+
+  function renderError(err) {
+    const message = humanError(err);
+    body.replaceChildren(
+      el(
+        'div',
+        { class: 'user-page__error' },
+        icon('triangle-alert', { size: 24 }),
+        el('h1', { text: '无法打开用户主页' }),
+        el('p', { text: message }),
+        el(
+          'button',
+          { type: 'button', class: 'btn', onClick: () => goBack() },
+          icon('chevron-right', { size: 15, className: 'user-page__back-ic' }),
+          '返回',
+        ),
+      ),
+    );
+    toast(message, { tone: 'danger' });
+  }
+
+  function render() {
+    if (!profile || destroyed) return;
+    const keepTop = root.scrollTop;
+    body.replaceChildren(
+      buildHeader(),
+      buildInfo(),
+      ...(manageMode && groupId ? [buildManageSection()].filter(Boolean) : []),
+      buildPostsSection(),
+    );
+    root.scrollTop = keepTop;
+    renderPresence();
+    void refreshCover();
+    renderPosts();
+  }
+
+  /* --------------------------------- 页面头 -------------------------------- */
+
+  function buildHeader() {
+    const colors = avatarColors(userId);
+    const kind = profileKind(profile);
+
+    coverImgEl = el('img', {
+      class: 'user-card__cover-img',
+      alt: '',
+      hidden: true,
+      decoding: 'async',
+      draggable: 'false',
+    });
+
+    const backBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--icon user-card__back',
+        title: '返回',
+        'aria-label': '返回上一页',
+        dataset: { userBack: '' },
+        onClick: () => goBack(),
+      },
+      icon('chevron-right', { size: 18 }),
+    );
+
+    const topActions = el('div', { class: 'user-card__top-actions' });
+
+    if (canEditCard(profile, selfId())) {
+      topActions.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm user-card__top-btn',
+            title: '更换资料卡背景',
+            'aria-label': '更换资料卡背景',
+            dataset: { userCardUpload: '' },
+            onClick: () => void uploadCard(),
+          },
+          icon('image', { size: 15 }),
+          el('span', { class: 'user-card__top-label', text: '背景' }),
+        ),
+      );
+    }
+
+    topActions.append(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--icon user-card__gear',
+          title: '用户设置',
+          'aria-label': '打开用户设置',
+          dataset: { userSettings: '' },
+          onClick: () => openUserSettings(),
+        },
+        icon('settings', { size: 17 }),
+      ),
+    );
+
+    const cover = el(
+      'div',
+      {
+        class: 'user-card__cover',
+        style: { '--uc-a': colors.a, '--uc-b': colors.b },
+      },
+      coverImgEl,
+      el('div', { class: 'user-card__bar' }, backBtn, el('span', { class: 'user-card__bar-spacer' }), topActions),
+    );
+
+    const src = profile.avatar_updated_at
+      ? avatarUrl(kind, userId, profile.avatar_updated_at)
+      : '';
+    const avatarBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'user-card__avatar-btn',
+        title: isSelf() ? '点击更换我的头像' : '查看头像',
+        'aria-label': isSelf() ? '更换我的头像' : '查看头像',
+        dataset: { userAvatar: '' },
+        onClick: () => {
+          if (isSelf()) void uploadOwnAvatar();
+          else if (src) openLightbox({ url: src, name: profile.name || userId });
+        },
+      },
+      avatar({
+        name: profile.name ?? '',
+        seed: userId,
+        kind,
+        size: 'lg',
+        ...(src ? { src } : {}),
+        ...(kind === 'bot' ? { showBadge: profile.badge_hidden !== true } : {}),
+      }),
+    );
+
+    const nameNode = el('h1', { class: 'user-card__name', text: profile.name || `用户 ${userId}` });
+
+    const badges = el('div', { class: 'user-card__badges' });
+    if (kind === 'bot') {
+      badges.append(
+        el('span', { class: 'badge badge--accent user-card__bot' }, icon('bot', { size: 11 }), 'BOT'),
+      );
+    }
+    if (isSelf()) badges.append(el('span', { class: 'badge', text: '我' }));
+    if (profile.is_friend === true) {
+      badges.append(el('span', { class: 'badge', text: '好友' }));
+    }
+    if (profile.friend_request_pending === true) {
+      badges.append(el('span', { class: 'badge', text: '好友申请已发送' }));
+    }
+    if (profile.is_blocked === true) {
+      badges.append(el('span', { class: 'badge user-card__blocked', text: '已拉黑' }));
+    }
+
+    presenceEl = el('div', { class: 'user-card__presence' });
+
+    const uid = el(
+      'div',
+      { class: 'user-card__uid' },
+      el('code', { text: userId, title: '账号 ID' }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--icon user-card__copy',
+          title: '复制账号 ID',
+          'aria-label': '复制账号 ID',
+          onClick: async () => {
+            const ok = await copyText(userId);
+            toast(ok ? '账号 ID 已复制' : '复制失败', { tone: ok ? 'ok' : 'danger' });
+          },
+        },
+        icon('copy', { size: 13 }),
+      ),
+    );
+
+    actionsEl = el('div', { class: 'user-card__actions' });
+    renderActions();
+
+    return el(
+      'section',
+      { class: 'user-card' },
+      cover,
+      el(
+        'div',
+        { class: 'user-card__body' },
+        avatarBtn,
+        el('div', { class: 'user-card__id' }, nameNode, badges, presenceEl, uid),
+        actionsEl,
+      ),
+    );
+  }
+
+  function renderActions() {
+    if (!actionsEl || !profile) return;
+    actionsEl.replaceChildren();
+    const kind = profileKind(profile);
+
+    if (isSelf()) {
+      actionsEl.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--primary btn--sm',
+            onClick: () => navigate('/settings/account'),
+          },
+          icon('pencil', { size: 14 }),
+          '编辑资料',
+        ),
+      );
+      return;
+    }
+
+    if (profile.is_blocked === true) {
+      actionsEl.append(
+        el('p', { class: 'user-card__note', text: '你与对方之间已拉黑，无法添加好友或发送消息。' }),
+      );
+      return;
+    }
+
+    if (profile.is_friend === true) {
+      actionsEl.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--primary btn--sm',
+            dataset: { userMessage: '' },
+            onClick: () => void startChat(kind),
+          },
+          icon('message-square', { size: 14 }),
+          '发消息',
+        ),
+      );
+      return;
+    }
+
+    if (profile.friend_request_pending === true) {
+      actionsEl.append(
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--sm', disabled: true },
+          icon('clock', { size: 14 }),
+          '好友申请已发送',
+        ),
+      );
+      return;
+    }
+
+    if (kind === 'bot' && profile.can_add_friend === false) {
+      actionsEl.append(el('p', { class: 'user-card__note', text: '这个 Bot 只接受主人的添加。' }));
+      return;
+    }
+
+    actionsEl.append(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--primary btn--sm',
+          dataset: { userAddFriend: '' },
+          onClick: () => openAddFriend(),
+        },
+        icon('user-plus', { size: 14 }),
+        '加好友',
+      ),
+    );
+  }
+
+  async function startChat(kind) {
+    try {
+      await addPeer({
+        id: userId,
+        name: profile?.name ?? '',
+        kind: kind === 'bot' ? 'bot' : 'user',
+        avatarUpdatedAt: Number(profile?.avatar_updated_at) || 0,
+        friend: true,
+      });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '打开会话失败' });
+    }
+  }
+
+  function openAddFriend() {
+    openAddFriendDialog({
+      initialTarget: userId,
+      onSubmit: async () => {
+        if (profile) profile.friend_request_pending = true;
+        renderActions();
+        scheduleReload();
+      },
+    });
+  }
+
+  async function uploadOwnAvatar() {
+    try {
+      const file = await pickCroppedFile({
+        accept: 'image/png,image/jpeg,image/webp,image/gif',
+        aspect: 1,
+        maxSize: 512,
+        maxBytes: 512 * 1024,
+        title: '更换头像',
+      });
+      if (!file) return;
+      const data = await uploadMyAvatar(file);
+      if (profile) profile.avatar_updated_at = data?.avatar_updated_at ?? Date.now();
+      render();
+      toast('头像已更新', { tone: 'ok' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '头像上传失败' });
+    }
+  }
+
+  async function uploadCard() {
+    const token = getToken();
+    if (!token) {
+      toast('登录已过期，请重新登录', { tone: 'danger' });
+      return;
+    }
+    try {
+      const file = await pickCroppedFile({
+        accept: 'image/png,image/jpeg,image/webp',
+        aspect: CARD_ASPECT,
+        maxSize: CARD_MAX_SIZE,
+        maxBytes: CARD_MAX_BYTES,
+        title: '资料卡背景',
+      });
+      if (!file) return;
+      const data = await callApi('putProfileCard', token, {
+        kind: profileKind(profile),
+        id: userId,
+        file,
+      });
+      if (profile) profile.card_updated_at = data?.card_updated_at ?? Date.now();
+      await refreshCover();
+      toast('资料卡背景已更新', { tone: 'ok' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '更换背景失败' });
+    }
+  }
+
+  async function removeCard() {
+    const token = getToken();
+    if (!token) {
+      toast('登录已过期，请重新登录', { tone: 'danger' });
+      return;
+    }
+    try {
+      await callApi('deleteProfileCard', token, { kind: profileKind(profile), id: userId });
+      if (profile) profile.card_updated_at = null;
+      await refreshCover();
+      toast('已恢复默认背景', { tone: 'info' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '恢复默认背景失败' });
+    }
+  }
+
+  async function refreshCover() {
+    const seq = ++coverSeq;
+    if (lastCardUrl) {
+      URL.revokeObjectURL(lastCardUrl);
+      objectUrls.delete(lastCardUrl);
+      lastCardUrl = '';
+    }
+    if (!coverImgEl) return;
+    coverImgEl.hidden = true;
+    coverImgEl.removeAttribute('src');
+    const version = Number(profile?.card_updated_at) || 0;
+    if (!version) return;
+    const token = getToken();
+    try {
+      const response = await fetch(profileCardUrl(profileKind(profile), userId, version), {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        cache: 'no-store',
+        credentials: 'omit',
+      });
+      if (!response.ok) return;
+      const blob = await response.blob();
+      if (destroyed || seq !== coverSeq || !coverImgEl) return;
+      const url = URL.createObjectURL(blob);
+      objectUrls.add(url);
+      lastCardUrl = url;
+      coverImgEl.src = url;
+      coverImgEl.hidden = false;
+    } catch {
+      /* 无图 / 网络失败：保留渐变背景，不打扰用户 */
+    }
+  }
+
+  /* --------------------------------- 状态行 -------------------------------- */
+
+  function renderPresence() {
+    if (!presenceEl) return;
+    presenceEl.replaceChildren();
+    presenceEl.hidden = true;
+    if (!profile) return;
+    const self = isSelf();
+    const view = presenceOf(store.state.presence, userId);
+    // 陌生人服务端不下发状态：没有记录且不是好友时整行隐藏
+    const show = self || profile.is_friend === true || Boolean(view);
+    if (!show) return;
+
+    const state = self
+      ? store.state.ownPresence?.state ?? 'online'
+      : publicStateOf(store.state.presence, userId);
+    presenceEl.hidden = false;
+    presenceEl.append(presenceIndicator(state, 12), el('span', { text: stateLabel(state) }));
+    const custom = view ? customStatusText(view) : '';
+    if (custom) {
+      presenceEl.append(el('span', { class: 'user-card__custom', text: `· ${custom}` }));
+    }
+  }
+
+  /* --------------------------------- 资料区 -------------------------------- */
+
+  function infoRow(title, valueNode, desc = '') {
+    return el(
+      'div',
+      { class: 'settings__row' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title', text: title }),
+        desc ? el('span', { class: 'settings__row-desc', text: desc }) : null,
+      ),
+      el('div', { class: 'user-info__value' }, valueNode),
+    );
+  }
+
+  function buildInfo() {
+    const rows = [];
+    const bio = typeof profile.bio === 'string' ? profile.bio.trim() : '';
+    rows.push(
+      el(
+        'div',
+        { class: 'settings__row user-info__bio-row' },
+        el(
+          'div',
+          { class: 'settings__row-main' },
+          el('span', { class: 'settings__row-title', text: '简介' }),
+          el('p', { class: 'user-info__bio', text: bio || (isBotProfile(profile) ? '这个 Bot 还没有简介。' : '这个人还没有写简介。') }),
+        ),
+      ),
+    );
+
+    if (profile.created_at) {
+      rows.push(infoRow('注册时间', el('span', { text: fmtFull(profile.created_at) })));
+    }
+
+    if (isBotProfile(profile)) {
+      const ownerId =
+        profile.owner_id ?? profile.owner?.id ?? profile.owner_user_id ?? profile.bot_owner_id ?? '';
+      const ownerName =
+        profile.owner_name ?? profile.owner?.name ?? profile.owner_username ?? '';
+      if (profile.is_owner === true) {
+        rows.push(infoRow('Bot 主人', el('span', { text: '你（Bot 主人）' })));
+      } else if (ownerId || ownerName) {
+        rows.push(
+          infoRow(
+            'Bot 主人',
+            ownerId
+              ? el(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn--ghost btn--sm user-info__link',
+                    onClick: () => navigate(`/user/${encodeURIComponent(String(ownerId))}`),
+                  },
+                  el('span', { text: ownerName || String(ownerId) }),
+                  icon('chevron-right', { size: 13 }),
+                )
+              : el('span', { text: ownerName }),
+          ),
+        );
+      }
+    }
+
+    rows.push(
+      infoRow(
+        '好友状态',
+        el('span', {
+          text: isSelf()
+            ? '本人'
+            : profile.is_blocked === true
+              ? '已拉黑'
+              : profile.is_friend === true
+                ? '好友'
+                : profile.friend_request_pending === true
+                  ? '好友申请待处理'
+                  : '陌生人',
+        }),
+        isSelf()
+          ? '这是你自己的主页；昵称、头像与资料卡背景都可以在这里或设置页修改。'
+          : profile.is_friend === true
+            ? '对方在线时消息即时送达。'
+            : '私聊需要先成为好友。',
+      ),
+    );
+
+    /* 群上下文：群名片 / 头衔 / 禁言 / 我的身份 */
+    if (groupId && profile.group) {
+      const group = profile.group;
+      rows.push(
+        infoRow(
+          '群内身份',
+          el('span', {
+            text: `${roleLabel(group.role)}${group.can_manage ? ' · 可管理' : ''}`,
+          }),
+          group.name ? `在「${group.name}」中` : '',
+        ),
+      );
+      rows.push(
+        infoRow(
+          '群名片',
+          el('span', { text: group.card || '未设置（显示账号名）' }),
+        ),
+      );
+      rows.push(
+        infoRow('头衔', el('span', { text: group.title || '没有头衔' })),
+      );
+      const mutedUntil = Number(group.muted_until) || 0;
+      rows.push(
+        infoRow(
+          '禁言',
+          el('span', {
+            class: mutedUntil > Date.now() ? 'user-info__muted' : '',
+            text: isMuted(mutedUntil)
+              ? `禁言至 ${fmtMuteUntil(mutedUntil)}（${fmtMuteRemain(mutedUntil)}）`
+              : '未被禁言',
+          }),
+        ),
+      );
+    }
+
+    return el(
+      'section',
+      { class: 'settings__section user-info' },
+      el('div', { class: 'settings__label', text: '资料' }),
+      ...rows,
+    );
+  }
+
+  /* ------------------------------- 群内管理页 ------------------------------- */
+
+  function localGroupMemberRole() {
+    const peer = groupId ? store.state.peers.get(groupConvKey(groupId)) : null;
+    return peer?.group?.my_role ?? '';
+  }
+
+  /** 目标成员在群里的视图（groups.js 的权限函数按这个形状判定） */
+  function groupTargetMember() {
+    const group = profile?.group;
+    if (!group) return null;
+    return {
+      user_id: userId,
+      kind: isBotProfile(profile) ? 'bot' : 'user',
+      role: group.role,
+      card: group.card,
+      title: group.title,
+    };
+  }
+
+  /**
+   * 我在本群的角色。资料卡接口只给 can_manage，不给「我的角色」；
+   * 优先读本地会话（群设置 / 聊天页会写 my_role），其次退到「能管理他人 = 至少管理员」。
+   */
+  function groupMyRole() {
+    const local = localGroupMemberRole();
+    if (local) return local;
+    const group = profile?.group;
+    if (group?.my_role) return group.my_role;
+    if (group?.can_manage === true) return 'admin';
+    return '';
+  }
+
+  /**
+   * 群内管理页（`?manage=1`，v75 的二级页）。
+   *
+   * v77 起「用户设置」弹窗已经把这些能力直接展开（buildInlineGroupSettings），
+   * 页面里不再有入口；这里保留旧路由，避免用户收藏过的 `?manage=1` 链接 404。
+   */
+  function buildManageSection() {
+    if (!groupId) return null;
+    const group = profile.group;
+    const member = groupTargetMember();
+    const myRole = groupMyRole();
+    const canCard = Boolean(group) && canEditMemberCard(member, myRole, selfId());
+    const canTitle = Boolean(group) && canEditMemberTitle(member, myRole, selfId());
+    const canModerate =
+      Boolean(group) && group.can_manage === true && group.role !== 'owner' && !isSelf();
+
+    if (!group || (!canCard && !canTitle && !canModerate)) {
+      return el(
+        'section',
+        { class: 'settings__section user-manage' },
+        el('div', { class: 'settings__label', text: '群内管理' }),
+        el('p', { class: 'user-manage__hint', text: '你在这个群没有管理这位成员的权限（群主 / 管理员才可操作；管理员不能改群主）。' }),
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => goBack() },
+          '返回资料',
+        ),
+      );
+    }
+
+    const cardValue = typeof group.card === 'string' ? group.card : '';
+    const titleValue = typeof group.title === 'string' ? group.title : '';
+    const mutedUntil = Number(group.muted_until) || 0;
+
+    const section = el(
+      'section',
+      { class: 'settings__section user-manage' },
+      el('div', { class: 'settings__label', text: '群内管理' }),
+      el('p', {
+        class: 'settings__row-desc',
+        text: `操作立即生效，并同步到「${group.name || '这个群'}」的成员列表。`,
+      }),
+    );
+
+    if (canCard) {
+      section.append(
+        manageField('群名片', cardValue, '留空恢复为账号名', async (value) => {
+          if (Array.from(value).length > 32) throw new Error('群名片最多 32 个字符');
+          await setGroupMemberCard(groupId, userId, value);
+          await afterManageAction();
+        }),
+      );
+    }
+
+    if (canTitle) {
+      section.append(
+        manageField('头衔', titleValue, '留空清除头衔', async (value) => {
+          if (Array.from(value).length > 32) throw new Error('头衔最多 32 个字符');
+          await setGroupMemberTitle(groupId, userId, value);
+          await afterManageAction();
+        }),
+      );
+    }
+
+    if (canModerate) {
+      const banRow = el(
+        'div',
+        { class: 'settings__row' },
+        el(
+          'div',
+          { class: 'settings__row-main' },
+          el('span', { class: 'settings__row-title', text: '禁言' }),
+          el('span', {
+            class: 'settings__row-desc',
+            text: isMuted(mutedUntil)
+              ? `当前禁言至 ${fmtMuteUntil(mutedUntil)}（${fmtMuteRemain(mutedUntil)}）`
+              : '成员被禁言后只能查看历史，不能发言。',
+          }),
+        ),
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--sm', onClick: () => openBanDuration() },
+          icon('clock', { size: 14 }),
+          isMuted(mutedUntil) ? '调整' : '禁言',
+        ),
+      );
+      section.append(banRow);
+
+      section.append(
+        el(
+          'div',
+          { class: 'settings__row' },
+          el(
+            'div',
+            { class: 'settings__row-main' },
+            el('span', { class: 'settings__row-title', text: '移出群聊' }),
+            el('span', { class: 'settings__row-desc', text: '对方会收到系统提示；本地聊天记录不受影响。' }),
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--danger btn--sm',
+              onClick: () => confirmKick(),
+            },
+            icon('ban', { size: 14 }),
+            '移出',
+          ),
+        ),
+      );
+    }
+
+    section.append(
+      el(
+        'div',
+        { class: 'user-manage__footer' },
+        el(
+          'button',
+          { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => goBack() },
+          '返回资料',
+        ),
+      ),
+    );
+
+    return section;
+  }
+
+  function manageField(label, value, placeholder, onSave) {
+    const input = el('input', {
+      class: 'input',
+      type: 'text',
+      value,
+      maxlength: '32',
+      placeholder,
+      'aria-label': label,
+    });
+    const button = el(
+      'button',
+      { type: 'button', class: 'btn btn--sm' },
+      '保存',
+    );
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+      button.disabled = true;
+      button.classList.add('is-busy');
+      try {
+        await onSave(input.value.trim());
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: `${label}保存失败` });
+      } finally {
+        button.disabled = false;
+        button.classList.remove('is-busy');
+      }
+    });
+    return el(
+      'div',
+      { class: 'user-manage__field' },
+      el('span', { class: 'field__label', text: label }),
+      el('div', { class: 'user-manage__field-row' }, input, button),
+    );
+  }
+
+  async function afterManageAction() {
+    if (!groupId) return;
+    void refreshGroupMembers(groupId);
+    await loadProfile({ quiet: true });
+  }
+
+  function openBanDuration() {
+    let picked = BAN_OPTIONS[0].seconds;
+    const options = el('div', { class: 'user-ban__opts', role: 'radiogroup', 'aria-label': '禁言时长' });
+    const buttons = [];
+    for (const option of BAN_OPTIONS) {
+      const button = el(
+        'button',
+        {
+          type: 'button',
+          class: 'user-ban__opt',
+          role: 'radio',
+          'aria-checked': option.seconds === picked ? 'true' : 'false',
+          onClick: () => {
+            picked = option.seconds;
+            for (const item of buttons) {
+              item.setAttribute('aria-checked', item === button ? 'true' : 'false');
+            }
+          },
+        },
+        option.release ? icon('volume-x', { size: 13 }) : icon('clock', { size: 13 }),
+        option.label,
+      );
+      buttons.push(button);
+      options.append(button);
+    }
+
+    openDialog({
+      title: `禁言 ${profile.name || userId}`,
+      desc: '被禁言的成员不能发送消息，但仍能查看历史；群主与管理员不受全员禁言影响。',
+      body: [options],
+      confirmText: '确定',
+      onSubmit: async () => {
+        await banGroupMember(groupId, userId, picked);
+        await afterManageAction();
+      },
+    });
+  }
+
+  function confirmKick() {
+    openConfirmDialog({
+      title: `移出「${profile.name || userId}」`,
+      desc: '对方会收到系统提示，并且需要重新被邀请才能回到群里。本地聊天记录不受影响。',
+      confirmText: '移出群聊',
+      onConfirm: async () => {
+        await kickGroupMember(groupId, userId);
+        await afterManageAction();
+      },
+    });
+  }
+
+  /* ---------------------------------- 设置 --------------------------------- */
+
+  /**
+   * 「用户设置」里的群内设置（v77）。
+   *
+   * 以前这里只有一行「群内设置 → 进入」，点进去是 `?manage=1` 的二级页面；但用户从群里
+   * 点开某人的主页时，真正想改的往往就是**群内昵称（群名片）/ 头衔**，多跳一层既难找、
+   * 又容易以为「新 UI 里改不了群设置」。现在直接把这块展开在弹窗里：
+   *   - 群名片：本人始终可改；群主 / 管理员可改他人（管理员不能改群主）；
+   *   - 头衔：群主可设自己，群主 / 管理员可设他人（管理员不能设群主）；
+   *   - 禁言 / 移出群聊：有管理权时显示（目标不能是群主）。
+   *
+   * @returns {{ nodes: HTMLElement[], commit: () => Promise<void> } | null}
+   */
+  function buildInlineGroupSettings() {
+    if (!groupId || !profile?.group) return null;
+    const group = profile.group;
+    const member = groupTargetMember();
+    const myRole = groupMyRole();
+    const self = isSelf();
+    const canCard = canEditMemberCard(member, myRole, selfId());
+    const canTitle = canEditMemberTitle(member, myRole, selfId());
+    const canModerate = Boolean(group.can_manage) && member?.role !== 'owner' && !self;
+
+    const nodes = [];
+    nodes.push(el('div', { class: 'settings__label', text: '群内设置' }));
+    nodes.push(
+      el('p', {
+        class: 'user-set__hint',
+        text: `在「${group.name || '这个群'}」中：我的身份 ${roleLabel(myRole || 'member')}${
+          group.can_manage ? ' · 可管理成员' : ''
+        }。下面这些只在这个群生效。`,
+      }),
+    );
+
+    const row = (title, desc, right) =>
+      el(
+        'div',
+        { class: 'user-set__row' },
+        el(
+          'div',
+          { class: 'user-set__main' },
+          el('span', { class: 'settings__row-title', text: title }),
+          desc ? el('span', { class: 'settings__row-desc', text: desc }) : null,
+        ),
+        right,
+      );
+
+    let cardInput = null;
+    if (canCard) {
+      cardInput = el('input', {
+        class: 'input',
+        type: 'text',
+        maxlength: '32',
+        value: typeof group.card === 'string' ? group.card : '',
+        placeholder: self ? '我在本群的昵称（留空恢复账号昵称）' : '群名片（留空恢复账号名）',
+        'aria-label': self ? '我在本群的昵称' : '群名片',
+        autocomplete: 'off',
+      });
+      nodes.push(
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: self ? '我在本群的昵称' : '群名片' }),
+          cardInput,
+          el('span', {
+            class: 'user-set__hint',
+            text: '只在这个群生效（对应 OneBot 的 set_group_card），不会改账号昵称；留空保存即恢复显示账号名。最多 32 个字符。',
+          }),
+        ),
+      );
+    } else {
+      nodes.push(
+        row(
+          '群名片',
+          typeof group.card === 'string' && group.card.trim()
+            ? `当前：${group.card}`
+            : '未设置（群内显示账号名）',
+          el('span', { class: 'user-set__hint', text: '只有本人、群主或管理员可以修改。' }),
+        ),
+      );
+    }
+
+    let titleInput = null;
+    if (canTitle) {
+      titleInput = el('input', {
+        class: 'input',
+        type: 'text',
+        maxlength: '32',
+        value: typeof group.title === 'string' ? group.title : '',
+        placeholder: '头衔（留空清除）',
+        'aria-label': self ? '我在本群的头衔' : '头衔',
+        autocomplete: 'off',
+      });
+      nodes.push(
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: self ? '我在本群的头衔' : '头衔' }),
+          titleInput,
+          el('span', {
+            class: 'user-set__hint',
+            text: '只在这个群的成员列表里显示，不会改账号昵称或群名片；留空保存即清除。最多 32 个字符。',
+          }),
+        ),
+      );
+    } else if (typeof group.title === 'string' && group.title.trim()) {
+      nodes.push(row('头衔', `当前：${group.title}`, null));
+    }
+
+    if (canModerate) {
+      const mutedUntil = Number(group.muted_until) || 0;
+      nodes.push(
+        row(
+          '禁言',
+          isMuted(mutedUntil)
+            ? `当前禁言至 ${fmtMuteUntil(mutedUntil)}（${fmtMuteRemain(mutedUntil)}）`
+            : '被禁言的成员可以查看历史，但不能发言。',
+          el(
+            'button',
+            { type: 'button', class: 'btn btn--sm', onClick: () => openBanDuration() },
+            icon('clock', { size: 14 }),
+            isMuted(mutedUntil) ? '调整' : '禁言',
+          ),
+        ),
+        row(
+          '移出群聊',
+          '对方会收到系统提示，需要重新被邀请才能回到群里；本地聊天记录不受影响。',
+          el(
+            'button',
+            { type: 'button', class: 'btn btn--danger btn--sm', onClick: () => confirmKick() },
+            icon('ban', { size: 14 }),
+            '移出',
+          ),
+        ),
+      );
+    }
+
+    const cardNow = typeof group.card === 'string' ? group.card.trim() : '';
+    const titleNow = typeof group.title === 'string' ? group.title.trim() : '';
+    return {
+      nodes,
+      async commit() {
+        // 与「群设置」同一口径：只在真的改过时才发请求，避免多点一次保存就多两条系统提示
+        if (cardInput && cardInput.value.trim() !== cardNow) {
+          await setGroupMemberCard(groupId, userId, cardInput.value.trim());
+        }
+        if (titleInput && titleInput.value.trim() !== titleNow) {
+          await setGroupMemberTitle(groupId, userId, titleInput.value.trim());
+        }
+      },
+    };
+  }
+
+  function openUserSettings() {
+    if (!profile) return;
+    let muted = pref.muted === true;
+    const noteInput = el('input', {
+      class: 'input',
+      type: 'text',
+      value: pref.note ?? '',
+      maxlength: String(NOTE_MAX),
+      placeholder: '备注名（留空清除）',
+      'aria-label': '备注名',
+    });
+
+    const muteSwitch = el('button', {
+      type: 'button',
+      class: 'switch',
+      role: 'switch',
+      'aria-checked': muted ? 'true' : 'false',
+      'aria-label': '免打扰',
+    });
+    muteSwitch.addEventListener('click', () => {
+      muted = !muted;
+      muteSwitch.setAttribute('aria-checked', muted ? 'true' : 'false');
+    });
+
+    const bodyRows = [
+      el(
+        'label',
+        { class: 'field' },
+        el('span', { class: 'field__label', text: '备注名' }),
+        noteInput,
+        el('span', {
+          class: 'user-set__hint',
+          text: `只改你这边看到的名字，不会通知对方；备注的云端副本最多保留 7 天，换设备登录会自动合并。最多 ${NOTE_MAX} 个字符。`,
+        }),
+      ),
+      el(
+        'div',
+        { class: 'user-set__row' },
+        el(
+          'div',
+          { class: 'user-set__main' },
+          el('span', { class: 'settings__row-title', text: '免打扰' }),
+          el('span', {
+            class: 'settings__row-desc',
+            text: '开启后这个人的消息不弹提醒、不增加未读、不更新标题；未读角标与静音图标由会话列表显示。',
+          }),
+        ),
+        muteSwitch,
+      ),
+    ];
+
+    let dialog = null;
+
+    /**
+     * v77：群上下文里直接把「群内昵称 / 头衔 / 禁言 / 移出」展开到这个弹窗里，
+     * 不再让用户点「进入」跳去 `?manage=1` 二级页（那条路由仍然保留，兼容旧链接）。
+     */
+    const groupInline = buildInlineGroupSettings();
+    if (groupInline) bodyRows.push(...groupInline.nodes);
+
+    if (isSelf()) {
+      bodyRows.push(
+        el(
+          'div',
+          { class: 'user-set__row' },
+          el(
+            'div',
+            { class: 'user-set__main' },
+            el('span', { class: 'settings__row-title', text: '编辑资料' }),
+            el('span', { class: 'settings__row-desc', text: '昵称、头像、邮箱与账号安全都在设置页。' }),
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--sm',
+              onClick: () => {
+                dialog?.close();
+                navigate('/settings/account');
+              },
+            },
+            icon('pencil', { size: 14 }),
+            '去设置',
+          ),
+        ),
+      );
+    }
+
+    if (canEditCard(profile, selfId()) && Number(profile.card_updated_at)) {
+      bodyRows.push(
+        el(
+          'div',
+          { class: 'user-set__row' },
+          el(
+            'div',
+            { class: 'user-set__main' },
+            el('span', { class: 'settings__row-title', text: '资料卡背景' }),
+            el('span', { class: 'settings__row-desc', text: '恢复成按账号 ID 生成的渐变背景。' }),
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--ghost btn--sm',
+              onClick: () => {
+                dialog?.close();
+                void removeCard();
+              },
+            },
+            '恢复默认',
+          ),
+        ),
+      );
+    }
+
+    dialog = openDialog({
+      title: '用户设置',
+      desc: groupInline
+        ? `对「${profile.name || userId}」生效的偏好与群内资料；备注的云端副本最多 7 天，置顶与免打扰跟随账号长期保留。`
+        : `对「${profile.name || userId}」生效的本地偏好；备注的云端副本最多 7 天，置顶与免打扰跟随账号长期保留。`,
+      body: bodyRows,
+      confirmText: '保存',
+      onSubmit: async () => {
+        const note = clampNote(noteInput.value);
+        const saved = await persistPref({ note, muted });
+        if (saved) pref = { note: saved.note, muted: saved.muted, pinned: saved.pinned };
+        // 群名片 / 头衔与备注一起保存；失败会由 openDialog 内联显示原因，不会假装成功
+        await groupInline?.commit();
+        toast('用户设置已保存', { tone: 'ok' });
+        // 群内设置改的是服务端关系数据：刷新一次资料，页面上的群名片 / 头衔 / 禁言立即同步
+        if (groupInline) void loadProfile({ quiet: true });
+      },
+    });
+  }
+
+  async function persistPref({ note, muted }) {
+    /**
+     * v87.2：这个弹窗只编辑备注 / 免打扰，**不能把置顶一起清掉**。
+     * `db.putContactPref` 会用传入对象重建整行，所以先读一次当前行保留 `pinned`；
+     * 云端 PUT 仍只发 note / muted（PATCH 语义）—— 本机没有该行时不要把 false 发上去，
+     * 否则会用「本机缺省值」覆盖别的设备设的置顶。
+     */
+    let pinned = pref.pinned === true;
+    try {
+      const current = await db.getContactPref(contactCk('user', userId));
+      if (current) pinned = current.pinned === true;
+    } catch (err) {
+      console.warn('[user] 读取当前偏好失败（沿用页面上的置顶状态）', err);
+    }
+    const row = {
+      targetKind: 'user',
+      targetId: userId,
+      note,
+      muted: muted === true,
+      pinned,
+      updatedAt: Date.now(),
+    };
+    try {
+      await db.putContactPref(row);
+    } catch (err) {
+      console.warn('[user] 写入本地备注失败', err);
+    }
+    await applyPrefToPeer(row);
+    const token = getToken();
+    if (token) {
+      try {
+        await api.putContactPref(token, 'user', userId, {
+          note: note || null,
+          muted: row.muted,
+        });
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '云端同步失败（本机已生效）' });
+      }
+    }
+    return { note: note || null, muted: row.muted, pinned: row.pinned };
+  }
+
+  /** 本地即时生效：更新会话列表里的名字 / 静音状态，不依赖云端往返 */
+  async function applyPrefToPeer(row) {
+    const peer = store.state.peers.get(userId);
+    if (!peer) return;
+    const serverName = peer.serverName || peer.name || '';
+    const next = {
+      ...peer,
+      serverName,
+      note: row.note || '',
+      muted: row.muted === true,
+      name: row.note || serverName || peer.name || userId,
+    };
+    try {
+      await db.putPeer(next);
+    } catch (err) {
+      console.warn('[user] 保存会话备注失败', err);
+    }
+    store.state.peers.set(userId, next);
+    store.emit('peers');
+  }
+
+  /* ---------------------------------- 动态 --------------------------------- */
+
+  function buildPostsSection() {
+    postsListEl = el('div', { class: 'user-posts__list' });
+    postsStateEl = el('div', { class: 'user-posts__state', role: 'status', 'aria-live': 'polite' });
+    postsMoreEl = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm user-posts__more',
+        hidden: true,
+        onClick: () => void loadPosts({ reset: false }),
+      },
+      '加载更多',
+    );
+    return el(
+      'section',
+      { class: 'settings__section user-posts' },
+      el(
+        'div',
+        { class: 'user-posts__head' },
+        el('div', { class: 'settings__label', text: '动态' }),
+        el('span', { class: 'user-posts__auto', text: '最近的动态对当前账号可见的部分' }),
+      ),
+      postsStateEl,
+      postsListEl,
+      postsMoreEl,
+    );
+  }
+
+  function emptyPostsText() {
+    if (!profile) return '暂时没有可显示的动态。';
+    if (profile.is_blocked === true) return '无法查看动态。';
+    const visibility = profile.space_visibility ?? profile.space?.visibility ?? '';
+    const canView = profile.space?.can_view;
+    if (!isSelf() && (canView === false || visibility === 'friends' || visibility === 'private')) {
+      if (visibility === 'private') return '这个人的动态仅自己可见。';
+      if (visibility === 'friends' && profile.is_friend !== true) return '这个人的动态仅好友可见。';
+    }
+    if (!isSelf() && canView === false) return '这个人的动态仅好友可见。';
+    return isSelf() ? '你还没有发布动态。' : '这个人还没有发布动态。';
+  }
+
+  async function loadPosts({ reset = false } = {}) {
+    if (!profile || postsLoading) return;
+    const seq = ++postsSeq;
+    postsLoading = true;
+    postsError = '';
+    if (reset) {
+      posts = [];
+      postsNext = null;
+      postsLoaded = false;
+    }
+    renderPosts();
+
+    try {
+      const token = getToken();
+      if (!token) throw new Error('登录已过期，请重新登录');
+      const data = await callApi('getUserPosts', token, userId, {
+        limit: POST_LIMIT,
+        ...(!reset && postsNext ? { before: postsNext } : {}),
+      });
+      if (destroyed || seq !== postsSeq) return;
+
+      const list = (Array.isArray(data?.posts) ? data.posts : []).filter((post) => post && post.id);
+      if (reset) {
+        posts = list;
+      } else {
+        const known = new Set(posts.map((post) => post.id));
+        posts = posts.concat(list.filter((post) => !known.has(post.id)));
+      }
+      if (data?.space && profile) {
+        profile.space = { ...(profile.space || {}), ...data.space };
+      }
+      postsNext =
+        data?.next_before ??
+        (list.length >= POST_LIMIT ? list[list.length - 1]?.created_at ?? null : null);
+      postsLoaded = true;
+    } catch (err) {
+      if (seq === postsSeq) postsError = humanError(err);
+    } finally {
+      postsLoading = false;
+      if (seq === postsSeq) renderPosts();
+    }
+  }
+
+  function renderPosts() {
+    if (!postsListEl || !postsStateEl || !postsMoreEl) return;
+    postsListEl.replaceChildren();
+    postsStateEl.replaceChildren();
+    postsMoreEl.hidden = true;
+    postsMoreEl.disabled = false;
+
+    if (postsError) {
+      postsStateEl.append(
+        el(
+          'div',
+          { class: 'user-posts__error' },
+          el('p', { text: postsError }),
+          el(
+            'button',
+            { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void loadPosts({ reset: true }) },
+            icon('refresh-cw', { size: 13 }),
+            '重试',
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (posts.length === 0) {
+      if (postsLoading || (!postsLoaded && !postsError)) {
+        postsStateEl.append(el('p', { class: 'user-posts__hint', text: '正在读取动态…' }));
+        return;
+      }
+      postsStateEl.append(el('p', { class: 'user-posts__hint', text: emptyPostsText() }));
+      return;
+    }
+
+    for (const post of posts) postsListEl.append(buildPost(post));
+
+    if (postsNext) {
+      postsMoreEl.hidden = false;
+      postsMoreEl.disabled = postsLoading;
+      postsMoreEl.textContent = postsLoading ? '读取中…' : '加载更多';
+    }
+  }
+
+  function postVisibilityText(visibility) {
+    return (
+      {
+        public: '公开',
+        friends: '好友可见',
+        private: '仅自己可见',
+      }[visibility] ?? '公开'
+    );
+  }
+
+  function buildPost(post) {
+    const created = Number(post.created_at) || 0;
+    const edited = Number(post.updated_at) > created && created > 0;
+    const name = profile?.name || userId;
+    const src = profile?.avatar_updated_at
+      ? avatarUrl(profileKind(profile), userId, profile.avatar_updated_at)
+      : '';
+
+    const header = el(
+      'header',
+      { class: 'user-post__head' },
+      avatar({
+        name,
+        seed: userId,
+        kind: profileKind(profile),
+        size: 'sm',
+        ...(src ? { src } : {}),
+        ...(profileKind(profile) === 'bot' ? { showBadge: profile?.badge_hidden !== true } : {}),
+      }),
+      el(
+        'div',
+        { class: 'user-post__head-main' },
+        el('span', { class: 'user-post__name', text: name }),
+        el(
+          'span',
+          { class: 'user-post__sub' },
+          el('time', {
+            class: 'user-post__time',
+            text: created ? fmtSessionTime(created) : '',
+            title: created ? fmtFull(created) : '',
+            datetime: created ? new Date(created).toISOString() : '',
+          }),
+          el('span', { class: 'user-post__vis', text: postVisibilityText(post.visibility) }),
+          edited ? el('span', { class: 'user-post__edited', text: '已编辑' }) : null,
+        ),
+      ),
+    );
+
+    const card = el('article', { class: 'user-post' }, header);
+
+    const text = String(post.body ?? '').trim();
+    if (text) card.append(el('div', { class: 'user-post__body', text }));
+
+    const media = (Array.isArray(post.media) ? post.media : []).filter((item) => item && item.id);
+    if (media.length > 0) {
+      const grid = el('div', {
+        class: 'user-post__media',
+        dataset: { count: String(Math.min(media.length, 9)) },
+      });
+      for (const item of media.slice(0, 9)) grid.append(buildPostThumb(item));
+      card.append(grid);
+    }
+
+    const likes = Number(post.like_count) || 0;
+    const comments = Number(post.comment_count) || 0;
+    card.append(
+      el(
+        'footer',
+        { class: 'user-post__foot' },
+        el('span', { class: 'user-post__stat', text: `${likes} 赞 · ${comments} 评论` }),
+      ),
+    );
+
+    return card;
+  }
+
+  function buildPostThumb(media) {
+    const img = el('img', {
+      class: 'user-post__thumb-img',
+      alt: '',
+      decoding: 'async',
+      draggable: 'false',
+    });
+    const skeleton = el('span', { class: 'sk user-post__thumb-sk', 'aria-hidden': 'true' });
+    const button = el(
+      'button',
+      {
+        type: 'button',
+        class: 'user-post__thumb',
+        dataset: { state: 'loading' },
+        'aria-label': '查看大图',
+      },
+      skeleton,
+      img,
+    );
+
+    let url = '';
+    let loading = false;
+
+    async function load() {
+      if (url || loading) return;
+      loading = true;
+      try {
+        url = await mediaObjectUrl(media.id, { peerId: 'space', kind: 'image' });
+        if (destroyed) return;
+        img.src = url;
+        button.dataset.state = 'ready';
+        skeleton.hidden = true;
+      } catch {
+        button.dataset.state = 'failed';
+        button.title = '图片已失效';
+        skeleton.hidden = true;
+      } finally {
+        loading = false;
+      }
+    }
+
+    button.__load = load;
+    observeThumb(button);
+
+    button.addEventListener('click', () => {
+      if (url) {
+        openLightbox({ url, name: '动态图片' });
+        return;
+      }
+      void load().then(() => {
+        if (url) openLightbox({ url, name: '动态图片' });
+      });
+    });
+
+    return button;
+  }
+
+  function observeThumb(node) {
+    if (typeof IntersectionObserver !== 'function') {
+      void node.__load?.();
+      return;
+    }
+    if (!thumbObserver) {
+      thumbObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            thumbObserver?.unobserve(entry.target);
+            void entry.target.__load?.();
+          }
+        },
+        { rootMargin: '320px 0px' },
+      );
+    }
+    thumbObserver.observe(node);
+  }
+
+  /* --------------------------------- 生命周期 ------------------------------- */
+
+  unsubscribers.push(
+    store.subscribe((topic) => {
+      if (topic === 'presence') renderPresence();
+      else if (topic === 'identity' && isSelf()) scheduleReload();
+    }),
+  );
+
+  if (groupId) {
+    unsubscribers.push(
+      store.subscribe((topic, detail) => {
+        if (topic === 'group' && detail?.groupId === groupId) scheduleReload();
+      }),
+    );
+  }
+
+  if (!userId) {
+    inner.append(
+      el(
+        'div',
+        { class: 'user-page__error' },
+        icon('user', { size: 24 }),
+        el('h1', { text: '缺少用户 ID' }),
+        el('p', { text: '这个链接不完整，返回会话列表重新打开。' }),
+        el('button', { type: 'button', class: 'btn', onClick: () => navigate('/chat') }, '返回会话列表'),
+      ),
+    );
+    return { element: root, destroy() {} };
+  }
+
+  void loadProfile();
+
+  return {
+    element: root,
+    destroy() {
+      destroyed = true;
+      for (const off of unsubscribers) off();
+      thumbObserver?.disconnect();
+      thumbObserver = null;
+      window.clearTimeout(reloadTimer);
+      if (lastCardUrl) URL.revokeObjectURL(lastCardUrl);
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      objectUrls.clear();
+    },
+  };
+}

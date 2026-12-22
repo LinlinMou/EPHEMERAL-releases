@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知栏小图标：必须单色剪影（系统只取 alpha） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,7h16v2.5h-16z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,10.75h16v2.5h-16z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,14.5h16v2.5h-16z" />
+</vector>

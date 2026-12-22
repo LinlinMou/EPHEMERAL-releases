@@ -1,0 +1,703 @@
+/**
+ * 站点 SPA 的客户端路由。
+ *
+ * 路由表（与 src/http/pages.ts 的 SITE_ROUTES 一一对应）：
+ *   /                     → home（视图正文预渲染在 site.html 里）
+ *   /download             → download
+ *   /docs、/docs/:slug    → docs（role=user，slug 可多级：/docs/a/b）
+ *   /admin/docs(:slug)    → docs（role=admin）
+ *   其它                  → 按 home 处理（兜底，不抛错）
+ *
+ * 设计要点：
+ *   1) **首页预渲染节点会被「摘下来保存」**：切到其它视图时从 DOM 移除但保留引用，
+ *      回首页时原样放回。这样首页的 SEO / 无 JS 可读性不受影响，回退也不会重建
+ *      一遍 DOM（滚动位置、浏览器缓存都更友好）。
+ *   2) **只拦截站点路由**：`/chat`、`/auth`、`/admin`、`/bugs` 等属于聊天 SPA，
+ *      必须整页跳转（否则会拿到站点 SPA 的壳子，聊天栈根本没加载）。
+ *   3) 切换用 `document.startViewTransition`；不支持 / reduced-motion / 带锚点时
+ *      退化为 CSS class 动画（motion.css 的 .site-main--enter）。
+ *   4) 滚动：离开前把 scrollY 写进当前 history entry，前进/后退时恢复；
+ *      新 push 的页面回顶部；带 #hash 的地址优先跳到锚点。
+ *   5) `document.title` / `meta description` / `meta robots` 按路由更新；
+ *      admin 文档额外 noindex。视图（如文档正文）加载完可以覆盖 title，router
+ *      不会在 mount 之后再次改写。
+ */
+
+import { mount as mountHome } from './views/home.js';
+
+const HOME_TITLE = '栖鸟 · Ephemeral —— 原生 OneBot 11 接入的即时通讯';
+const HOME_DESCRIPTION =
+  '栖鸟 Ephemeral —— 原生 OneBot 11 接入的即时通讯。反向 / 正向 WebSocket 共用端点，消息段、动作、事件与 retcode 对齐规范；聊天记录长期只在本机，服务端只保留最多 7 天的加密中转副本（离线补收 / 补发 / 消息漫游），到期即不可访问。支持群聊、语音、图片、文件、Markdown 公式与 Bot 好友。';
+
+const ROUTE_META = {
+  home: {
+    title: HOME_TITLE,
+    description: HOME_DESCRIPTION,
+    robots: 'index, follow',
+  },
+  download: {
+    title: '下载客户端 · 栖鸟 Ephemeral',
+    description: '按当前设备下载栖鸟客户端与栖鸟桥，查看对应平台、文件大小与 SHA-256。',
+    robots: 'index, follow',
+  },
+  'download-client': {
+    title: '栖鸟客户端 · 全平台下载',
+    description: '查看栖鸟客户端全部已配置平台、文件大小与 SHA-256。',
+    robots: 'index, follow',
+  },
+  'download-bridge': {
+    title: '栖鸟桥 · 全平台下载',
+    description: '查看 OneBot 栖鸟桥全部已配置平台、文件大小与 SHA-256。',
+    robots: 'index, follow',
+  },
+  'api-docs': {
+    title: 'API 文档 · 栖鸟 Ephemeral',
+    description:
+      '栖鸟 Ephemeral API 与协议参考文档：HTTP REST API、实时统计 SSE、人类 IM WebSocket、OneBot 11 协议（74 个动作 / 25 种消息段 / 5 类事件）与桥客户端配对协议。',
+    robots: 'index, follow',
+  },
+  docs: {
+    title: '使用文档 · 栖鸟 Ephemeral',
+    description:
+      '栖鸟 Ephemeral 使用文档：快速开始、注册登录、聊天与群聊、Bot 与 OneBot 桥接、备份与隐私、常见问题。',
+    robots: 'index, follow',
+  },
+  'admin-docs': {
+    title: '管理员文档 · 栖鸟 Ephemeral',
+    description: '栖鸟 Ephemeral 管理员文档：平台治理、用户与封禁、平台配置、审计与运维。',
+    // 管理员文档不该被搜索引擎收录（正文本来还要 JWT）
+    robots: 'noindex, nofollow',
+  },
+};
+
+/**
+ * 首页视图**静态 import**，其余视图按任务契约用字面量动态 import。
+ *
+ * 为什么首页不等动态加载：首页的实时统计（stats.js）要在首屏尽快建立 SSE，
+ * 而且首屏增强（渐入/统计）本来就不该排在路由的异步分叉后面；静态 import 让
+ * 整个首页增强模块随 main.js 一起进入模块图，首屏 render 时无需等待网络。
+ */
+const HOME_VIEW = { mount: mountHome };
+
+const VIEW_LOADERS = {
+  download: () => import('./views/download.js'),
+  docs: () => import('./views/docs.js'),
+  'api-docs': () => import('./views/api-docs.js'),
+};
+
+const viewCache = new Map([['home', HOME_VIEW]]);
+
+/** 视图模块的动态 import 结果做个小缓存；失败不缓存，下次导航还能重试 */
+async function loadView(view) {
+  const cached = viewCache.get(view);
+  if (cached) return cached;
+  const loader = VIEW_LOADERS[view];
+  if (!loader) throw new Error(`unknown view: ${view}`);
+  const module = await loader();
+  if (!module || typeof module.mount !== 'function') {
+    throw new Error(`view ${view} 没有导出 mount()`);
+  }
+  viewCache.set(view, module);
+  return module;
+}
+
+/* --------------------------------- 路由表 -------------------------------- */
+
+function normalizePath(pathname) {
+  let path = pathname || '/';
+  if (path.length > 1) path = path.replace(/\/+$/, '');
+  return path;
+}
+
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function slugFrom(path, base) {
+  const rest = path.slice(base.length).replace(/^\/+/, '');
+  if (!rest) return '';
+  return rest.split('/').map(decodeSegment).join('/');
+}
+
+/**
+ * 把 pathname 匹配到路由。
+ * @param {string} pathname
+ * @returns {{name: string, view: string, role: 'user'|'admin', params: {slug?: string}}}
+ */
+export function matchRoute(pathname) {
+  const path = normalizePath(pathname);
+  if (path === '/download/client' || path === '/download/bridge') {
+    const product = path.endsWith('/client') ? 'client' : 'bridge';
+    return { name: `download-${product}`, view: 'download', role: 'user', params: { product } };
+  }
+  if (path === '/download') {
+    return { name: 'download', view: 'download', role: 'user', params: { product: 'recommend' } };
+  }
+  // /admin/docs 必须先于 /docs 判断（虽然两者前缀不同，但顺序保持与 site-boot.js 一致）
+  if (path === '/admin/docs' || path.startsWith('/admin/docs/')) {
+    return {
+      name: 'admin-docs',
+      view: 'docs',
+      role: 'admin',
+      params: { slug: slugFrom(path, '/admin/docs') },
+    };
+  }
+  if (path === '/docs/api') {
+    return { name: 'api-docs', view: 'api-docs', role: 'user', params: {} };
+  }
+  if (path === '/docs' || path.startsWith('/docs/')) {
+    return {
+      name: 'docs',
+      view: 'docs',
+      role: 'user',
+      params: { slug: slugFrom(path, '/docs') },
+    };
+  }
+  // 未知路径按 home 处理（站点只服务这四条路径；软跳转已经先过 isSitePath）
+  return { name: 'home', view: 'home', role: 'user', params: {} };
+}
+
+/** 这个 pathname 是否属于站点 SPA（用于决定「软跳转」还是「整页跳转」） */
+export function isSitePath(pathname) {
+  const path = normalizePath(pathname);
+  if (path === '/' || path === '/download' || path.startsWith('/download/')) return true;
+  if (path === '/docs' || path.startsWith('/docs/')) return true;
+  if (path === '/admin/docs' || path.startsWith('/admin/docs/')) return true;
+  return false;
+}
+
+/* --------------------------------- 运行时 -------------------------------- */
+
+let mainEl = null;
+let homeNode = null;
+let current = null;
+let navToken = 0;
+let started = false;
+
+function ensureHomeNode() {
+  // 注意：切到其它视图后首页节点是**从 DOM 摘下来但保留引用**的，
+  // 所以这里不能用 document.contains 判断，缓存命中就直接复用。
+  if (homeNode) return homeNode;
+  homeNode = document.querySelector('[data-site-main] [data-view="home"]');
+  return homeNode;
+}
+
+function detachCurrent() {
+  if (!current) return;
+  if (typeof current.cleanup === 'function') {
+    try {
+      current.cleanup();
+    } catch {
+      /* 视图 cleanup 失败不能阻塞路由 */
+    }
+  }
+  if (current.view === 'home') {
+    // 首页节点保留引用，只从 DOM 摘下来
+    if (homeNode && homeNode.parentNode) homeNode.parentNode.removeChild(homeNode);
+  } else if (current.node && current.node.parentNode) {
+    current.node.parentNode.removeChild(current.node);
+  }
+  current = null;
+}
+
+function parseQuery(search) {
+  const params = new URLSearchParams(search);
+  const query = {};
+  for (const [key, value] of params) {
+    // 同名参数保留最后一条：站点路由没有多值参数，这样最不容易让视图拿到数组
+    query[key] = value;
+  }
+  return query;
+}
+
+/** 创建视图挂载上下文（契约固定：path/params/query/role/navigate） */
+function createContext(route, url) {
+  return {
+    path: `${url.pathname}${url.search}${url.hash}`,
+    params: route.params,
+    query: parseQuery(url.search),
+    role: route.role === 'admin' ? 'admin' : 'user',
+    navigate: (path, options) => navigate(path, options),
+  };
+}
+
+/** 视图模块缺失 / 抛错时的兜底内容：不白屏、不要求刷新整个应用 */
+function renderViewError(node, route) {
+  node.replaceChildren();
+  const box = document.createElement('div');
+  box.className = 's-state';
+  const title = document.createElement('h1');
+  title.textContent = '页面加载失败';
+  const desc = document.createElement('p');
+  desc.textContent = '这个页面的脚本没有成功加载。请检查网络后重试；如果一直失败，可以刷新整页。';
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'btn btn--primary';
+  retry.textContent = '重试';
+  retry.addEventListener('click', () => {
+    viewCache.delete(route.view);
+    void renderRoute(new URL(window.location.href), { animate: false, scroll: 0 });
+  });
+  box.append(title, desc, retry);
+  node.append(box);
+}
+
+function mountView(route, url, module) {
+  detachCurrent();
+
+  let node;
+  if (route.view === 'home') {
+    const home = ensureHomeNode();
+    if (!home) {
+      // 理论不会发生（壳子里一定预渲染了首页）；真丢了就建一个空节点避免崩
+      node = document.createElement('div');
+      node.className = 'view';
+      node.dataset.view = 'home';
+      mainEl.append(node);
+    } else {
+      node = home;
+      mainEl.append(home);
+    }
+  } else {
+    node = document.createElement('div');
+    node.className = 'view';
+    node.dataset.view = route.view;
+    mainEl.append(node);
+  }
+
+  const ctx = createContext(route, url);
+  let cleanup = null;
+  try {
+    const result = module.mount(node, ctx);
+    if (typeof result === 'function') {
+      cleanup = result;
+    } else if (result && typeof result.then === 'function') {
+      // 视图如果返回 Promise<cleanup>（不强制，但兼容一下），等它 resolve 再存
+      const viewToken = navToken;
+      result
+        .then((fn) => {
+          if (typeof fn !== 'function') return;
+          if (viewToken === navToken && current && current.node === node) current.cleanup = fn;
+          else fn();
+        })
+        .catch(() => {
+          /* 视图自己的异步初始化失败：它应该在视图内呈现错误状态 */
+        });
+    }
+  } catch (error) {
+    console.warn('[site] 视图挂载失败', route.name, error);
+    renderViewError(node, route);
+    cleanup = null;
+  }
+
+  current = {
+    name: route.name,
+    view: route.view,
+    pathname: url.pathname,
+    search: url.search,
+    node,
+    cleanup,
+  };
+}
+
+function syncRouteAttr(routeName) {
+  document.documentElement.setAttribute('data-site-route', routeName);
+}
+
+function syncNav(routeName) {
+  for (const link of document.querySelectorAll('[data-nav-link]')) {
+    const target = link.getAttribute('data-nav-link');
+    if (target && target === routeName) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+}
+
+function syncMeta(routeName) {
+  const meta = ROUTE_META[routeName] ?? ROUTE_META.home;
+  document.title = meta.title;
+  const description = document.querySelector('meta[name="description"]');
+  if (description) description.setAttribute('content', meta.description);
+  const robots = document.querySelector('meta[name="robots"]');
+  if (robots) robots.setAttribute('content', meta.robots);
+}
+
+/**
+ * 路由切换时的「落位滚动」。
+ *
+ * 为什么不能直接 window.scrollTo(0, top)：样式里有 `scroll-behavior: smooth`
+ * （首页锚点需要它），它同样会让**程序化**的 scrollTo 变成动画 —— 路由切页时
+ * 用户会看到新页面从旧位置缓缓滑到顶部，验收脚本读到的也是动画中间值。
+ * 这里临时把 html 的 scroll-behavior 关掉，落位后立刻还原。
+ */
+function setScrollTop(top) {
+  const value = Math.max(0, Math.round(Number(top) || 0));
+  const root = document.documentElement;
+  const previous = root.style.scrollBehavior;
+  root.style.scrollBehavior = 'auto';
+  try {
+    // `behavior: 'instant'` 直接禁用动画（Chrome/Edge/Firefox 支持），
+    // 比依赖「临时改 CSS 后立刻调用」更稳：样式重算不一定发生在 scrollTo 之前。
+    window.scrollTo({ top: value, left: 0, behavior: 'instant' });
+  } catch {
+    window.scrollTo(0, value);
+  } finally {
+    root.style.scrollBehavior = previous;
+  }
+}
+
+function scrollToHash(hash) {
+  let id = '';
+  try {
+    id = decodeURIComponent(String(hash).replace(/^#/, ''));
+  } catch {
+    id = String(hash).replace(/^#/, '');
+  }
+  if (!id) {
+    setScrollTop(0);
+    return;
+  }
+  const target = document.getElementById(id);
+  if (target) {
+    // API 端点深链：初次进入与后续 hashchange 都必须展开 details 并触发懒加载正文。
+    if (target instanceof HTMLDetailsElement) target.open = true;
+    const behavior = document.hidden || wantsReducedMotion() ? 'instant' : 'smooth';
+    try {
+      target.scrollIntoView({ block: 'start', behavior });
+    } catch {
+      target.scrollIntoView({ block: 'start' });
+    }
+  } else {
+    setScrollTop(0);
+  }
+}
+
+function wantsReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+/** 降级动画：给 main 加一个 class，motion.css 里 220ms 淡入 + 轻微上移 */
+function animateFallback() {
+  if (!mainEl || wantsReducedMotion()) return;
+  mainEl.classList.remove('site-main--enter');
+  // 强制读一次布局，保证连续两次切换也能重启动画
+  void mainEl.offsetWidth;
+  mainEl.classList.add('site-main--enter');
+  window.setTimeout(() => mainEl.classList.remove('site-main--enter'), 320);
+}
+
+/**
+ * 渲染一个 URL。
+ * @param {URL} url
+ * @param {{animate?: boolean, scroll?: number}} [options]
+ */
+async function renderRoute(url, options = {}) {
+  const token = ++navToken;
+  const route = matchRoute(url.pathname);
+  const animate = options.animate === true;
+  const scrollTop = Number.isFinite(options.scroll) ? options.scroll : 0;
+
+  let module;
+  try {
+    module = await loadView(route.view);
+  } catch (error) {
+    console.warn('[site] 视图模块加载失败', route.view, error);
+    if (token !== navToken) return;
+    // 模块加载失败：仍然切到对应容器，展示可重试的错误状态
+    syncRouteAttr(route.name);
+    syncMeta(route.name);
+    syncNav(route.name);
+    // 先摘掉旧视图，再把新容器挂上（否则「home → home」的兜底会把刚挂上的
+    // 首页节点又摘下去，页面直接空白）
+    detachCurrent();
+    let node;
+    if (route.view === 'home') {
+      node = ensureHomeNode();
+      if (node) mainEl.append(node);
+    }
+    if (!node) {
+      node = document.createElement('div');
+      node.className = 'view';
+      node.dataset.view = route.view;
+      mainEl.append(node);
+    }
+    current = { name: route.name, view: route.view, node, cleanup: null };
+    renderViewError(node, route);
+    return;
+  }
+  if (token !== navToken) return;
+
+  const run = () => {
+    if (token !== navToken) return;
+    syncRouteAttr(route.name);
+    syncMeta(route.name);
+    syncNav(route.name);
+    mountView(route, url, module);
+    // push 型换页后旧视图焦点会随 DOM 消失；落到唯一 main，且不抢滚动位置。
+    if (animate && !url.hash) {
+      try {
+        mainEl.focus({ preventScroll: true });
+      } catch {
+        mainEl.focus();
+      }
+    }
+    if (url.hash) {
+      // 视图可能还要异步渲染正文；先试一次，再在下一帧补一次（文档视图自己也会处理）
+      window.requestAnimationFrame(() => {
+        scrollToHash(url.hash);
+        window.requestAnimationFrame(() => scrollToHash(url.hash));
+      });
+    } else {
+      setScrollTop(scrollTop);
+    }
+  };
+
+  // 带锚点的跳转不做整页 View Transition（圆形/交叉淡入会和锚点滚动打架）
+  if (
+    animate &&
+    !url.hash &&
+    document.startViewTransition &&
+    !document.hidden &&
+    !wantsReducedMotion()
+  ) {
+    try {
+      const transition = document.startViewTransition(run);
+      /**
+       * `ready` / `updateCallbackDone` 在「过渡被浏览器中断」（例如页面切到后台、
+       * Document hidden、连续两次导航）时都会 reject。不主动 catch 的话浏览器会
+       * 把它们当成未处理的 Promise rejection（Runtime.exceptionThrown），
+       * 验收脚本的「全程无未捕获异常」就会红 —— 而用户其实什么也没感觉到。
+       */
+      transition.ready.catch(() => {});
+      transition.updateCallbackDone.catch(() => {});
+      await transition.finished.catch(() => {
+        /* 过渡被中断不影响已完成的 DOM 切换 */
+      });
+      /**
+       * View Transition 会把「旧页面的滚动位置」当作快照的一部分，回调里设置的
+       * scrollTo 有可能在过渡结束时被浏览器恢复成旧值。等 finished 后再落一次
+       * 滚动位置，才是用户真正看到的结果（配合 scrollRestoration='manual'）。
+       */
+      if (!url.hash) setScrollTop(scrollTop);
+      return;
+    } catch {
+      // 某些环境（旧版/受限无头浏览器）拒绝 View Transition：直接同步渲染
+    }
+  }
+  run();
+  if (animate && !url.hash) animateFallback();
+}
+
+/* --------------------------------- 导航 API ------------------------------- */
+
+function saveScroll() {
+  try {
+    window.history.replaceState(
+      { ...(window.history.state ?? {}), siteScroll: window.scrollY },
+      '',
+      window.location.href,
+    );
+  } catch {
+    /* history 不可写（file:// 等）：滚动恢复失效但不影响导航 */
+  }
+}
+
+/**
+ * 站点内导航。
+ *
+ * @param {string} path 站内路径（可带 query / hash）；非站点路径会整页跳转
+ * @param {{replace?: boolean, remount?: boolean}} [options]
+ *   replace=true 用 replaceState（平台筛选这类只改 query 的场景）；
+ *   remount=false 只更新地址栏不重挂视图（视图自己完成局部更新）。
+ */
+export function navigate(path, options = {}) {
+  let url;
+  try {
+    url = new URL(String(path), window.location.href);
+  } catch {
+    return;
+  }
+  if (url.origin !== window.location.origin) {
+    window.location.href = url.href;
+    return;
+  }
+  // 聊天 SPA / 普通静态文件：交给浏览器整页加载
+  if (!isSitePath(url.pathname)) {
+    window.location.href = url.href;
+    return;
+  }
+
+  const sameDocument =
+    url.pathname === window.location.pathname && url.search === window.location.search;
+
+  if (sameDocument && url.hash) {
+    // 纯锚点：只补一条 history，然后原生滚动（不再重挂首页 / 重播渐入）
+    saveScroll();
+    try {
+      window.history.pushState(
+        { ...(window.history.state ?? {}), siteScroll: window.scrollY },
+        '',
+        url.href,
+      );
+    } catch {
+      window.location.href = url.href;
+      return;
+    }
+    if (options.remount === false) return;
+    scrollToHash(url.hash);
+    return;
+  }
+
+  if (options.replace) {
+    saveScroll();
+    try {
+      window.history.replaceState(
+        { ...(window.history.state ?? {}), siteScroll: window.scrollY },
+        '',
+        url.href,
+      );
+    } catch {
+      /* ignore */
+    }
+    if (options.remount === false) {
+      if (current) {
+        current.pathname = url.pathname;
+        current.search = url.search;
+      }
+      return;
+    }
+    void renderRoute(url, { animate: false, scroll: window.scrollY });
+    return;
+  }
+
+  saveScroll();
+  try {
+    window.history.pushState({ siteScroll: 0 }, '', url.href);
+  } catch {
+    window.location.href = url.href;
+    return;
+  }
+  void renderRoute(url, { animate: true, scroll: 0 });
+}
+
+/* -------------------------------- 事件绑定 -------------------------------- */
+
+function onDocumentClick(event) {
+  if (event.defaultPrevented) return;
+  if (event.button !== 0) return;
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const anchor = target.closest('a[href]');
+  if (!anchor) return;
+  if (anchor.target && anchor.target !== '_self') return;
+  if (anchor.hasAttribute('download')) return;
+
+  const href = anchor.getAttribute('href');
+  if (!href) return;
+  if (/^(mailto:|tel:|javascript:)/i.test(href)) return;
+
+  let url;
+  try {
+    url = new URL(anchor.href, window.location.href);
+  } catch {
+    return;
+  }
+  if (url.origin !== window.location.origin) return;
+  if (!isSitePath(url.pathname)) return;
+
+  // 同一页面的纯锚点：交给浏览器原生滚动（首页 #features / #faq 保持顺滑）
+  if (
+    url.pathname === window.location.pathname &&
+    url.search === window.location.search &&
+    url.hash
+  ) {
+    return;
+  }
+
+  event.preventDefault();
+  navigate(`${url.pathname}${url.search}${url.hash}`);
+}
+
+function onHashChange() {
+  // 普通标题由原生锚点/popstate 处理；折叠端点需要额外 open，才能生成懒加载正文。
+  const raw = window.location.hash.slice(1);
+  if (!raw) return;
+  let id = raw;
+  try {
+    id = decodeURIComponent(raw);
+  } catch {
+    /* 按原样查找 */
+  }
+  const target = document.getElementById(id);
+  if (target instanceof HTMLDetailsElement) {
+    target.open = true;
+    scrollToHash(window.location.hash);
+  }
+}
+
+function onPopState(event) {
+  const url = new URL(window.location.href);
+  const state = event.state ?? {};
+  const scroll = Number.isFinite(state.siteScroll) ? state.siteScroll : 0;
+  // 同一文档内的纯 #hash 跳转（如 /download?platform=android#bridge-downloads 或 /docs/api#...）
+  // 浏览器会先滚动并触发 popstate；此时不应卸载重建整个视图（会打断锚点滚动并重置异步状态）。
+  if (current && current.pathname === url.pathname && current.search === url.search) {
+    if (url.hash) scrollToHash(url.hash);
+    else setScrollTop(scroll);
+    return;
+  }
+  void renderRoute(url, { animate: false, scroll });
+}
+
+/**
+ * 启动路由：挂载当前地址对应视图，并接管站内链接与前进/后退。
+ * 只允许调用一次。
+ */
+export async function startRouter() {
+  if (started) return;
+  started = true;
+  mainEl = document.querySelector('[data-site-main]');
+  if (!mainEl) {
+    console.warn('[site] 缺少 [data-site-main]，站点路由未启动');
+    return;
+  }
+  ensureHomeNode();
+
+  const initialUrl = new URL(window.location.href);
+  /**
+   * 深链接（/download、/docs…）直接进入时，首页预渲染节点仍然在壳子里
+   * （这是为了首屏/SEO 的代价）。CSS 已经按 data-site-route 把它藏掉了，
+   * 但没必要让一份隐藏的首页长期留在 DOM 里：这里先把它摘下来**保留引用**，
+   * 这样回到首页时还能原样放回，当前视图的 DOM 也干净。
+   */
+  if (matchRoute(initialUrl.pathname).view !== 'home' && homeNode && homeNode.parentNode) {
+    homeNode.parentNode.removeChild(homeNode);
+  }
+
+  /**
+   * 关闭浏览器默认的滚动恢复：站内软导航自己做「离开前存 scrollY → 前进/后退恢复」，
+   * 两套机制同时生效会互相覆盖（例如从首页滚到一半点去下载页，浏览器又把
+   * 旧位置恢复到新页面上）。
+   */
+  if ('scrollRestoration' in window.history) {
+    try {
+      window.history.scrollRestoration = 'manual';
+    } catch {
+      /* 某些受限环境不允许写：退化为浏览器默认行为 */
+    }
+  }
+
+  document.addEventListener('click', onDocumentClick);
+  window.addEventListener('popstate', onPopState);
+  window.addEventListener('hashchange', onHashChange);
+
+  await renderRoute(initialUrl, { animate: false, scroll: initialUrl.hash ? 0 : window.scrollY });
+
+  // 诊断/回归脚本用：路由首屏已渲染完毕
+  document.documentElement.dataset.siteReady = 'true';
+}

@@ -1,0 +1,209 @@
+/**
+ * 统一错误页脚本（public/error.html）。
+ *
+ * 这一页是**独立静态文档**：不加载聊天 SPA（main.js / store / IndexedDB），
+ * 只做三件事：
+ *   1) 从 `?code=&title=&desc=&path=` 读出要展示的状态，缺省按 404 处理；
+ *   2) 按状态码给一组合理的出口（首页 / 聊天 / 登录 / 返回上一页）；
+ *   3) 接好深/浅色切换（与主站共用 `ephemeral.theme.v1`，站点外壳 s site-theme-boot.js 已先设好首帧主题）。
+ *
+ * 为什么不复用 theme.js：那会把 config.js / store.js / dom.js 拉进这一页，
+ * 而错误页只需要「读一个 key、写一个 key、切一下属性」。
+ */
+
+const THEME_KEY = 'ephemeral.theme.v1';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+/**
+ * 图标用「描述数组」而不是裸 path 字符串：太阳需要 `<circle>` + 8 条射线，
+ * 只拼 path 会变成一圈虚线（看起来像加载中的 spinner），与主站的 sun 图标不一致。
+ */
+const ICON_MOON = [{ tag: 'path', d: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z' }];
+const ICON_SUN = [
+  { tag: 'circle', attrs: { cx: '12', cy: '12', r: '4' } },
+  { tag: 'path', d: 'M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41' },
+];
+
+/** 状态码 -> 默认文案与主出口 */
+const PRESETS = {
+  400: {
+    title: '这个请求看不懂',
+    desc: '提交的内容格式不对，可能是链接被截断或参数被改过。',
+    primary: { label: '回到首页', href: '/' },
+    secondary: { label: '进入聊天', href: '/chat' },
+  },
+  401: {
+    title: '需要先登录',
+    desc: '这个页面的内容与账号绑定，登录后才能继续。',
+    primary: { label: '去登录', href: '/auth' },
+    secondary: { label: '回到首页', href: '/' },
+  },
+  403: {
+    title: '你没有权限看这里',
+    desc: '这个地址需要更高的权限，或者这个内容不对你开放。',
+    primary: { label: '回到聊天', href: '/chat' },
+    secondary: { label: '回到首页', href: '/' },
+  },
+  404: {
+    title: '这里什么也没有',
+    desc: '这个地址不存在，可能是链接写错了，或者内容已经被删除。',
+    primary: { label: '回到首页', href: '/' },
+    secondary: { label: '进入聊天', href: '/chat' },
+  },
+  413: {
+    title: '内容太大了',
+    desc: '上传或提交的内容超过了服务端允许的上限，请压缩后重试。',
+    primary: { label: '回到聊天', href: '/chat' },
+    secondary: { label: '回到首页', href: '/' },
+  },
+  429: {
+    title: '操作太频繁了',
+    desc: '短时间内请求次数过多，稍等一会儿再试。',
+    primary: { label: '回到首页', href: '/' },
+    secondary: { label: '进入聊天', href: '/chat' },
+  },
+  500: {
+    title: '服务端出了点问题',
+    desc: '这次请求没能处理完成。可以稍后刷新重试；如果一直这样，请联系站点维护者。',
+    primary: { label: '回到首页', href: '/' },
+    secondary: { label: '进入聊天', href: '/chat' },
+  },
+  503: {
+    title: '服务暂时不可用',
+    desc: '服务正在重启或维护中，请稍后再试。',
+    primary: { label: '重新加载', href: '' },
+    secondary: { label: '回到首页', href: '/' },
+  },
+};
+
+function svgIcon(parts) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const part of parts) {
+    if (part.tag === 'circle') {
+      const circle = document.createElementNS(SVG_NS, 'circle');
+      for (const [key, value] of Object.entries(part.attrs ?? {})) circle.setAttribute(key, value);
+      svg.append(circle);
+      continue;
+    }
+    // 一条 d 里可能有多段子路径（M...M...）：拆开逐段落 <path>，避免浏览器把
+    // 相对坐标连成一条线（视觉上会变成乱连的折线）。
+    for (const segment of String(part.d ?? '').split('M').filter(Boolean)) {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', `M${segment}`);
+      svg.append(path);
+    }
+  }
+  return svg;
+}
+
+function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+}
+
+function applyTheme(next) {
+  const safe = next === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', safe);
+  document.documentElement.setAttribute('data-theme-src', 'manual');
+  try {
+    window.localStorage.setItem(THEME_KEY, safe);
+  } catch {
+    /* 隐私模式写不进：只影响下次打开 */
+  }
+  syncThemeButton();
+}
+
+function syncThemeButton() {
+  const btn = document.querySelector('[data-theme-toggle]');
+  if (!btn) return;
+  const dark = currentTheme() === 'dark';
+  btn.replaceChildren(svgIcon(dark ? ICON_SUN : ICON_MOON));
+  btn.title = dark ? '切换到浅色' : '切换到深色';
+  btn.setAttribute('aria-label', btn.title);
+}
+
+function boot() {
+  const root = document.getElementById('err-root');
+  const params = new URLSearchParams(window.location.search);
+
+  /**
+   * 状态来源优先级：
+   *   1) 服务端注入的 `data-code`（静态 HTML 里的占位符被替换；正常路径）；
+   *   2) `?code=`（直接打开 /error.html 调试时用）；
+   *   3) 404。
+   * data-* 里的占位符没被替换（说明是直接访问 error.html）时按无效值丢弃。
+   */
+  const dataCode = Number(root?.dataset.code);
+  const rawCode = Number.isFinite(dataCode) && dataCode >= 400 && dataCode <= 599
+    ? dataCode
+    : Number(params.get('code'));
+  const code = Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599 ? rawCode : 404;
+  const preset = PRESETS[code] ?? PRESETS[500];
+
+  const rawDesc = root?.dataset.desc || params.get('desc') || '';
+  const titleText = (params.get('title') || preset.title || '').slice(0, 120);
+  /**
+   * 描述优先用**预设文案**：服务端透传的是简短机读文本（"not found" / "internal error" /
+   * "group not found"），直接展示既不友好也没信息量。预设文案写给用户看，
+   * 服务端文本只在预设缺失时兜底。
+   */
+  const descText = (preset.desc || rawDesc || '').slice(0, 400);
+
+  const codeEl = document.getElementById('err-code');
+  const titleEl = document.getElementById('err-title');
+  const descEl = document.getElementById('err-desc');
+  const pathEl = document.getElementById('err-path');
+  const primaryEl = document.getElementById('err-primary');
+  const secondaryEl = document.getElementById('err-secondary');
+
+  if (codeEl) codeEl.textContent = String(code);
+  if (titleEl) titleEl.textContent = titleText;
+  if (descEl) descEl.textContent = descText;
+
+  // 出错路径只回显「本站路径」，绝不回显完整 URL（可能带 token 之类的查询串）
+  const rawPath = root?.dataset.path || params.get('path') || '';
+  if (pathEl && rawPath) {
+    const safePath = rawPath.startsWith('/') ? rawPath.split('?')[0].slice(0, 200) : '';
+    if (safePath) {
+      pathEl.textContent = safePath;
+      pathEl.hidden = false;
+    }
+  }
+
+  if (primaryEl) {
+    primaryEl.textContent = preset.primary.label;
+    if (preset.primary.href) {
+      primaryEl.setAttribute('href', preset.primary.href);
+    } else {
+      primaryEl.removeAttribute('href');
+      primaryEl.addEventListener('click', (event) => {
+        event.preventDefault();
+        window.location.reload();
+      });
+    }
+  }
+  if (secondaryEl) {
+    secondaryEl.textContent = preset.secondary.label;
+    secondaryEl.setAttribute('href', preset.secondary.href);
+  }
+
+  const themeBtn = document.querySelector('[data-theme-toggle]');
+  if (themeBtn) {
+    syncThemeButton();
+    themeBtn.addEventListener('click', () => {
+      applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+    });
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', boot, { once: true });
+} else {
+  boot();
+}

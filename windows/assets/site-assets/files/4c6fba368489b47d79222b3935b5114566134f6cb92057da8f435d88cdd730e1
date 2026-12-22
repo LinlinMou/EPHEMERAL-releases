@@ -1,0 +1,166 @@
+/**
+ * 主题切换：深色 / 浅色 / 跟随系统。
+ *
+ * 切换动画用 View Transitions API 做「从点击位置扩散的圆形揭示」；
+ * 不支持的浏览器退化为 380ms 的颜色过渡（CSS 里 data-theme-fallback）。
+ * 两种路径都遵守 prefers-reduced-motion。
+ */
+
+import { STORAGE_KEYS } from './config.js';
+import { prefersReducedMotion } from './dom.js';
+import { store } from './store.js';
+
+let mediaQuery = null;
+
+export function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+}
+
+export function systemTheme() {
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+    ? 'light'
+    : 'dark';
+}
+
+export function storedChoice() {
+  try {
+    const value = window.localStorage.getItem(STORAGE_KEYS.theme);
+    if (value === 'light' || value === 'dark' || value === 'system') return value;
+  } catch {
+    /* ignore */
+  }
+  return 'system';
+}
+
+export function resolveTheme(choice) {
+  return choice === 'system' ? systemTheme() : choice;
+}
+
+function persist(choice) {
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.theme, choice);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 同步写入 DOM + store（不带动画，供主题切换的过渡回调调用） */
+export function applyTheme(theme, choice = storedChoice()) {
+  const root = document.documentElement;
+  root.setAttribute('data-theme', theme);
+  root.setAttribute('data-theme-src', choice === 'system' ? 'system' : 'manual');
+  store.state.theme = theme;
+  store.emit('theme', { theme, choice });
+}
+
+function withCircularReveal(next, origin) {
+  const reduce = prefersReducedMotion();
+  if (!document.startViewTransition || reduce) {
+    applyTheme(next);
+    if (!reduce) {
+      const root = document.documentElement;
+      root.setAttribute('data-theme-fallback', 'true');
+      window.setTimeout(() => root.removeAttribute('data-theme-fallback'), 420);
+    }
+    return;
+  }
+
+  const x = origin?.x ?? window.innerWidth / 2;
+  const y = origin?.y ?? window.innerHeight / 2;
+  const radius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y),
+  );
+
+  const transition = document.startViewTransition(() => applyTheme(next));
+  transition.finished.catch(() => {
+    /* 过渡被浏览器中断时不再补救：applyTheme 已在更新回调里执行 */
+  });
+  transition.ready
+    .then(() => {
+      document.documentElement.animate(
+        {
+          clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`],
+        },
+        {
+          duration: 520,
+          easing: 'cubic-bezier(.22,1,.36,1)',
+          pseudoElement: '::view-transition-new(root)',
+        },
+      );
+    })
+    .catch(() => {
+      /* 过渡失败不影响主题本身 */
+    });
+}
+
+/**
+ * 设置主题。
+ * @param {'dark'|'light'|'system'} choice
+ * @param {{x?: number, y?: number}} [origin] 点击位置（圆形扩散的圆心）
+ */
+export function setTheme(choice, origin) {
+  const safe = choice === 'light' || choice === 'dark' || choice === 'system' ? choice : 'system';
+  persist(safe);
+  const next = resolveTheme(safe);
+  const current = currentTheme();
+  if (next === current) {
+    applyTheme(next, safe);
+    return;
+  }
+  try {
+    withCircularReveal(next, origin);
+  } catch (err) {
+    // 某些环境（旧版/受限的无头浏览器）会拒绝 View Transition，直接落主题
+    console.warn('[theme] circular reveal unavailable', err);
+    applyTheme(next, safe);
+  }
+}
+
+/** 图标按钮用：在深/浅之间来回切（显式覆盖系统设置） */
+export function toggleTheme(event) {
+  const rect = event?.currentTarget?.getBoundingClientRect?.();
+  const origin = rect
+    ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    : undefined;
+  setTheme(currentTheme() === 'dark' ? 'light' : 'dark', origin);
+}
+
+/** 启动时与系统偏好同步；用户选「跟随系统」时随系统实时变化 */
+export function initTheme() {
+  const choice = storedChoice();
+  applyTheme(resolveTheme(choice), choice);
+
+  if (!mediaQuery) {
+    mediaQuery = window.matchMedia('(prefers-color-scheme: light)');
+    mediaQuery.addEventListener('change', () => {
+      if (storedChoice() !== 'system') return;
+      const rect = document.querySelector('[data-theme-toggle]')?.getBoundingClientRect();
+      const origin = rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : undefined;
+      withCircularReveal(systemTheme(), origin);
+    });
+  }
+}
+
+/**
+ * v85：与站点 SPA（/、/download、/docs）的主题双向同步。
+ *
+ * 两个应用共用同一个 localStorage 键 `ephemeral.theme.v1`，但 storage 事件只会
+ * 在**其它标签页**触发 —— 在站点切主题时，已经打开的 /chat 标签页不会自己变。
+ * 这里补一个监听：收到键变化就无动画落值，使 /chat 实时跟随站点切换；
+ * 反向同理（站点侧也监听同一个键）。
+ *
+ * 只追加这一个监听，不改动本文件原有的切换/初始化逻辑。
+ */
+window.addEventListener('storage', (event) => {
+  if (event.key !== STORAGE_KEYS.theme) return;
+  const value = event.newValue;
+  const choice = value === 'light' || value === 'dark' || value === 'system' ? value : 'system';
+  const next = resolveTheme(choice);
+  const nextSrc = choice === 'system' ? 'system' : 'manual';
+  if (next === currentTheme() && document.documentElement.getAttribute('data-theme-src') === nextSrc) {
+    return;
+  }
+  // 不在另一个标签页的切换上再播一遍动画：用户看的是站点那边
+  applyTheme(next, choice);
+});

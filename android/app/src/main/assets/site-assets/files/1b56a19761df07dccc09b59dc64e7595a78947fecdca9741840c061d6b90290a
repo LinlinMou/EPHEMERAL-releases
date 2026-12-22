@@ -1,0 +1,423 @@
+/**
+ * 首页实时统计（独立于聊天栈；只用 EventSource + fetch）。
+ *
+ * 数据源契约（后端 `GET /api/site/stats/stream`，SSE）：
+ *   - 每条 `event: stats` 的 data 都是一份**完整快照**（不是增量）；
+ *   - 快照形状：
+ *       { counters: { messages: {base36,value,num}, traffic_bytes: {...},
+ *                     registered_users: {...}, created_bots: {...} },
+ *         live: { users, bots, groups, online },
+ *         server: { version, started_at, uptime_seconds },
+ *         updated_at: <epoch ms> }
+ *   - 15s 心跳是 SSE 注释行（不会触发任何事件），不用处理。
+ *
+ * 降级链：
+ *   EventSource 可用 → 订阅；失败重连 2 次仍失败（或连接被 503 顶掉）
+ *   → 关闭 SSE、退化为 15s 轮询 `GET /api/site/stats`；
+ *   仍失败 → 数值保持「—」，**不 console.error、不刷屏、不抛异常**。
+ *   页面隐藏时暂停所有网络活动，重新可见时恢复。
+ *
+ * 数值渲染：
+ *   - `Intl.NumberFormat('zh-CN')` 千分位；
+ *   - 首次拿到数据时做 ≈900ms easeOutCubic 的 count-up（reduced-motion 直接落值）；
+ *   - 流量按 B/KB/MB/GB/TB/PB 人类可读（≥KB 保留 1 位小数）；
+ *   - 在线人数旁的状态点带脉动（脉动在 CSS 里，由 data-state 控制）。
+ */
+
+const NUMBER_FORMAT = new Intl.NumberFormat('zh-CN');
+const ONE_DECIMAL = new Intl.NumberFormat('zh-CN', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+});
+
+const TRAFFIC_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+const POLL_INTERVAL_MS = 15_000;
+const COUNT_UP_MS = 900;
+
+function prefersReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+/** 把字节数写成人类可读（B/KB/MB/GB/TB/PB；≥KB 保留 1 位） */
+export function formatTraffic(bytes) {
+  const value = Math.max(0, Number(bytes) || 0);
+  if (value < 1024) return `${Math.round(value)} B`;
+  let scaled = value;
+  let unit = 0;
+  while (scaled >= 1024 && unit < TRAFFIC_UNITS.length - 1) {
+    scaled /= 1024;
+    unit += 1;
+  }
+  return `${ONE_DECIMAL.format(scaled)} ${TRAFFIC_UNITS[unit]}`;
+}
+
+/** 从 counter 对象里取安全数字（优先 num，退回十进制字符串 value） */
+function counterNumber(counters, name) {
+  const counter = counters?.[name];
+  if (counter === null || counter === undefined) return null;
+  if (typeof counter === 'number') return Number.isFinite(counter) ? counter : null;
+  if (typeof counter === 'object') {
+    if (Number.isFinite(counter.num)) return counter.num;
+    const parsed = Number(counter.value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/** 从快照里取实时 gauge；兼容 live 嵌套与顶层平铺两种形状 */
+function liveNumber(snapshot, name) {
+  const fromLive = snapshot?.live?.[name];
+  return Number.isFinite(fromLive) ? fromLive : null;
+}
+
+function timeLabel(timestamp) {
+  const ms = Number(timestamp);
+  const date = Number.isFinite(ms) && ms > 0 ? new Date(ms) : new Date();
+  try {
+    return date.toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 挂载首页统计。
+ *
+ * @param {ParentNode} root 首页视图容器（必须包含 task-6 约定的 data-stat 钩子）
+ * @param {{navigate?: (path: string) => void}} [ctx] 预留：目前统计条不跳转
+ * @returns {() => void} cleanup
+ */
+export function mountStats(root) {
+  const slots = new Map();
+  for (const container of root.querySelectorAll('[data-stat]')) {
+    const kind = container.getAttribute('data-stat');
+    const valueEl = container.querySelector('[data-stat-value]');
+    if (!kind || !valueEl) continue;
+    slots.set(kind, { container, valueEl, displayed: null, frame: 0 });
+  }
+  if (slots.size === 0) {
+    // 页面上没有统计槽位（例如以后复用本模块）：什么都不做，别留定时器
+    return () => {};
+  }
+
+  const liveDot = root.querySelector('[data-stats-live]');
+  const updatedEl = root.querySelector('[data-stat-updated]');
+  const serverEl = root.querySelector('[data-stat-server]');
+
+  let source = null;
+  let pollTimer = null;
+  let reconnectTimer = null;
+  let stopped = false;
+  let paused = false;
+  let failures = 0;
+  let firstData = true;
+
+  /** 设置状态点：live（绿点脉动）/ waiting（灰）/ offline（红） */
+  function setLiveState(state, hint) {
+    if (liveDot) {
+      liveDot.setAttribute('data-state', state);
+      liveDot.title =
+        hint ??
+        (state === 'live'
+          ? '实时连接中'
+          : state === 'waiting'
+            ? '等待实时数据'
+            : '实时统计暂不可用');
+    }
+    root.setAttribute('data-stats', state);
+  }
+
+  function writeValue(slot, text) {
+    if (slot.valueEl.textContent !== text) slot.valueEl.textContent = text;
+  }
+
+  /** 数字 count-up：从当前显示值平滑到目标值（首次从 0 开始） */
+  function animateNumber(slot, target, formatter) {
+    if (slot.frame) window.cancelAnimationFrame(slot.frame);
+    const from = slot.displayed ?? 0;
+    const to = Math.max(0, target);
+    slot.displayed = to;
+    const reduce = prefersReducedMotion();
+    if (reduce || from === to) {
+      writeValue(slot, formatter(to));
+      return;
+    }
+    const started = performance.now();
+    const tick = (now) => {
+      const progress = Math.min(1, (now - started) / COUNT_UP_MS);
+      // easeOutCubic：开头快、尾端缓，读数不会长时间停在小数上
+      const eased = 1 - Math.pow(1 - progress, 3);
+      writeValue(slot, formatter(from + (to - from) * eased));
+      if (progress < 1) {
+        slot.frame = window.requestAnimationFrame(tick);
+      } else {
+        slot.frame = 0;
+        writeValue(slot, formatter(to));
+      }
+    };
+    slot.frame = window.requestAnimationFrame(tick);
+  }
+
+  /** 把一份快照画到 DOM 上 */
+  function render(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const messages = counterNumber(snapshot.counters, 'messages');
+    const traffic = counterNumber(snapshot.counters, 'traffic_bytes');
+    const users = liveNumber(snapshot, 'users');
+    const bots = liveNumber(snapshot, 'bots');
+    const onlineOneBot = liveNumber(snapshot, 'online_onebot');
+    const online = liveNumber(snapshot, 'online');
+
+    const messagesSlot = slots.get('messages');
+    if (messagesSlot && messages !== null) {
+      // 首次从 0 开始 count-up；之后每次推送直接落值，避免数字来回滚
+      if (firstData) animateNumber(messagesSlot, messages, (value) => NUMBER_FORMAT.format(Math.round(value)));
+      else {
+        messagesSlot.displayed = messages;
+        writeValue(messagesSlot, NUMBER_FORMAT.format(messages));
+      }
+    }
+    const trafficSlot = slots.get('traffic');
+    if (trafficSlot && traffic !== null) {
+      if (firstData) animateNumber(trafficSlot, traffic, formatTraffic);
+      else {
+        trafficSlot.displayed = traffic;
+        writeValue(trafficSlot, formatTraffic(traffic));
+      }
+    }
+    const usersSlot = slots.get('users');
+    if (usersSlot && users !== null) {
+      if (firstData) animateNumber(usersSlot, users, (value) => NUMBER_FORMAT.format(Math.round(value)));
+      else {
+        usersSlot.displayed = users;
+        writeValue(usersSlot, NUMBER_FORMAT.format(users));
+      }
+    }
+    const botsSlot = slots.get('bots');
+    if (botsSlot && bots !== null) {
+      if (firstData) animateNumber(botsSlot, bots, (value) => NUMBER_FORMAT.format(Math.round(value)));
+      else {
+        botsSlot.displayed = bots;
+        writeValue(botsSlot, NUMBER_FORMAT.format(bots));
+      }
+    }
+    const onlineOneBotSlot = slots.get('online_onebot');
+    if (onlineOneBotSlot && onlineOneBot !== null) {
+      if (firstData) animateNumber(onlineOneBotSlot, onlineOneBot, (value) => NUMBER_FORMAT.format(Math.round(value)));
+      else {
+        onlineOneBotSlot.displayed = onlineOneBot;
+        writeValue(onlineOneBotSlot, NUMBER_FORMAT.format(onlineOneBot));
+      }
+    }
+    const onlineSlot = slots.get('online');
+    if (onlineSlot && online !== null) {
+      if (firstData) animateNumber(onlineSlot, online, (value) => NUMBER_FORMAT.format(Math.round(value)));
+      else {
+        onlineSlot.displayed = online;
+        writeValue(onlineSlot, NUMBER_FORMAT.format(online));
+      }
+    }
+
+    if (updatedEl) updatedEl.textContent = `更新于 ${timeLabel(snapshot.updated_at)}`;
+    if (serverEl && snapshot.server) {
+      const version = String(snapshot.server.version ?? '').trim();
+      const uptime = Number(snapshot.server.uptime_seconds);
+      const parts = [];
+      if (version) parts.push(`v${version}`);
+      if (Number.isFinite(uptime) && uptime >= 0) {
+        parts.push(`已运行 ${formatUptime(uptime)}`);
+      }
+      serverEl.textContent = parts.join(' · ');
+    }
+
+    setLiveState('live');
+    firstData = false;
+  }
+
+  function clearReconnect() {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function closeSource() {
+    if (source) {
+      try {
+        source.close();
+      } catch {
+        /* ignore */
+      }
+      source = null;
+    }
+  }
+
+  function stopAll() {
+    closeSource();
+    clearReconnect();
+    stopPolling();
+  }
+
+  /** 实时数据始终拿不到时的统一表现：数值保持「—」，不刷屏、不报错 */
+  function markUnavailable() {
+    if (!firstData && updatedEl) return;
+    if (updatedEl) updatedEl.textContent = '实时统计暂不可用';
+  }
+
+  /** 轮询降级：15s 一次；失败就保持「—」，不打印错误 */
+  async function pollOnce() {
+    if (stopped || paused) return;
+    try {
+      const response = await fetch('/api/site/stats', {
+        cache: 'no-store',
+        credentials: 'omit',
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) {
+        setLiveState('offline');
+        markUnavailable();
+        return;
+      }
+      const data = await response.json();
+      render(data);
+    } catch {
+      setLiveState('offline');
+      markUnavailable();
+    }
+  }
+
+  function startPolling() {
+    if (stopped || paused) return;
+    clearReconnect();
+    closeSource();
+    if (pollTimer !== null) return;
+    setLiveState('waiting', '实时连接不可用，改为定时刷新');
+    void pollOnce();
+    pollTimer = window.setInterval(() => void pollOnce(), POLL_INTERVAL_MS);
+  }
+
+  function scheduleReconnect() {
+    if (stopped || paused) return;
+    clearReconnect();
+    // 1.5s → 3s → 6s 退避；连续两次都失败就直接用轮询兜底
+    if (failures >= 2) {
+      startPolling();
+      return;
+    }
+    const delay = failures <= 1 ? 1500 : 3000;
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  }
+
+  function connect() {
+    if (stopped || paused) return;
+    if (typeof window.EventSource === 'undefined') {
+      startPolling();
+      return;
+    }
+    closeSource();
+    let next;
+    try {
+      next = new EventSource('/api/site/stats/stream');
+    } catch {
+      // 构造失败（极旧浏览器 / 环境禁止）：直接走轮询
+      startPolling();
+      return;
+    }
+    source = next;
+
+    const onStats = (event) => {
+      failures = 0;
+      let payload = null;
+      try {
+        payload = JSON.parse(event.data);
+      } catch {
+        payload = null;
+      }
+      if (payload) render(payload);
+    };
+
+    next.addEventListener('stats', onStats);
+    // 服务端只发具名 stats 事件；这里兜一层 unnamed message，防止代理改写事件名
+    next.addEventListener('message', onStats);
+
+    next.addEventListener('open', () => {
+      failures = 0;
+      setLiveState('live');
+    });
+
+    next.addEventListener('error', () => {
+      // EventSource 自己会重连，但我们显式关掉再按退避重开：
+      // 只有这样才能统计「连续失败次数」并切到轮询。
+      closeSource();
+      failures += 1;
+      if (firstData) setLiveState('waiting');
+      else setLiveState('offline');
+      scheduleReconnect();
+    });
+  }
+
+  function pause() {
+    if (paused) return;
+    paused = true;
+    stopAll();
+    setLiveState('waiting', '页面隐藏，已暂停实时统计');
+  }
+
+  function resume() {
+    if (!paused) return;
+    paused = false;
+    failures = 0;
+    connect();
+  }
+
+  function onVisibility() {
+    if (document.hidden) pause();
+    else resume();
+  }
+
+  document.addEventListener('visibilitychange', onVisibility);
+  setLiveState('waiting');
+  if (document.hidden) {
+    paused = true;
+  } else {
+    connect();
+  }
+
+  // cleanup：离开首页（路由切走）时必须停掉 SSE / 定时器，避免后台还在偷跑
+  return () => {
+    stopped = true;
+    document.removeEventListener('visibilitychange', onVisibility);
+    stopAll();
+    for (const slot of slots.values()) {
+      if (slot.frame) window.cancelAnimationFrame(slot.frame);
+      slot.frame = 0;
+    }
+  };
+}
+
+/** formatUptime 从 api.js 引入会多一条静态 import；这里内联一份等价实现，模块更内聚 */
+function formatUptime(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时 ${minutes % 60} 分`;
+  const days = Math.floor(hours / 24);
+  return `${days} 天 ${hours % 24} 小时`;
+}

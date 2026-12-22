@@ -1,0 +1,137 @@
+/**
+ * 站点 SPA 的极轻量请求/会话工具。
+ *
+ * 为什么单独写一份而不是复用聊天栈的 api.js / config.js：
+ *   站点 SPA 与聊天 SPA 是两个独立应用。官网首屏不该为了读一个 localStorage
+ *   键就加载 db/ws/IndexedDB 那一整棵模块图 —— 这也是 task-6 的硬约束
+ *   「不能 import 聊天栈」的直接原因。
+ *
+ * 这里只做四件事：读/清理本地会话、拼 /api 路径、发 JSON 请求、安全外链判断。
+ * 任何一步失败都返回可判定的空值，不抛异常（官网不能因为接口挂了白屏）。
+ */
+
+/** 与聊天端 api.js 的 STORAGE_KEYS.session 完全一致（跨应用必须同一个键） */
+export const SESSION_KEY = 'ephemeral.session.v1';
+
+/** 与聊天端 config.js 的 STORAGE_KEYS.theme 完全一致 */
+export const THEME_KEY = 'ephemeral.theme.v1';
+
+/**
+ * 读本地会话。
+ *
+ * 结构不符合预期、token 为空、已过期都返回 null；过期会话顺手清掉，
+ * 避免每个页面都重新判断一次「这份会话是不是死的」。
+ *
+ * @returns {{token: string, user?: Record<string, unknown>, expiresAt?: number}|null}
+ */
+export function readSession() {
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.token !== 'string' || !parsed.token) return null;
+    const expires = Number(parsed.expiresAt);
+    if (Number.isFinite(expires) && expires > 0 && expires <= Date.now()) {
+      try {
+        window.localStorage.removeItem(SESSION_KEY);
+      } catch {
+        /* 隐私模式下删不掉：忽略，下一次仍然按未登录处理 */
+      }
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** 当前会话 token（没有就是空字符串，方便直接拼 Authorization） */
+export function sessionToken() {
+  return readSession()?.token ?? '';
+}
+
+/** 清掉本地会话（401/403 或主动退出时用） */
+export function clearSession() {
+  try {
+    window.localStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 站内 API 路径（与聊天端 config.js 的 apiUrl 同一语义，不引入那个模块） */
+export function apiUrl(path) {
+  return `/api${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+/**
+ * 发一次 JSON 请求。
+ *
+ * 不抛异常：网络错误也返回 `{ status: 0, ok: false }`，调用方按状态画 UI。
+ * 默认 `credentials: 'omit'`：站点接口要么匿名、要么显式 Bearer，
+ * 不需要携带 Cookie（也避免跨站场景下被浏览器规则意外影响）。
+ *
+ * @param {string} path
+ * @param {{method?: string, token?: string, body?: unknown, headers?: Record<string,string>, signal?: AbortSignal, cache?: RequestCache}} [options]
+ * @returns {Promise<{status: number, ok: boolean, data: any}>}
+ */
+export async function fetchJson(path, options = {}) {
+  const headers = {
+    Accept: 'application/json',
+    ...(options.headers ?? {}),
+  };
+  if (options.token) headers.Authorization = `Bearer ${options.token}`;
+  let body;
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(options.body);
+  }
+
+  try {
+    const response = await fetch(apiUrl(path), {
+      method: options.method ?? 'GET',
+      credentials: 'omit',
+      cache: options.cache ?? 'no-store',
+      headers,
+      body,
+      signal: options.signal,
+    });
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    return { status: response.status, ok: response.ok, data };
+  } catch {
+    return { status: 0, ok: false, data: null };
+  }
+}
+
+/**
+ * 外链白名单：只接受绝对 http(s)。
+ *
+ * 服务端已经校验过下载链接，但渲染进 DOM 前再兜一次是最后一道闸门 ——
+ * `javascript:` 之类的协议一旦进 <a href> 就是可执行注入面。
+ */
+export function safeExternalHref(url) {
+  try {
+    const parsed = new URL(String(url), window.location.href);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.toString();
+  } catch {
+    /* ignore */
+  }
+  return '';
+}
+
+/** 把秒数写成「x 天 y 小时」这类粗粒度时长（首页统计用，不追求精确） */
+export function formatUptime(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时 ${minutes % 60} 分`;
+  const days = Math.floor(hours / 24);
+  return `${days} 天 ${hours % 24} 小时`;
+}

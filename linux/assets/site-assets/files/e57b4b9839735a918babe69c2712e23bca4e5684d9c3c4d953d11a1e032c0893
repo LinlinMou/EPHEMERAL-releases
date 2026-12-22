@@ -1,0 +1,1374 @@
+/**
+ * MIDI → WAV 的纯前端合成（零依赖、零构建）。
+ *
+ * 为什么需要它：浏览器没有 MIDI 合成器，把 .mid 直接塞进语音气泡只会得到一条
+ * 永远播不出声的消息；服务端也不做转码（本项目没有 ffmpeg 依赖）。
+ * 这里的做法是「自己解析 + 自己合成」：
+ *
+ *   1. 解析 Standard MIDI File（format 0 / 1 / 2）：MThd / MTrk、VLQ delta、
+ *      running status、tempo map，以及**全套通道事件**：音符、控制器、
+ *      弯音轮、通道触后 / 复音触后、音色切换、bank select、RPN / NRPN，
+ *      还有会影响发声的系统专用消息（GM / GS / XG 复位、主音量、主粗调 / 细调）；
+ *   2. 把原始事件整理成「乐谱」：音符（延音 / 持音踏板造成的延后松键已经算进去）
+ *      + 三条按时间排列的控制曲线（音高偏移、增益、颤音深度）；
+ *   3. 用波表 + 电子包络合成（本文件），或交给 soundfont-synth.js 用真实采样合成。
+ *      两条路线共用第 1、2 步 —— 这是 v48 的重点：**一首 MIDI 在两条路线上
+ *      听到的音高弯曲、踏板、音量表情必须一致**，否则「换个音色库就变调」。
+ *
+ * 已知取舍（如实写在界面上 / 文档里）：
+ *   - 输出是 WAV，不是 MP3（浏览器里没有可用的 MP3 编码器，不引第三方编码库）；
+ *   - 音色是轻量合成器，不是 SoundFont：旋律/和弦/节奏可辨认，但不如专业音源；
+ *   - 没有混响 / 合唱 / 滤波 / 包络控制器（CC71~74、91~93 等）与滑音（CC65）：
+ *     这些事件会被正确解析并跳过，不会把后面的音符搞错；
+ *   - 合成时长上限 10 分钟（内存与主线程保护），更长的 MIDI 请按文件发送。
+ */
+
+const SAMPLE_RATE = 16000;
+/** 单个 MIDI 文件上限：正常 MIDI 只有几十 KB，8MB 已经非常宽松 */
+const MAX_MIDI_BYTES = 8 * 1024 * 1024;
+/** 轨道数上限（防止畸形文件把解析循环拖死） */
+const MAX_TRACKS = 64;
+/** 合成时长上限（秒）：超过就明确报错，而不是把手机内存打爆 */
+export const MIDI_MAX_SECONDS = 10 * 60;
+
+/** 弯音轮缺省范围（半音）：RPN 0 没写时就是 ±2，和专业音源一致 */
+export const DEFAULT_BEND_RANGE = 2;
+/** 调制轮 / 触后满量时的颤音深度（音分）：±50 = 四分之一音，接近硬音源的听觉量 */
+const VIBRATO_CENTS = 50;
+/** 颤音 LFO 速率（Hz）：GM 音源的调制轮颤音通常在 5~6 Hz */
+const VIBRATO_RATE = 5.5;
+/** 颤音每多少个样本重算一次播放速率：44.1 kHz 下 32 帧 = 0.73 ms */
+const MOD_SLICE = 32;
+
+/** 控制器编号（只列用到的，注释即语义） */
+const CC = {
+  bankMsb: 0,
+  modWheel: 1,
+  dataEntryMsb: 6,
+  volume: 7,
+  pan: 10,
+  expression: 11,
+  bankLsb: 32,
+  dataEntryLsb: 38,
+  sustain: 64,
+  portamento: 65,
+  sostenuto: 66,
+  softPedal: 67,
+  nrpnLsb: 98,
+  nrpnMsb: 99,
+  rpnLsb: 100,
+  rpnMsb: 101,
+  dataIncrement: 96,
+  dataDecrement: 97,
+  allSoundOff: 120,
+  resetControllers: 121,
+  allNotesOff: 123,
+};
+
+/** 踏板「踩下」的阈值：控制器值 ≥64 算踩下，与 MIDI 规范一致 */
+const PEDAL_DOWN = 64;
+/** RPN 编号：0 = 弯音范围、1 = 主细调（音分）、2 = 主粗调（半音） */
+const RPN_BEND_RANGE = 0;
+const RPN_FINE_TUNING = 1;
+const RPN_COARSE_TUNING = 2;
+/** RPN/NRPN「未选择」的哨兵值（CC100/101 = 127） */
+const RPN_NONE = 127;
+
+/* -------------------------------- 字节读取 -------------------------------- */
+
+function ascii(bytes, offset, length) {
+  let out = '';
+  for (let i = 0; i < length; i += 1) out += String.fromCharCode(bytes[offset + i] ?? 0);
+  return out;
+}
+
+function readU16(bytes, offset) {
+  return ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
+}
+
+function readU32(bytes, offset) {
+  return (
+    (((bytes[offset] ?? 0) << 24) |
+      ((bytes[offset + 1] ?? 0) << 16) |
+      ((bytes[offset + 2] ?? 0) << 8) |
+      (bytes[offset + 3] ?? 0)) >>>
+    0
+  );
+}
+
+/** 变长整数（VLQ）：每字节低 7 位，最高位为 1 表示继续 */
+function readVlq(bytes, offset, end) {
+  let value = 0;
+  let pos = offset;
+  for (let i = 0; i < 4; i += 1) {
+    if (pos >= end) throw new Error('MIDI 文件在读取变长整数时意外结束');
+    const byte = bytes[pos];
+    pos += 1;
+    value = (value << 7) | (byte & 0x7f);
+    if ((byte & 0x80) === 0) return { value, next: pos };
+  }
+  throw new Error('MIDI 变长整数过长（文件可能已损坏）');
+}
+
+/* -------------------------------- 音色预设 -------------------------------- */
+
+/**
+ * 每个预设 = 谐波权重 + 包络参数。
+ * 谐波按 1×f, 2×f, 3×f… 叠加；包络是「攻击 → 指数衰减到 sustain → 松键释放」。
+ */
+const PRESETS = {
+  piano: {
+    harmonics: [1, 0.55, 0.3, 0.16, 0.08, 0.04],
+    attack: 0.004,
+    decay: 1.1,
+    sustain: 0.18,
+    release: 0.28,
+  },
+  pluck: {
+    harmonics: [1, 0.45, 0.22, 0.1],
+    attack: 0.003,
+    decay: 0.55,
+    sustain: 0.08,
+    release: 0.18,
+  },
+  organ: {
+    harmonics: [1, 0.7, 0.5, 0.34, 0.2],
+    attack: 0.01,
+    decay: 0.4,
+    sustain: 0.85,
+    release: 0.12,
+  },
+  strings: {
+    harmonics: [1, 0.5, 0.34, 0.22, 0.14],
+    attack: 0.09,
+    decay: 0.9,
+    sustain: 0.7,
+    release: 0.32,
+  },
+  brass: {
+    harmonics: [1, 0.62, 0.4, 0.26, 0.16, 0.1],
+    attack: 0.03,
+    decay: 0.5,
+    sustain: 0.6,
+    release: 0.2,
+  },
+  reed: {
+    harmonics: [1, 0.28, 0.18, 0.08],
+    attack: 0.02,
+    decay: 0.6,
+    sustain: 0.65,
+    release: 0.16,
+  },
+  lead: {
+    harmonics: [1, 0.35, 0.3, 0.12, 0.1, 0.05],
+    attack: 0.012,
+    decay: 0.35,
+    sustain: 0.55,
+    release: 0.14,
+  },
+  pad: {
+    harmonics: [1, 0.42, 0.26, 0.18, 0.12, 0.08],
+    attack: 0.22,
+    decay: 1.4,
+    sustain: 0.6,
+    release: 0.5,
+  },
+};
+
+const TABLE_SIZE = 2048;
+const TABLE_MASK = TABLE_SIZE - 1;
+const waveTables = new Map();
+
+/** 由谐波权重生成一张单周期波表（归一化到 ±1，避免不同音色音量差太多） */
+function waveTable(name) {
+  const cached = waveTables.get(name);
+  if (cached) return cached;
+  const preset = PRESETS[name] ?? PRESETS.piano;
+  const table = new Float32Array(TABLE_SIZE);
+  let norm = 0;
+  for (const amplitude of preset.harmonics) norm += Math.abs(amplitude);
+  if (norm <= 0) norm = 1;
+  for (let i = 0; i < TABLE_SIZE; i += 1) {
+    let value = 0;
+    for (let h = 0; h < preset.harmonics.length; h += 1) {
+      value += preset.harmonics[h] * Math.sin((2 * Math.PI * (h + 1) * i) / TABLE_SIZE);
+    }
+    table[i] = value / norm;
+  }
+  waveTables.set(name, table);
+  return table;
+}
+
+/** General MIDI program（0-127）→ 预设名 */
+function presetForProgram(program) {
+  if (program < 8) return 'piano';
+  if (program < 16) return 'piano'; // 色彩打击乐：用钢琴包络近似
+  if (program < 24) return 'organ';
+  if (program < 32) return 'pluck';
+  if (program < 40) return 'pluck';
+  if (program < 48) return 'strings';
+  if (program < 56) return 'strings';
+  if (program < 64) return 'brass';
+  if (program < 72) return 'reed';
+  if (program < 80) return 'lead';
+  if (program < 88) return 'lead';
+  if (program < 96) return 'pad';
+  if (program < 104) return 'pad';
+  if (program < 112) return 'pluck';
+  return 'pad';
+}
+
+/* --------------------------------- 解析 ---------------------------------- */
+
+/**
+ * 找到 MThd 块的位置。
+ *
+ * 标准 SMF 就在偏移 0；`.rmi`（RIFF 包裹的 RMID）在 `RIFF....RMID` 之后，通常是 20。
+ * 不在这里兜底的话，用户选了 .rmi 会走到「这不是标准的 MIDI 文件」——明明能弹框却发不出去。
+ */
+function findMidiHeader(bytes) {
+  if (ascii(bytes, 0, 4) === 'MThd') return 0;
+  if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'RMID') {
+    // RIFF 里可能有 LIST/INFO 等前置块，扫前 4 KB 足够
+    const limit = Math.min(bytes.length - 4, 4096);
+    for (let i = 12; i <= limit; i += 1) {
+      if (ascii(bytes, i, 4) === 'MThd') return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 认「会影响发声」的系统专用消息（SysEx）。
+ *
+ * MIDI 文件里 SysEx 绝大多数是音色 dump（几 KB 一片），对合成毫无用处；
+ * 但**复位和主调音**必须认，否则一首用 SysEx 开头复位 GM 的曲子会带着音序器残留的
+ * 弯音 / 音量状态播出来（听感是「整首跑调」或「某个声部没声」）。
+ * 这里只看前 16 字节，其余一律跳过 —— 不把它们留在内存里。
+ */
+function classifySysex(head, total) {
+  const at = (index) => head[index] ?? -1;
+  // GM 系统开 / GM2 系统开：F0 7E <dev> 09 01|03 F7
+  if (at(0) === 0x7e && at(2) === 0x09) {
+    return at(3) === 0x01 || at(3) === 0x03 ? { type: 'gmReset' } : null;
+  }
+  // 通用实时消息：F0 7F <dev> 04 <sub> ll mm F7
+  if (at(0) === 0x7f && at(2) === 0x04 && total >= 6) {
+    const value = ((at(4) & 0x7f) << 7) | (at(5) & 0x7f);
+    if (at(3) === 0x01) return { type: 'masterVolume', value };
+    if (at(3) === 0x03) return { type: 'masterFine', value };
+    if (at(3) === 0x04) return { type: 'masterCoarse', value };
+    return null;
+  }
+  // Roland GS Reset：F0 41 <dev> 42 12 40 00 7F 00 41 F7
+  if (
+    at(0) === 0x41 &&
+    at(2) === 0x42 &&
+    at(3) === 0x12 &&
+    at(4) === 0x40 &&
+    at(5) === 0x00 &&
+    at(6) === 0x7f
+  ) {
+    return { type: 'gsReset' };
+  }
+  // YAMAHA XG On：F0 43 1x 4C 00 00 7E 00 F7
+  if (at(0) === 0x43 && at(2) === 0x4c && at(3) === 0x00 && at(4) === 0x00 && at(5) === 0x7e) {
+    return { type: 'xgReset' };
+  }
+  return null;
+}
+
+/** 系统公共消息的数据字节数（SMF 里极少见，但必须按长度跳过，不能截断整条轨道） */
+const SYSTEM_COMMON_BYTES = { 0xf1: 1, 0xf2: 2, 0xf3: 1, 0xf4: 0, 0xf5: 0, 0xf6: 0 };
+
+/**
+ * 解析一条轨道，产出**原始事件**（不做语义合并）。
+ *
+ * 事件形状（都带 `tick`）：
+ *   { kind: 'noteOn',  channel, note, velocity }（velocity 0 也原样保留，由下游当 note-off）
+ *   { kind: 'noteOff', channel, note, velocity }
+ *   { kind: 'program', channel, program }
+ *   { kind: 'control', channel, controller, value }
+ *   { kind: 'pitchBend', channel, value }         // 0~16383，中心 8192
+ *   { kind: 'channelPressure', channel, pressure }
+ *   { kind: 'polyPressure', channel, note, pressure }
+ *   { kind: 'sysex', message }                    // 只留 classifySysex 认得的
+ *   { kind: 'tempo', usPerQuarter }
+ */
+function parseTrackEvents(bytes, start, end, tempoEvents) {
+  const events = [];
+  let tick = 0;
+  let pos = start;
+  let running = 0;
+
+  while (pos < end) {
+    const delta = readVlq(bytes, pos, end);
+    tick += delta.value;
+    pos = delta.next;
+    if (pos >= end) break;
+
+    let status = bytes[pos];
+    if (status < 0x80) {
+      // running status：沿用上一个通道事件的状态字节
+      if (!running) break;
+      status = running;
+    } else {
+      pos += 1;
+      // 通道消息会设置 running status；系统消息（F0~F7）会取消它
+      if (status < 0xf0) running = status;
+      else if (status < 0xf8) running = 0;
+    }
+
+    // ---- meta 事件（速度、文本、拍号…）----
+    if (status === 0xff) {
+      if (pos >= end) break;
+      const metaType = bytes[pos];
+      pos += 1;
+      const length = readVlq(bytes, pos, end);
+      pos = length.next;
+      const dataStart = pos;
+      const dataEnd = Math.min(end, pos + length.value);
+      if (metaType === 0x51 && dataEnd - dataStart >= 3) {
+        const us =
+          (((bytes[dataStart] ?? 0) << 16) | ((bytes[dataStart + 1] ?? 0) << 8) | (bytes[dataStart + 2] ?? 0)) >>> 0;
+        if (us > 0) {
+          tempoEvents.push({ tick, usPerQuarter: us });
+          events.push({ tick, kind: 'tempo', usPerQuarter: us });
+        }
+      }
+      pos = dataEnd;
+      if (metaType === 0x2f) break; // End of Track
+      continue;
+    }
+
+    // ---- 系统专用消息 ----
+    if (status === 0xf0) {
+      const length = readVlq(bytes, pos, end);
+      pos = length.next;
+      const dataEnd = Math.min(end, pos + length.value);
+      const message = classifySysex(bytes.subarray(pos, Math.min(dataEnd, pos + 16)), dataEnd - pos);
+      if (message) events.push({ tick, kind: 'sysex', message });
+      pos = dataEnd;
+      continue;
+    }
+    if (status === 0xf7) {
+      // 分段系统消息的续片（或转义字节）：没有语义，按长度跳过
+      const length = readVlq(bytes, pos, end);
+      pos = Math.min(end, length.next + length.value);
+      continue;
+    }
+
+    const type = status & 0xf0;
+    const channel = status & 0x0f;
+
+    switch (type) {
+      case 0x80: {
+        if (pos + 1 >= end) return { events, endTick: tick };
+        events.push({ tick, kind: 'noteOff', channel, note: bytes[pos], velocity: bytes[pos + 1] });
+        pos += 2;
+        break;
+      }
+      case 0x90: {
+        if (pos + 1 >= end) return { events, endTick: tick };
+        events.push({ tick, kind: 'noteOn', channel, note: bytes[pos], velocity: bytes[pos + 1] });
+        pos += 2;
+        break;
+      }
+      case 0xa0: {
+        if (pos + 1 >= end) return { events, endTick: tick };
+        events.push({ tick, kind: 'polyPressure', channel, note: bytes[pos], pressure: bytes[pos + 1] });
+        pos += 2;
+        break;
+      }
+      case 0xb0: {
+        if (pos + 1 >= end) return { events, endTick: tick };
+        events.push({ tick, kind: 'control', channel, controller: bytes[pos], value: bytes[pos + 1] });
+        pos += 2;
+        break;
+      }
+      case 0xc0: {
+        if (pos >= end) return { events, endTick: tick };
+        events.push({ tick, kind: 'program', channel, program: bytes[pos] });
+        pos += 1;
+        break;
+      }
+      case 0xd0: {
+        if (pos >= end) return { events, endTick: tick };
+        events.push({ tick, kind: 'channelPressure', channel, pressure: bytes[pos] });
+        pos += 1;
+        break;
+      }
+      case 0xe0: {
+        if (pos + 1 >= end) return { events, endTick: tick };
+        // 弯音轮是 14 位：低 7 位在前，高 7 位在后
+        const value = (bytes[pos] & 0x7f) | ((bytes[pos + 1] & 0x7f) << 7);
+        events.push({ tick, kind: 'pitchBend', channel, value });
+        pos += 2;
+        break;
+      }
+      default: {
+        // 系统公共消息：按各自的数据字节数跳过
+        pos += SYSTEM_COMMON_BYTES[status] ?? 0;
+        break;
+      }
+    }
+  }
+
+  return { events, endTick: tick };
+}
+
+function parseMidi(bytes) {
+  const base = findMidiHeader(bytes);
+  if (bytes.length < 14 || base < 0) {
+    throw new Error('这不是标准的 MIDI 文件（缺少 MThd 头）');
+  }
+  const headerLength = readU32(bytes, base + 4);
+  if (headerLength < 6 || base + 8 + headerLength > bytes.length) {
+    throw new Error('MIDI 头部长度无效（文件可能已损坏）');
+  }
+
+  const format = readU16(bytes, base + 8);
+  const trackCount = readU16(bytes, base + 10);
+  const division = readU16(bytes, base + 12);
+
+  let ticksPerQuarter = 0;
+  let ticksPerSecond = 0;
+  if (division & 0x8000) {
+    // SMPTE：高字节是负的帧率，低字节是每帧 tick 数
+    const fps = 256 - ((division >> 8) & 0xff);
+    const ticksPerFrame = division & 0xff;
+    if (fps <= 0 || ticksPerFrame <= 0) throw new Error('MIDI 时间基准无效');
+    ticksPerSecond = fps * ticksPerFrame;
+  } else {
+    ticksPerQuarter = division & 0x7fff;
+    if (ticksPerQuarter <= 0) throw new Error('MIDI 时间基准无效（每四分音符 tick 数为 0）');
+  }
+
+  const tracks = [];
+  const tempoEvents = [];
+  let offset = base + 8 + headerLength;
+  while (offset + 8 <= bytes.length && tracks.length < MAX_TRACKS) {
+    const id = ascii(bytes, offset, 4);
+    const length = readU32(bytes, offset + 4);
+    const start = offset + 8;
+    const end = start + length;
+    if (end > bytes.length || end < start) break;
+    if (id === 'MTrk') tracks.push(parseTrackEvents(bytes, start, end, tempoEvents));
+    offset = end;
+  }
+
+  if (tracks.length === 0) throw new Error('MIDI 里没有任何轨道（MTrk）');
+
+  return { format, trackCount, tracks, tempoEvents, ticksPerQuarter, ticksPerSecond };
+}
+
+/* ------------------------------ 乐谱整理 ------------------------------ */
+
+/**
+ * 没有 note-off 的「悬挂音符」最多响多久（秒）。
+ *
+ * 编曲文件（尤其鼓轨）经常只写 note-on 不写 note-off：按字面执行，那个音会一路响到轨道末尾。
+ * 线上反馈「MIDI 高音质长音尾音太长，多个长音之后杂乱无章」就是它 —— 实测一个军鼓
+ * 从 32 秒响到 88 秒，把整首曲子糊成噪音。这里给悬挂音符一个合理的发音长度：
+ * 打击乐按「一次性触发」，旋律音给 4 秒（真的长音在谱面里本来就有 note-off）。
+ */
+const HANGING_PERCUSSION_SECONDS = 0.75;
+const HANGING_NOTE_SECONDS = 4;
+
+/** 一个音符的结束时间（秒）：悬挂音符按上面的规则夹短 */
+function noteEndSeconds(note, start, toSeconds) {
+  const end = Math.max(start + 0.03, toSeconds(note.endTick));
+  if (!note.unclosed) return end;
+  const cap = note.channel === 9 ? HANGING_PERCUSSION_SECONDS : HANGING_NOTE_SECONDS;
+  return Math.min(end, start + cap);
+}
+
+function tickToSecondsConverter(parsed, tempoEvents) {
+  const { ticksPerQuarter, ticksPerSecond } = parsed;
+  if (ticksPerSecond > 0) {
+    return (tick) => Math.max(0, tick / ticksPerSecond);
+  }
+
+  const changes = [{ tick: 0, time: 0, usPerQuarter: 500000 }];
+  const sorted = [...tempoEvents].sort((a, b) => a.tick - b.tick || a.usPerQuarter - b.usPerQuarter);
+  for (const event of sorted) {
+    if (!Number.isFinite(event.tick) || event.tick < 0) continue;
+    /**
+     * tick 0 上的 tempo 事件**不能跳过**。
+     *
+     * MIDI 文件几乎都会在 tick 0 用 meta 0x51 声明自己的速度；跳过的后果是
+     * 前一段一直按默认 500000us（120 BPM）计算 —— 一首 90 BPM 的曲子会被合成成
+     * 120/90 ≈ 1.33 倍长（实测 1:45 的 MIDI 发出去变成 2:22）。这里直接覆盖
+     * 初始变化点的速度，后面的换算全部按文件真实速度走。
+     * 同一 tick 有多个时以最后一个为准（与主流音序器一致）。
+     */
+    if (event.tick === 0) {
+      changes[0].usPerQuarter = event.usPerQuarter;
+      continue;
+    }
+    const previous = changes[changes.length - 1];
+    if (!previous) break;
+    if (event.tick < previous.tick) continue;
+    const seconds =
+      previous.time + ((event.tick - previous.tick) / ticksPerQuarter) * (previous.usPerQuarter / 1_000_000);
+    if (event.tick === previous.tick) {
+      previous.usPerQuarter = event.usPerQuarter;
+      continue;
+    }
+    changes.push({ tick: event.tick, time: seconds, usPerQuarter: event.usPerQuarter });
+  }
+
+  return (tick) => {
+    // 二分找到最后一个 tick <= 目标的变化点
+    let low = 0;
+    let high = changes.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (changes[mid].tick <= tick) low = mid;
+      else high = mid - 1;
+    }
+    const change = changes[low];
+    return Math.max(
+      0,
+      change.time + ((tick - change.tick) / ticksPerQuarter) * (change.usPerQuarter / 1_000_000),
+    );
+  };
+}
+
+/** 一个通道的「发声中」状态（CC / 弯音 / RPN 全部记在这里） */
+function freshChannel() {
+  return {
+    program: 0,
+    /** CC0（bank MSB）：GeneralUser 的变奏音色就分布在这些 7 位 bank 号上 */
+    bank: 0,
+    /** CC7：缺省 100（不是 127），所以增益按「相对 100」算，没写 CC 的曲子音量不变 */
+    volume: 100,
+    /** CC11：缺省 127 */
+    expression: 127,
+    /** CC10：输出是单声道，只记录不参与混音 */
+    pan: 64,
+    /** 弯音轮 0~16383，中心 8192 */
+    bend: 8192,
+    /** RPN 0：弯音范围（半音），缺省 ±2 */
+    bendRange: DEFAULT_BEND_RANGE,
+    /** RPN 1：细调（±100 音分） */
+    tuningCents: 0,
+    /** RPN 2：粗调（半音） */
+    tuningSemis: 0,
+    /** CC1 调制轮 0~127 */
+    mod: 0,
+    /** 通道触后 / 复音触后 0~127（两者都当颤音深度用，见 buildSong 里的说明） */
+    pressure: 0,
+    sustain: false,
+    sostenuto: false,
+    rpnMsb: RPN_NONE,
+    rpnLsb: RPN_NONE,
+    nrpnMsb: RPN_NONE,
+    nrpnLsb: RPN_NONE,
+    dataMsb: 0,
+    dataLsb: 0,
+  };
+}
+
+/**
+ * 把原始事件整理成「乐谱」：音符 + 三条控制曲线。
+ *
+ * 为什么要多这一层（而不是像 v47 那样在解析轨道的半路就把音符定死）：
+ *   - 延音踏板（CC64）会在 **note-off 之后** 才松开，音符的结束点必须等踏板抬起才知道；
+ *     持音踏板（CC66）更麻烦：它只延长「踩下那一刻正在响」的音。
+ *   - 弯音轮、音量、表情、触后是**通道级、随时间变化**的状态，
+ *     一首曲子里可以有几百上千次；音符只记「开始/结束」两个时刻，装不下这些。
+ * 所以音符只负责「什么时候响、用什么音色」，音高/音量/颤音交给控制曲线，
+ * 由合成器在渲染时按采样帧查询 —— 弯音轮因此是连续的，而不是「一个音一个固定音高」。
+ *
+ * @returns {{
+ *   notes: Array<{ start: number, end: number, channel: number, note: number,
+ *     velocity: number, volume: number, program: number, bank: number, unclosed: boolean }>,
+ *   controls: { pitch: Array<Array<{ time: number, value: number }>>,
+ *     gain: Array<Array<{ time: number, value: number }>>,
+ *     vibrato: Array<Array<{ time: number, value: number }>> },
+ *   durationSeconds: number,
+ * }}
+ */
+function buildSong(parsed) {
+  const toSeconds = tickToSecondsConverter(parsed, parsed.tempoEvents);
+
+  const channels = [];
+  for (let channel = 0; channel < 16; channel += 1) channels.push(freshChannel());
+
+  // 合并所有轨道：同一 tick 上按「轨道顺序 → 轨道内顺序」排，与大多数音序器一致
+  const timeline = [];
+  for (let trackIndex = 0; trackIndex < parsed.tracks.length; trackIndex += 1) {
+    const events = parsed.tracks[trackIndex].events;
+    for (let i = 0; i < events.length; i += 1) {
+      const event = events[i];
+      event.track = trackIndex;
+      event.order = i;
+      timeline.push(event);
+    }
+  }
+  timeline.sort((a, b) => a.tick - b.tick || a.track - b.track || a.order - b.order);
+
+  const notes = [];
+  /** `channel:note` → 还没松开的音符栈（同一键可以叠多个 note-on） */
+  const open = new Map();
+  /** 等踏板抬起的音符：{ channel, note } */
+  const pedalHeld = [];
+  const sostenutoHeld = [];
+  /** 踩下 sostenuto 那一刻正在响的音符（对象引用） */
+  const sostenutoSet = new Set();
+
+  const automation = {
+    pitch: Array.from({ length: 16 }, () => []),
+    gain: Array.from({ length: 16 }, () => []),
+    vibrato: Array.from({ length: 16 }, () => []),
+  };
+
+  /** 主音量（SysEx）、主细调 / 粗调（SysEx）：对所有通道一起生效 */
+  let masterGain = 1;
+  let masterFineCents = 0;
+  let masterCoarseSemis = 0;
+
+  const clamp = (value, min, max) => (value < min ? min : value > max ? max : value);
+
+  const pitchOf = (channel) => {
+    const state = channels[channel];
+    // 弯音轮：0~16383，中心 8192 → ±bendRange 半音（RPN 0 可改，缺省 ±2）
+    const bend = ((state.bend - 8192) / 8192) * state.bendRange;
+    return bend + state.tuningCents / 100 + state.tuningSemis + masterFineCents / 100 + masterCoarseSemis;
+  };
+  const gainOf = (channel) => {
+    const state = channels[channel];
+    // CC7 与 CC11 都按「相对缺省值」算（100 / 127），所以没写控制器的 MIDI 音量不变；
+    // 上限 2 是防止 CC7/CC11 全开时把 16 个声部推到限幅器满负荷
+    return clamp((state.volume / 100) * (state.expression / 127), 0, 2) * masterGain;
+  };
+  const vibratoOf = (channel) => clamp(channels[channel].mod + channels[channel].pressure, 0, 127);
+
+  const pushCurve = (bucket, channel, tick, value) => {
+    const list = automation[bucket][channel];
+    const last = list[list.length - 1];
+    if (last && last.value === value) return;
+    list.push({ tick, value });
+  };
+  const syncPitch = (channel, tick) => pushCurve('pitch', channel, tick, pitchOf(channel));
+  const syncGain = (channel, tick) => pushCurve('gain', channel, tick, gainOf(channel));
+  const syncVibrato = (channel, tick) => pushCurve('vibrato', channel, tick, vibratoOf(channel));
+  const syncAll = (channel, tick) => {
+    syncPitch(channel, tick);
+    syncGain(channel, tick);
+    syncVibrato(channel, tick);
+  };
+  const syncEverything = (tick) => {
+    for (let channel = 0; channel < 16; channel += 1) syncAll(channel, tick);
+  };
+
+  const finishNote = (started, at) => {
+    if (at <= started.startTick) return;
+    started.endTick = at;
+    notes.push(started);
+  };
+
+  /** 把踏板压着的音符全部放掉（channel 传 null 表示所有通道） */
+  const releaseHeld = (list, channel, tick) => {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const item = list[i];
+      if (channel !== null && item.channel !== channel) continue;
+      list.splice(i, 1);
+      sostenutoSet.delete(item.note);
+      finishNote(item.note, tick);
+    }
+  };
+
+  const endAllNotes = (tick, channel) => {
+    for (const stack of open.values()) {
+      const first = stack[0];
+      if (!first) continue;
+      if (channel !== null && first.channel !== channel) continue;
+      while (stack.length > 0) finishNote(stack.pop(), tick);
+    }
+    releaseHeld(pedalHeld, channel, tick);
+    releaseHeld(sostenutoHeld, channel, tick);
+    if (channel === null) sostenutoSet.clear();
+  };
+
+  const closeNote = (channel, note, tick) => {
+    const key = `${channel}:${note}`;
+    const stack = open.get(key);
+    if (!stack || stack.length === 0) return;
+    const started = stack.pop();
+    // 踏板：延音（CC64）让所有音延后松键；持音（CC66）只延长踩下时正在响的音
+    if (channels[channel].sustain) {
+      pedalHeld.push({ channel, note: started });
+      return;
+    }
+    if (sostenutoSet.has(started)) {
+      sostenutoHeld.push({ channel, note: started });
+      return;
+    }
+    finishNote(started, tick);
+  };
+
+  const applyRpn = (channel, tick) => {
+    const state = channels[channel];
+    const rpn = (state.rpnMsb << 7) | state.rpnLsb;
+    const data = (state.dataMsb << 7) | state.dataLsb;
+    if (rpn === RPN_BEND_RANGE) {
+      // 数据入口 MSB = 半音数，LSB = 音分（0~99）
+      state.bendRange = clamp(state.dataMsb + state.dataLsb / 100, 0, 24);
+      syncPitch(channel, tick);
+    } else if (rpn === RPN_FINE_TUNING) {
+      state.tuningCents = ((data - 8192) / 8192) * 100;
+      syncPitch(channel, tick);
+    } else if (rpn === RPN_COARSE_TUNING) {
+      state.tuningSemis = state.dataMsb - 64;
+      syncPitch(channel, tick);
+    }
+    // 其余 RPN（调音表、颤音深度…）没有对应实现：保留选择状态，不发声
+  };
+
+  const bumpData = (channel, tick, delta) => {
+    const state = channels[channel];
+    const data = clamp(((state.dataMsb << 7) | state.dataLsb) + delta, 0, 16383);
+    state.dataMsb = data >> 7;
+    state.dataLsb = data & 0x7f;
+    applyRpn(channel, tick);
+  };
+
+  const resetControllers = (channel, tick) => {
+    const state = channels[channel];
+    state.volume = 100;
+    state.expression = 127;
+    state.pan = 64;
+    state.bend = 8192;
+    state.bendRange = DEFAULT_BEND_RANGE;
+    state.tuningCents = 0;
+    state.tuningSemis = 0;
+    state.mod = 0;
+    state.pressure = 0;
+    state.sustain = false;
+    state.sostenuto = false;
+    state.rpnMsb = RPN_NONE;
+    state.rpnLsb = RPN_NONE;
+    state.nrpnMsb = RPN_NONE;
+    state.nrpnLsb = RPN_NONE;
+    state.dataMsb = 0;
+    state.dataLsb = 0;
+    syncAll(channel, tick);
+  };
+
+  const handleControl = (channel, controller, value, tick) => {
+    const state = channels[channel];
+    switch (controller) {
+      case CC.bankMsb:
+        state.bank = value;
+        break;
+      case CC.bankLsb:
+        // GeneralUser 的预设在 CC0（7 位）维度上分布；CC32 只在少数 GS 音源里用，忽略
+        break;
+      case CC.modWheel:
+        state.mod = value;
+        syncVibrato(channel, tick);
+        break;
+      case CC.volume:
+        state.volume = value;
+        syncGain(channel, tick);
+        break;
+      case CC.expression:
+        state.expression = value;
+        syncGain(channel, tick);
+        break;
+      case CC.pan:
+        // 单声道输出：声像无处可放，只记录（不影响发声，也不制造「左声道没声」的假象）
+        state.pan = value;
+        break;
+      case CC.sustain: {
+        const down = value >= PEDAL_DOWN;
+        const was = state.sustain;
+        state.sustain = down;
+        if (was && !down) releaseHeld(pedalHeld, channel, tick);
+        break;
+      }
+      case CC.sostenuto: {
+        const down = value >= PEDAL_DOWN;
+        const was = state.sostenuto;
+        state.sostenuto = down;
+        if (!was && down) {
+          // 踩下那一刻正在响的音进入「持音集合」
+          for (const stack of open.values()) {
+            for (const started of stack) {
+              if (started.channel === channel) sostenutoSet.add(started);
+            }
+          }
+        } else if (was && !down) {
+          releaseHeld(sostenutoHeld, channel, tick);
+          for (const started of [...sostenutoSet]) if (started.channel === channel) sostenutoSet.delete(started);
+        }
+        break;
+      }
+      case CC.portamento:
+      case CC.softPedal:
+        // 滑音 / 弱音踏板：解析了但当前合成器不实现（不影响后面事件的解释）
+        break;
+      case CC.dataEntryMsb:
+        state.dataMsb = value;
+        applyRpn(channel, tick);
+        break;
+      case CC.dataEntryLsb:
+        state.dataLsb = value;
+        applyRpn(channel, tick);
+        break;
+      case CC.dataIncrement:
+        bumpData(channel, tick, 1);
+        break;
+      case CC.dataDecrement:
+        bumpData(channel, tick, -1);
+        break;
+      case CC.rpnLsb:
+        state.rpnLsb = value;
+        state.nrpnMsb = RPN_NONE;
+        state.nrpnLsb = RPN_NONE;
+        break;
+      case CC.rpnMsb:
+        state.rpnMsb = value;
+        state.nrpnMsb = RPN_NONE;
+        state.nrpnLsb = RPN_NONE;
+        break;
+      case CC.nrpnLsb:
+        state.nrpnLsb = value;
+        state.rpnMsb = RPN_NONE;
+        state.rpnLsb = RPN_NONE;
+        break;
+      case CC.nrpnMsb:
+        state.nrpnMsb = value;
+        state.rpnMsb = RPN_NONE;
+        state.rpnLsb = RPN_NONE;
+        break;
+      case CC.allSoundOff:
+      case CC.allNotesOff:
+        // 两者都立刻收音：区别只在于「是否允许自然释放」，我们没有混响尾巴，处理成一样
+        endAllNotes(tick, channel);
+        break;
+      case CC.resetControllers:
+        resetControllers(channel, tick);
+        releaseHeld(pedalHeld, channel, tick);
+        break;
+      default:
+        // 混响 / 合唱 / 滤波 / 包络 / 音源专属控制器：没有对应实现，忽略
+        break;
+    }
+  };
+
+  const handleSysex = (message, tick) => {
+    if (message.type === 'gmReset' || message.type === 'gsReset' || message.type === 'xgReset') {
+      // GM / GS / XG 复位：通道状态回到 GM 缺省（音色 0、音量 100、弯音 0、踏板抬起）
+      endAllNotes(tick, null);
+      for (let channel = 0; channel < 16; channel += 1) {
+        channels[channel].program = 0;
+        channels[channel].bank = 0;
+        resetControllers(channel, tick);
+      }
+      masterGain = 1;
+      masterFineCents = 0;
+      masterCoarseSemis = 0;
+      syncEverything(tick);
+      return;
+    }
+    if (message.type === 'masterVolume') {
+      masterGain = message.value / 16383;
+      syncEverything(tick);
+      return;
+    }
+    if (message.type === 'masterFine') {
+      masterFineCents = ((message.value - 8192) / 8192) * 100;
+      syncEverything(tick);
+      return;
+    }
+    if (message.type === 'masterCoarse') {
+      // 14 位值、中心 8192：每 128 个数一个半音
+      masterCoarseSemis = message.value / 128 - 64;
+      syncEverything(tick);
+    }
+  };
+
+  for (const event of timeline) {
+    const tick = event.tick;
+    switch (event.kind) {
+      case 'noteOn': {
+        if (event.velocity === 0) {
+          closeNote(event.channel, event.note, tick);
+          break;
+        }
+        const key = `${event.channel}:${event.note}`;
+        const stack = open.get(key) ?? [];
+        stack.push({
+          channel: event.channel,
+          note: event.note,
+          velocity: event.velocity,
+          startTick: tick,
+          // 音色 / bank 在 note-on 那一刻快照：一个通道中途换音色时，前后音符各用各的
+          program: channels[event.channel].program,
+          // GM：10 通道（0-based 9）固定 bank 128 的标准鼓组
+          bank: event.channel === 9 ? 128 : channels[event.channel].bank,
+          volume: channels[event.channel].volume,
+        });
+        open.set(key, stack);
+        break;
+      }
+      case 'noteOff':
+        closeNote(event.channel, event.note, tick);
+        break;
+      case 'program':
+        channels[event.channel].program = event.program;
+        break;
+      case 'pitchBend':
+        channels[event.channel].bend = event.value;
+        syncPitch(event.channel, tick);
+        break;
+      case 'channelPressure':
+        channels[event.channel].pressure = event.pressure;
+        syncVibrato(event.channel, tick);
+        break;
+      case 'polyPressure': {
+        // 复音触后没有逐音的音量实现：按通道触后处理（GM/GS 里触后的惯例就是加颤音）
+        channels[event.channel].pressure = event.pressure;
+        syncVibrato(event.channel, tick);
+        break;
+      }
+      case 'control':
+        handleControl(event.channel, event.controller, event.value, tick);
+        break;
+      case 'sysex':
+        handleSysex(event.message, tick);
+        break;
+      default:
+        // tempo 已经在 tickToSecondsConverter 里处理
+        break;
+    }
+  }
+
+  // 曲末还按着的音（没写 note-off / 踏板一直没抬）：按「悬挂音符」处理，由 noteEndSeconds 夹短
+  const endTick = timeline.length > 0 ? timeline[timeline.length - 1].tick : 0;
+  const closeUnfinished = () => {
+    for (const stack of open.values()) {
+      while (stack.length > 0) {
+        const started = stack.pop();
+        started.unclosed = true;
+        finishNote(started, Math.max(endTick, started.startTick + 1));
+      }
+    }
+    for (const list of [pedalHeld, sostenutoHeld]) {
+      for (const item of list) {
+        item.note.unclosed = true;
+        finishNote(item.note, Math.max(endTick, item.note.startTick + 1));
+      }
+      list.length = 0;
+    }
+  };
+  closeUnfinished();
+
+  const output = [];
+  let durationSeconds = 0;
+  for (const note of notes) {
+    const start = toSeconds(note.startTick);
+    const end = noteEndSeconds(note, start, toSeconds);
+    if (!(end > start)) continue;
+    durationSeconds = Math.max(durationSeconds, end);
+    output.push({
+      start,
+      end,
+      channel: note.channel,
+      note: note.note,
+      velocity: note.velocity,
+      volume: note.volume,
+      program: note.program,
+      bank: note.bank,
+      unclosed: note.unclosed === true,
+    });
+  }
+
+  const toCurve = (list) => list.map((entry) => ({ time: toSeconds(entry.tick), value: entry.value }));
+
+  return {
+    notes: output,
+    controls: {
+      pitch: automation.pitch.map(toCurve),
+      gain: automation.gain.map(toCurve),
+      vibrato: automation.vibrato.map(toCurve),
+    },
+    durationSeconds,
+  };
+}
+
+/* ------------------------------ 控制曲线 ------------------------------ */
+
+const DEFAULT_TIMELINE = { pitch: 0, gain: 1, vibrato: 0 };
+
+/**
+ * 把三条控制曲线合并成「每个通道一条按时间排序的状态时间线」，并把秒换算成帧。
+ *
+ * 合并的理由：合成时每遇到一个时间点就要同时知道音高、增益、颤音深度。
+ * 三条曲线各自稀疏，逐条查询会在每个样本上做三次「找最后一个 <= 现在的事件」；
+ * 合并成一条后是「走到哪算到哪」的游标，一个音符每帧最多一次比较。
+ *
+ * @param {{ pitch?: unknown, gain?: unknown, vibrato?: unknown }|null} controls buildSong 的产物
+ * @param {number} sampleRate 输出采样率（16 kHz 或 44.1 kHz）
+ * @returns {Array<Array<{ frame: number, pitch: number, gain: number, vibrato: number }>>}
+ */
+export function automationTimelines(controls, sampleRate) {
+  const rate = Number(sampleRate) > 0 ? Number(sampleRate) : SAMPLE_RATE;
+  const source = controls && typeof controls === 'object' ? controls : {};
+  const buckets = ['pitch', 'gain', 'vibrato'];
+  const lists = buckets.map((name) => (Array.isArray(source[name]) ? source[name] : []));
+
+  const timelines = [];
+  for (let channel = 0; channel < 16; channel += 1) {
+    const [pitchList = [], gainList = [], vibratoList = []] = lists.map((bucket) => bucket[channel] ?? []);
+    const merged = [];
+    let state = { ...DEFAULT_TIMELINE };
+    let p = 0;
+    let g = 0;
+    let v = 0;
+    while (p < pitchList.length || g < gainList.length || v < vibratoList.length) {
+      const pTime = p < pitchList.length ? pitchList[p].time : Infinity;
+      const gTime = g < gainList.length ? gainList[g].time : Infinity;
+      const vTime = v < vibratoList.length ? vibratoList[v].time : Infinity;
+      const time = Math.min(pTime, gTime, vTime);
+      if (!Number.isFinite(time)) break;
+      if (p < pitchList.length && pitchList[p].time === time) {
+        state.pitch = pitchList[p].value;
+        p += 1;
+      }
+      if (g < gainList.length && gainList[g].time === time) {
+        state.gain = gainList[g].value;
+        g += 1;
+      }
+      if (v < vibratoList.length && vibratoList[v].time === time) {
+        state.vibrato = vibratoList[v].value;
+        v += 1;
+      }
+      const frame = Math.max(0, Math.round(time * rate));
+      const last = merged[merged.length - 1];
+      if (last && last.frame === frame) {
+        // 同一个时间点上有多条曲线变化（比如 CC7 和 CC11 都写在 tick 0）：合成一条
+        last.pitch = state.pitch;
+        last.gain = state.gain;
+        last.vibrato = state.vibrato;
+      } else {
+        merged.push({ frame, pitch: state.pitch, gain: state.gain, vibrato: state.vibrato });
+      }
+    }
+    timelines.push(merged);
+  }
+  return timelines;
+}
+
+/* ------------------------------- 合成 / 编码 ------------------------------- */
+
+const ENVELOPE = (preset, elapsed, held) => {
+  if (elapsed < preset.attack) return elapsed / preset.attack;
+  const onTime = Math.min(elapsed, held);
+  let level = 1;
+  if (preset.sustain < 1) {
+    level = preset.sustain + (1 - preset.sustain) * Math.exp(-(onTime - preset.attack) / preset.decay);
+  }
+  if (elapsed <= held) return level;
+  const release = elapsed - held;
+  if (release >= preset.release) return 0;
+  return level * (1 - release / preset.release);
+};
+
+/**
+ * 把一个 MIDI 文件合成成 WAV。
+ *
+ * @param {Blob|File} file
+ * @param {{ onProgress?: (ratio: number) => void, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ blob: Blob, durationMs: number, sampleRate: number, noteCount: number }>}
+ */
+export async function synthesizeMidiToWav(file, options = {}) {
+  const { onProgress, signal } = options;
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new Error('没有可合成的 MIDI 文件');
+  }
+  if (Number(file.size) > MAX_MIDI_BYTES) {
+    throw new Error('MIDI 文件超过 8 MB，浏览器合成会非常吃力，请按文件发送');
+  }
+  if (signal?.aborted) throw new Error('已取消');
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const tool = new MidiSynth(bytes, { onProgress, signal });
+  return tool.render();
+}
+
+class MidiSynth {
+  constructor(bytes, options = {}) {
+    this.bytes = bytes;
+    this.onProgress = options.onProgress;
+    this.signal = options.signal;
+  }
+
+  checkAbort() {
+    if (this.signal?.aborted) throw new Error('已取消');
+  }
+
+  /** 解析 + 合成 + 编码，返回 { blob, durationMs, sampleRate, noteCount } */
+  async render() {
+    this.checkAbort();
+    const parsed = parseMidi(this.bytes);
+    const song = buildSong(parsed);
+    const timelines = automationTimelines(song.controls, SAMPLE_RATE);
+
+    /** @type {Array<{ start: number, end: number, freq: number, velocity: number, preset: string, channel: number, note: number, seed: number }>} */
+    const voices = [];
+    let maxEnd = 0;
+
+    for (const note of song.notes) {
+      const start = note.start;
+      const end = note.end;
+      maxEnd = Math.max(maxEnd, end);
+      if (note.channel === 9) {
+        voices.push({
+          start,
+          end,
+          freq: 0,
+          velocity: note.velocity,
+          volume: note.volume,
+          preset: 'percussion',
+          channel: 9,
+          note: note.note,
+          // 确定性噪声种子：同一个鼓件每次合成的音色一致（采样帧号 × Knuth 乘数）
+          seed: Math.imul(Math.round(note.start * SAMPLE_RATE), 2654435761) ^ Math.imul(note.note, 97),
+        });
+        continue;
+      }
+      const midiNote = Math.max(0, Math.min(127, note.note));
+      const freq = 440 * 2 ** ((midiNote - 69) / 12);
+      if (!Number.isFinite(freq) || freq <= 0 || freq >= SAMPLE_RATE / 2) continue;
+      voices.push({
+        start,
+        end,
+        freq,
+        velocity: note.velocity,
+        preset: presetForProgram(note.program),
+        channel: note.channel,
+        note: midiNote,
+        seed: 0,
+      });
+    }
+
+    if (voices.length === 0) throw new Error('这个 MIDI 里没有可播放的音符');
+
+    const totalSeconds = Math.min(maxEnd + 0.4, MIDI_MAX_SECONDS);
+    if (maxEnd > MIDI_MAX_SECONDS) {
+      throw new Error(
+        `MIDI 长达 ${Math.round(maxEnd)} 秒，超过 ${Math.round(MIDI_MAX_SECONDS / 60)} 分钟的合成上限；请作为文件发送`,
+      );
+    }
+
+    const sampleCount = Math.max(SAMPLE_RATE, Math.ceil(totalSeconds * SAMPLE_RATE));
+    const mix = new Float32Array(sampleCount);
+    voices.sort((a, b) => a.start - b.start);
+
+    for (let index = 0; index < voices.length; index += 1) {
+      if ((index & 63) === 0) {
+        this.checkAbort();
+        this.onProgress?.(0.05 + (index / voices.length) * 0.85);
+        // 让出主线程：几百个音符的合成不应该卡住输入框
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      this.mixVoice(mix, voices[index], timelines[voices[index].channel]);
+    }
+
+    this.onProgress?.(0.93);
+    const wav = encodeWav(mix);
+    this.onProgress?.(1);
+    return {
+      blob: new Blob([wav], { type: 'audio/wav' }),
+      durationMs: Math.round((sampleCount / SAMPLE_RATE) * 1000),
+      sampleRate: SAMPLE_RATE,
+      noteCount: voices.length,
+    };
+  }
+
+  /**
+   * 把一个音源混进整首的样本缓冲。
+   *
+   * @param {Float32Array} mix
+   * @param {object} voice
+   * @param {Array<{ frame: number, pitch: number, gain: number, vibrato: number }>|undefined} timeline
+   *   这个通道的控制曲线（弯音轮 / 音量 / 表情 / 颤音）；没有就是默认值
+   */
+  mixVoice(mix, voice, timeline) {
+    const startSample = Math.max(0, Math.floor(voice.start * SAMPLE_RATE));
+    if (startSample >= mix.length) return;
+
+    if (voice.preset === 'percussion') {
+      this.mixPercussion(mix, voice, startSample);
+      return;
+    }
+
+    const preset = PRESETS[voice.preset] ?? PRESETS.piano;
+    const table = waveTable(voice.preset);
+    const baseStep = (voice.freq / SAMPLE_RATE) * TABLE_SIZE;
+    const held = voice.end - voice.start;
+    const tail = Math.min(preset.release, 0.5);
+    const lastSample = Math.min(mix.length, Math.ceil((voice.end + tail) * SAMPLE_RATE));
+
+    // 控制曲线游标：只取这个音符开始之后的事件（之前的最后一次状态就是初始值）
+    let controlIndex = 0;
+    let pitch = 0;
+    let gain = 1;
+    let vibrato = 0;
+    if (timeline) {
+      while (controlIndex < timeline.length && timeline[controlIndex].frame <= startSample) {
+        const entry = timeline[controlIndex];
+        pitch = entry.pitch;
+        gain = entry.gain;
+        vibrato = entry.vibrato;
+        controlIndex += 1;
+      }
+    }
+    const amplitudeOf = () => Math.min(1, (voice.velocity / 127) * gain) * 0.26;
+    const stepOf = (phase) => {
+      if (vibrato <= 0) return baseStep * 2 ** (pitch / 12);
+      const cents = (VIBRATO_CENTS * (vibrato / 127) * Math.sin(phase)) / 100;
+      return baseStep * 2 ** ((pitch + cents) / 12);
+    };
+
+    let phase = 0;
+    let lfoPhase = 0;
+    let step = stepOf(lfoPhase);
+    let amplitude = amplitudeOf();
+    let stepDirty = false;
+
+    for (let i = startSample; i < lastSample; i += 1) {
+      if (timeline && controlIndex < timeline.length && i >= timeline[controlIndex].frame) {
+        const entry = timeline[controlIndex];
+        pitch = entry.pitch;
+        gain = entry.gain;
+        vibrato = entry.vibrato;
+        controlIndex += 1;
+        amplitude = amplitudeOf();
+        stepDirty = true;
+      }
+      if (vibrato > 0 && (i & (MOD_SLICE - 1)) === 0) stepDirty = true;
+      if (stepDirty) {
+        step = stepOf(lfoPhase);
+        stepDirty = false;
+      }
+      if (vibrato > 0) lfoPhase += (2 * Math.PI * VIBRATO_RATE) / SAMPLE_RATE;
+
+      const elapsed = i / SAMPLE_RATE - voice.start;
+      const envelope = ENVELOPE(preset, elapsed, held);
+      if (envelope <= 0) continue;
+      mix[i] += table[phase & TABLE_MASK] * envelope * amplitude;
+      phase += step;
+    }
+  }
+
+  mixPercussion(mix, voice, startSample) {
+    // 通道 10（0-based 9）：不细分鼓件，只按音高给两种形态
+    const low = voice.note <= 40;
+    const decay = low ? 0.16 : 0.07;
+    // 鼓不改音高（弯音轮对鼓没有意义），但音量要跟着 CC7 走：缺省 100 = ×1.0
+    const volume = Math.min(2, Math.max(0, (voice.volume ?? 100) / 100));
+    const amplitude = (voice.velocity / 127) * (low ? 0.45 : 0.22) * volume;
+    const length = Math.min(mix.length, startSample + Math.ceil(SAMPLE_RATE * (decay * 4 + 0.05)));
+    let noise = voice.seed || 1;
+    let phase = 0;
+
+    for (let i = startSample; i < length; i += 1) {
+      const t = (i - startSample) / SAMPLE_RATE;
+      const envelope = Math.exp(-t / decay);
+      let value;
+      if (low) {
+        // 低频：短促下滑正弦，接近底鼓
+        const freq = 130 * Math.exp(-t / 0.035) + 45;
+        phase += (2 * Math.PI * freq) / SAMPLE_RATE;
+        value = Math.sin(phase) * envelope;
+      } else {
+        // 高频：确定性白噪声 + 高通感（相邻样本差）
+        noise = (Math.imul(noise, 1103515245) + 12345) & 0x7fffffff;
+        const current = noise / 0x3fffffff - 1;
+        noise = (Math.imul(noise, 1103515245) + 12345) & 0x7fffffff;
+        const next = noise / 0x3fffffff - 1;
+        value = (next - current) * 0.5 * envelope;
+      }
+      mix[i] += value * amplitude;
+    }
+  }
+}
+
+/**
+ * 只解析 MIDI，不做合成：给「用音色库合成」那条高质路线喂音符表 + 控制曲线。
+ *
+ * 和 `synthesizeMidiToWav` 共用同一套解析、事件整理与速度换算（tick→秒），
+ * 区别只在这里回到「音符 + 控制曲线」而不是直接出声 —— 采样合成要按 program/bank 去音色库查区，
+ * 那是 soundfont-synth.js 的事。
+ *
+ * v48 起返回值多了 `controls`：弯音轮、延音 / 持音踏板、音量、表情、颤音深度都在里面。
+ * 不传它的话，高质路线会把弯音轮当作没发生（v47 及以前就是这样：谱面上标了 bend 的曲子
+ * 会整首偏音），所以 actions.js 必须把它继续传下去。
+ *
+ * @param {Blob|File} file
+ * @returns {Promise<{ notes: Array<{ start: number, end: number, channel: number,
+ *   note: number, velocity: number, volume: number, program: number, bank: number }>,
+ *   controls: { pitch: Array<Array<{ time: number, value: number }>>,
+ *     gain: Array<Array<{ time: number, value: number }>>,
+ *     vibrato: Array<Array<{ time: number, value: number }>> },
+ *   durationSeconds: number }>}
+ */
+export async function readMidiNoteEvents(file) {
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new Error('没有可合成的 MIDI 文件');
+  }
+  if (Number(file.size) > MAX_MIDI_BYTES) {
+    throw new Error('MIDI 文件超过 8 MB，合成会非常吃力，请按文件发送');
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const parsed = parseMidi(bytes);
+  const song = buildSong(parsed);
+  if (song.notes.length === 0) throw new Error('这个 MIDI 里没有可播放的音符');
+  return { notes: song.notes, controls: song.controls, durationSeconds: song.durationSeconds };
+}
+
+/** Float32 单声道 → 16-bit PCM WAV（RIFF） */
+function encodeWav(samples) {
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const value = Math.abs(samples[i]);
+    if (value > peak) peak = value;
+  }
+  const gain = peak > 0.9 ? 0.9 / peak : 1;
+
+  const dataBytes = samples.length * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const writeAscii = (offset, text) => {
+    for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM 块大小
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // 单声道
+  view.setUint32(24, SAMPLE_RATE, true);
+  view.setUint32(28, SAMPLE_RATE * 2, true); // 字节率
+  view.setUint16(32, 2, true); // 块对齐
+  view.setUint16(34, 16, true); // 位深
+  writeAscii(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i += 1) {
+    let value = samples[i] * gain;
+    if (value > 1) value = 1;
+    else if (value < -1) value = -1;
+    view.setInt16(offset, Math.round(value * 32767), true);
+    offset += 2;
+  }
+  return new Uint8Array(buffer);
+}

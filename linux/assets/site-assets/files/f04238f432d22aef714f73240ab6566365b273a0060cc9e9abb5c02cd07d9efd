@@ -1,0 +1,14 @@
+/**
+ * 媒体缓存页（/settings/media-cache）。
+ *
+ * 从设置页「媒体缓存」那一行跳进来。为什么单独一页而不是在设置里就地展开：
+ * 展开后的文件清单（长文件名）会把设置页的网格列撑到 max-content，
+ * 窄屏（320–430px）直接横向溢出、右侧内容被裁掉。独立页面有自己的滚动容器，
+ * 文件名按宽度换行，设置页只保留一行统计。
+ */
+
+import { createMediaCachePage } from '../components/media-cache-panel.js';
+
+export function createMediaCacheView() {
+  return createMediaCachePage();
+}

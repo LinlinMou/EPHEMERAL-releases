@@ -1,0 +1,27 @@
+/* =============================================================================
+   触控端边界阻尼回弹（touch-overscroll.js 的样式配套）
+   -----------------------------------------------------------------------------
+   1) 只在触屏媒体查询下关掉原生橡皮筋 / 滚动链，避免和 JS 的 transform 位移
+      叠加成双倍效果；桌面端（鼠标滚轮、触控板、键盘、滚动条）媒体查询不匹配，
+      样式与改动前完全一致。
+   2) `will-change` 只在拖动/回弹期间由 JS 加类启用，结束后移除，不在桌面常驻。
+   3) 根选择器与 touch-overscroll.js 的 ROOT_SELECTOR 保持一致；子级滚动容器
+      （抽屉、弹层、搜索浮层、动态、代码块等）不在这里，避免误伤。
+   ========================================================================== */
+
+@media (hover: none) and (pointer: coarse) {
+  .chat__scroll,
+  .sessions,
+  .settings,
+  .manage,
+  .admin,
+  .user-page,
+  .auth__panel {
+    /* 原生回弹 / 滚动链关掉：回弹由 JS 的 transform + transition 负责 */
+    overscroll-behavior-y: none;
+  }
+
+  .is-touch-overscrolling {
+    will-change: transform;
+  }
+}

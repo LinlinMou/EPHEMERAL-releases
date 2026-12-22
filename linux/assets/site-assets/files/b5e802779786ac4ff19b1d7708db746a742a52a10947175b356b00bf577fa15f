@@ -1,0 +1,1685 @@
+/**
+ * 群相关对话框：建群 / 邀请 / 群设置 / 群公告 / 禁言 / 群名片 / 头衔。
+ *
+ * 约定：
+ *   - 全部复用 `openDialog()`（同一时间只允许一个，Esc / 遮罩关闭、忙碌态、错误内联回显）；
+ *   - 提交时直接把 actions 里的群动作 await 出去，失败由 openDialog 捕获并显示在对话框里，
+ *     不会出现「弹窗关了但操作失败」；
+ *   - 文案里反复说明「本项目没有用户目录，需要对方分享 ID」，避免用户以为能搜索。
+ *
+ * 所有用户输入都只通过 value / textContent 进入 DOM，不拼 HTML。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { avatarUrl, humanError, api, getToken } from '../api.js';
+import { shortId } from '../config.js';
+import { openConfirmDialog, openDialog } from './dialog.js';
+import { avatar } from './avatar.js';
+import { toast } from '../toast.js';
+import { groupConvKey, rawGroupIdOf } from '../conversation.js';
+import {
+  BAN_OPTIONS,
+  memberCard,
+  memberName,
+  memberTitle,
+  membersOf,
+  roleLabel,
+  selfMemberOf,
+} from '../groups.js';
+import { store } from '../store.js';
+import {
+  acceptGroupInvite,
+  addGroupBot,
+  approveGroupAccess,
+  banGroupMember,
+  createGroup,
+  declineGroupInvite,
+  disbandGroup,
+  inviteGroupMember,
+  leaveGroup,
+  refreshGroupMembers,
+  rejectGroupAccess,
+  removeGroupAvatar,
+  setGroupMemberCard,
+  setGroupMemberTitle,
+  updateGroupMeta,
+  uploadGroupAvatar,
+} from '../actions.js';
+
+const ID_PATTERN = /^[1-9]\d{4,19}$/;
+
+function idField(label, { placeholder = '对方的用户 ID（5–20 位数字）', value = '' } = {}) {
+  const input = el('input', {
+    class: 'input input--mono',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    maxlength: 64,
+    placeholder,
+    'aria-label': label,
+  });
+  input.value = value;
+  return { input, field: el('label', { class: 'field' }, el('span', { class: 'field__label', text: label }), input) };
+}
+
+function nameField(label, { placeholder = '', value = '', maxlength = 32 } = {}) {
+  const input = el('input', {
+    class: 'input',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    maxlength,
+    placeholder,
+    'aria-label': label,
+  });
+  input.value = value;
+  return input;
+}
+
+/** 「本项目没有用户目录」的统一说明 */
+function noDirectoryNote(extra) {
+  return el(
+    'div',
+    { class: 'notice' },
+    icon('user-plus', { size: 15 }),
+    el('span', {
+      text:
+        extra ??
+        '本项目没有用户目录接口（也不该有），所以邀请成员需要对方先把用户 ID 分享给你。你自己的 ID 可以在设置页复制。',
+    }),
+  );
+}
+
+function splitIds(raw) {
+  return String(raw ?? '')
+    .split(/[\s,，;；|]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/* --------------------------------- 建群 ---------------------------------- */
+
+export function openCreateGroupDialog() {
+  const nameInput = nameField('群名', { placeholder: '例如：周末爬山', maxlength: 32 });
+  const membersInput = el('textarea', {
+    class: 'input textarea',
+    rows: 4,
+    spellcheck: false,
+    placeholder: '每行一个用户 ID（可留空，建群后再邀请）',
+    'aria-label': '初始成员的用户 ID',
+  });
+
+  return openDialog({
+    title: '新建群聊',
+    desc: '群主是你自己。建群时最多可以顺带拉 100 个人进来，之后随时可以在群里继续邀请。',
+    body: [
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '群名' }), nameInput),
+      el(
+        'label',
+        { class: 'field' },
+        el('span', { class: 'field__label', text: '初始成员' }),
+        membersInput,
+        el('span', { class: 'settings__row-desc', text: '用空格、逗号或换行分隔；ID 不存在的人会被跳过。' }),
+      ),
+      noDirectoryNote(),
+      el('p', {
+        class: 'dialog__hint',
+        text: '群消息同样只保存在各自设备的本地 IndexedDB 里，服务端只做投递中转，不提供历史查询。',
+      }),
+    ],
+    confirmText: '创建群聊',
+    onSubmit: async () => {
+      const name = nameInput.value.trim();
+      if (!name) throw new Error('请填写群名');
+      if (Array.from(name).length > 32) throw new Error('群名最多 32 个字符');
+
+      const members = splitIds(membersInput.value);
+      if (members.length > 100) throw new Error('一次最多邀请 100 人');
+      for (const id of members) {
+        if (!ID_PATTERN.test(id)) throw new Error(`用户 ID 格式不对：${id}`);
+      }
+      await createGroup({ name, members });
+    },
+  });
+}
+
+/* -------------------------------- 邀请成员 -------------------------------- */
+
+/**
+ * 邀请成员（v75 重做）。
+ *
+ * 两条入口**并列**，不是互相替代：
+ *   1) 从好友里多选：`GET /api/friends`（api.friendOverview）→ 搜索过滤 → 勾选 → 邀请；
+ *      已在本群的人置灰并标「已在群」，不能重复勾选。
+ *   2) 按用户 ID 邀请：非好友 / 群主与管理员邀请任何人时仍然用这条（本项目没有用户目录，
+ *      对方需要把 ID 分享给你）。
+ *
+ * 好友列表只是快捷方式：**它加载失败不能阻塞按 ID 邀请**，失败时列表区显示原因 + 重试。
+ * 所有用户内容只走 textContent / 属性赋值。
+ */
+export function openInviteDialog({ groupId, groupName }) {
+  const { input, field } = idField('用户 ID');
+  const message = nameField('邀请附言（可选）', { placeholder: '比如：来这个群一起玩', maxlength: 200 });
+
+  const searchInput = el('input', {
+    class: 'input',
+    type: 'search',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: '搜索好友（名称或 ID）',
+    'aria-label': '搜索好友',
+  });
+
+  const friendList = el('div', { class: 'ginvite__list' });
+  const resultBox = el('div', { class: 'ginvite__result', role: 'status', hidden: true });
+  const friendHint = el('p', {
+    class: 'ginvite__hint',
+    text: '已在本群的好友会置灰并标「已在群」，不能重复邀请。',
+  });
+  const inviteBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm btn--primary', disabled: true, onClick: () => void inviteSelected() },
+    '邀请所选',
+  );
+
+  /** @type {Array<{id:string,name?:string,kind?:string,avatar_updated_at?:number|null}>} */
+  let friends = [];
+  const friendState = { status: 'idle', error: '' };
+  /** 已勾选的好友：id → friend 视图 */
+  const selected = new Map();
+  /** 本次对话框内已经成功发出邀请的 id */
+  const invited = new Set();
+  /** 行内节点的引用：勾选时只改这一行，不整表重建（否则键盘焦点会丢） */
+  const boxById = new Map();
+  const tagById = new Map();
+  let inviting = false;
+  let dialog = null;
+
+  function peerNow() {
+    return store.state.peers.get(groupConvKey(groupId)) ?? null;
+  }
+
+  /** 已在本群的人（含自己、含 Bot）：用来把好友行置灰 */
+  function inGroupIds() {
+    const set = new Set(membersOf(peerNow()).map((member) => String(member?.user_id ?? '')));
+    const meId = store.state.session?.user?.id;
+    if (meId) set.add(String(meId));
+    return set;
+  }
+
+  function syncInviteBtn() {
+    const count = selected.size;
+    inviteBtn.disabled = inviting || count === 0;
+    inviteBtn.textContent = count > 0 ? `邀请所选（${count}）` : '邀请所选';
+  }
+
+  function paintTag(id, inGroup) {
+    const tag = tagById.get(id);
+    if (!tag) return;
+    const picked = selected.has(id);
+    const isInvited = invited.has(id);
+    const text = inGroup ? '已在群' : isInvited ? '已邀请' : picked ? '已选' : '';
+    tag.textContent = text;
+    tag.hidden = !text;
+    tag.classList.toggle('ginvite__tag--picked', !inGroup && !isInvited && picked);
+    tag.classList.toggle('ginvite__tag--member', inGroup);
+  }
+
+  function rowFor(friend, inGroup) {
+    const id = String(friend.id);
+    const isInvited = invited.has(id);
+    const picked = selected.has(id);
+    const disabled = inGroup || isInvited;
+    const checkbox = el('input', {
+      type: 'checkbox',
+      'aria-label': `邀请 ${friend.name || `用户 ${shortId(id)}`}`,
+      dataset: { friendId: id },
+    });
+    checkbox.checked = picked;
+    checkbox.disabled = disabled || inviting;
+    const kind = friend.kind === 'bot' ? 'bot' : 'user';
+    const tag = el('span', { class: 'ginvite__tag', hidden: true });
+    const row = el(
+      'label',
+      {
+        class: `ginvite__row${inGroup ? ' ginvite__row--member' : ''}${isInvited ? ' ginvite__row--invited' : ''}`,
+        dataset: { friendId: id },
+      },
+      el('span', { class: 'checkbox' }, checkbox),
+      avatar({
+        name: friend.name ?? '',
+        seed: id,
+        kind,
+        size: 'sm',
+        ...(friend.avatar_updated_at ? { src: avatarUrl(kind, id, friend.avatar_updated_at) } : {}),
+      }),
+      el(
+        'span',
+        { class: 'ginvite__main' },
+        el(
+          'span',
+          { class: 'ginvite__name' },
+          el('span', { class: 'truncate', text: friend.name || `用户 ${shortId(id)}` }),
+          kind === 'bot' ? el('span', { class: 'badge' }, icon('bot', { size: 9 }), 'BOT') : null,
+        ),
+        el('span', { class: 'ginvite__id mono', text: shortId(id), title: id }),
+      ),
+      tag,
+    );
+    boxById.set(id, checkbox);
+    tagById.set(id, tag);
+    paintTag(id, inGroup);
+    return row;
+  }
+
+  function paintFriends() {
+    friendList.replaceChildren();
+    boxById.clear();
+    tagById.clear();
+
+    if (friendState.status === 'loading') {
+      friendList.append(el('p', { class: 'ginvite__state', text: '正在读取好友列表…' }));
+      syncInviteBtn();
+      return;
+    }
+    if (friendState.status === 'failed') {
+      friendList.append(
+        el(
+          'div',
+          { class: 'ginvite__state' },
+          el('p', { text: `好友列表读取失败：${friendState.error}` }),
+          el('p', {
+            class: 'ginvite__hint',
+            text: '好友列表只是快捷方式：上面的「用户 ID」仍然可以直接邀请，不受影响。',
+          }),
+          el(
+            'button',
+            { type: 'button', class: 'btn btn--sm', onClick: () => void loadFriends() },
+            icon('refresh-cw', { size: 13 }),
+            '重试',
+          ),
+        ),
+      );
+      syncInviteBtn();
+      return;
+    }
+
+    const inGroup = inGroupIds();
+    const keyword = searchInput.value.trim().toLowerCase();
+    const visible = friends.filter((friend) => {
+      if (!keyword) return true;
+      return (
+        String(friend.name ?? '').toLowerCase().includes(keyword) ||
+        String(friend.id ?? '').toLowerCase().includes(keyword)
+      );
+    });
+
+    if (friends.length === 0) {
+      friendList.append(
+        el('p', {
+          class: 'ginvite__state',
+          text: '你还没有好友。可以先把对方加为好友，或直接用上面的「用户 ID」邀请。',
+        }),
+      );
+    } else if (visible.length === 0) {
+      friendList.append(el('p', { class: 'ginvite__state', text: '没有匹配的好友。' }));
+    } else {
+      for (const friend of visible) friendList.append(rowFor(friend, inGroup.has(String(friend.id))));
+    }
+    syncInviteBtn();
+  }
+
+  async function loadFriends() {
+    friendState.status = 'loading';
+    friendState.error = '';
+    paintFriends();
+    try {
+      const token = getToken();
+      if (!token) throw new Error('登录已过期，请重新登录');
+      /**
+       * `/api/friends` 的响应是 `{ friends, incoming, outgoing, blocked }`；
+       * 这里只要 friends。api.js 由 Lead 独占，现成的方法是 friendOverview。
+       */
+      const data = await api.friendOverview(token);
+      friends = (Array.isArray(data?.friends) ? data.friends : []).filter(
+        (friend) => friend && typeof friend.id === 'string',
+      );
+      friendState.status = 'ready';
+    } catch (err) {
+      friendState.status = 'failed';
+      friendState.error = humanError(err);
+    }
+    paintFriends();
+  }
+
+  function showResult(okCount, failures) {
+    resultBox.hidden = false;
+    if (failures.length === 0) {
+      resultBox.className = 'ginvite__result';
+      resultBox.textContent = `已发出 ${okCount} 个邀请，等对方接受。群若开启进群审核，还要等管理员通过。`;
+      return;
+    }
+    resultBox.className = 'ginvite__result ginvite__result--warn';
+    resultBox.textContent = `已发出 ${okCount} 个邀请；${failures.length} 个失败：${failures.join('；')}`;
+  }
+
+  async function inviteSelected() {
+    if (inviting) return;
+    const targets = [...selected.values()];
+    if (targets.length === 0) return;
+    inviting = true;
+    inviteBtn.disabled = true;
+    for (const box of boxById.values()) box.disabled = true;
+    const note = message.value.trim();
+    const failures = [];
+    let okCount = 0;
+    for (const friend of targets) {
+      const id = String(friend.id);
+      try {
+        // 逐个邀请：服务端按人返回结果，不能整批假装成功
+        await inviteGroupMember(groupId, id, note);
+        invited.add(id);
+        selected.delete(id);
+        okCount += 1;
+      } catch (err) {
+        selected.delete(id);
+        failures.push(`${friend.name || id}：${humanError(err)}`);
+      }
+    }
+    inviting = false;
+    paintFriends();
+    showResult(okCount, failures);
+  }
+
+  // 勾选 / 取消勾选：只更新这一行的标签，不重绘整表
+  friendList.addEventListener('change', (event) => {
+    const box = event.target;
+    if (!(box instanceof HTMLInputElement) || box.type !== 'checkbox') return;
+    const id = box.dataset.friendId;
+    const friend = friends.find((item) => String(item.id) === id);
+    if (!friend || inviting) return;
+    if (box.checked) selected.set(id, friend);
+    else selected.delete(id);
+    paintTag(id, false);
+    syncInviteBtn();
+  });
+
+  searchInput.addEventListener('input', paintFriends);
+
+  const friendSection = el(
+    'div',
+    { class: 'ginvite' },
+    el('h3', { class: 'ginvite__head', text: '从好友中选择' }),
+    el('div', { class: 'search' }, icon('search', { size: 15 }), searchInput),
+    friendList,
+    resultBox,
+    el('div', { class: 'ginvite__foot' }, friendHint, inviteBtn),
+  );
+
+  dialog = openDialog({
+    title: '邀请成员',
+    desc: groupName
+      ? `邀请对方加入「${groupName}」。群成员都可以邀请好友；群主/管理员可以邀请任何人。`
+      : '群成员都可以邀请好友；群主/管理员可以邀请任何人。',
+    body: [
+      el('h3', { class: 'ginvite__head', text: '按用户 ID 邀请' }),
+      field,
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '附言' }), message),
+      el('p', {
+        class: 'dialog__hint',
+        text: '邀请发出后需要对方接受；群若开启进群审核，还要等管理员通过。Bot 主人可以直接把自己的 Bot 拉进群。',
+      }),
+      friendSection,
+      el(
+        'div',
+        { class: 'notice' },
+        icon('user-plus', { size: 15 }),
+        el('span', {
+          text:
+            '好友列表只显示你已经加过的人；邀请非好友仍然需要对方把用户 ID 分享给你（本项目没有用户搜索目录）。',
+        }),
+      ),
+    ],
+    confirmText: '发送邀请',
+    onSubmit: async () => {
+      const id = input.value.trim();
+      if (!ID_PATTERN.test(id)) throw new Error('用户 ID 应为 5–20 位十进制数字（不能以 0 开头）');
+      await inviteGroupMember(groupId, id, message.value.trim());
+    },
+  });
+
+  void loadFriends();
+  /**
+   * 「已在群」需要成员列表。刚进群 / 从会话头部直接点邀请时 peers 里可能还没有成员，
+   * 这里补拉一次，并在拿到后重绘列表；最多试 ~4 秒，对话框关掉就停（不留定时器）。
+   */
+  if (!peerNow()?.left && membersOf(peerNow()).length === 0) {
+    void refreshGroupMembers(groupId);
+    let tries = 0;
+    const tick = () => {
+      if (!dialog?.panel?.isConnected || tries >= 10) return;
+      if (membersOf(peerNow()).length > 0) {
+        paintFriends();
+        return;
+      }
+      tries += 1;
+      window.setTimeout(tick, 400);
+    };
+    window.setTimeout(tick, 400);
+  }
+
+  return dialog;
+}
+
+/* ------------------------------ 群邀请收件箱 ------------------------------ */
+
+function accessStatusText(status) {
+  return (
+    {
+      pending: '待接受',
+      review: '待审核',
+      accepted: '已通过',
+      declined: '已拒绝',
+      rejected: '未通过',
+      expired: '已过期',
+    }[status] ?? status
+  );
+}
+
+/**
+ * 我的群邀请 / 申请（设置页入口）。
+ * 只展示未决记录；接受后若群开启审核会变成「待审核」。
+ */
+export function openGroupInvitesInbox() {
+  const list = el('div', { class: 'gaccess__list' });
+
+  async function load() {
+    list.replaceChildren(el('p', { class: 'gaccess__empty', text: '正在读取…' }));
+    try {
+      const token = getToken();
+      if (!token) throw new Error('登录已过期');
+      const data = await api.groupInvites(token);
+      const incoming = Array.isArray(data?.incoming) ? data.incoming : [];
+      const outgoing = Array.isArray(data?.outgoing) ? data.outgoing : [];
+      list.replaceChildren();
+      if (incoming.length === 0 && outgoing.length === 0) {
+        list.append(el('p', { class: 'gaccess__empty', text: '暂时没有待处理的群邀请。' }));
+        return;
+      }
+      for (const request of incoming) {
+        list.append(
+          el(
+            'div',
+            { class: 'gaccess__item' },
+            el(
+              'div',
+              { class: 'gaccess__main' },
+              el('span', { class: 'gaccess__title', text: request.group?.name ?? '群聊' }),
+              el('span', {
+                class: 'gaccess__desc',
+                text: `${request.inviter?.name ?? '群成员'} 邀请你 · ${accessStatusText(request.status)}${request.message ? ` · ${request.message}` : ''}`,
+              }),
+            ),
+            el(
+              'div',
+              { class: 'gaccess__actions' },
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn--sm',
+                  onClick: async () => {
+                    try {
+                      await acceptGroupInvite(request.id);
+                      await load();
+                    } catch (err) {
+                      toast(humanError(err), { tone: 'danger' });
+                    }
+                  },
+                },
+                '接受',
+              ),
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn--ghost btn--sm',
+                  onClick: async () => {
+                    try {
+                      await declineGroupInvite(request.id);
+                      await load();
+                    } catch (err) {
+                      toast(humanError(err), { tone: 'danger' });
+                    }
+                  },
+                },
+                '拒绝',
+              ),
+            ),
+          ),
+        );
+      }
+      for (const request of outgoing) {
+        list.append(
+          el(
+            'div',
+            { class: 'gaccess__item gaccess__item--muted' },
+            el(
+              'div',
+              { class: 'gaccess__main' },
+              el('span', { class: 'gaccess__title', text: request.group?.name ?? '群聊' }),
+              el('span', {
+                class: 'gaccess__desc',
+                text: `${request.kind === 'join' ? '已申请加入' : '已邀请'} · ${request.applicant?.name ?? ''} · ${accessStatusText(request.status)}`,
+              }),
+            ),
+          ),
+        );
+      }
+    } catch (err) {
+      list.replaceChildren(el('p', { class: 'gaccess__empty', text: humanError(err) }));
+    }
+  }
+
+  const dialog = openDialog({
+    title: '群邀请',
+    desc: '别人邀请你入群、或你申请加入群的结果都在这里。接受邀请后仍可能要等管理员审核。',
+    body: [list],
+    cancelText: '关闭',
+    confirmText: '刷新',
+    // 刷新只重新拉列表，不能把面板关掉（点了刷新就退回设置页是 bug）
+    closeOnSubmit: false,
+    onSubmit: () => load(),
+  });
+  void load();
+  return dialog;
+}
+
+/* --------------------------- 群管理：审核/规则/拉黑 --------------------------- */
+
+/**
+ * 群主/管理员的进群管理面板。
+ * 三段：待审核申请、进群审核规则（人工/关键词/模型）、群黑名单。
+ */
+export function openGroupAccessDialog({ peer }) {
+  const groupId = rawGroupIdOf(peer?.id);
+  const group = peer?.group ?? {};
+  if (!groupId || !['owner', 'admin'].includes(group.my_role)) {
+    return openDialog({
+      title: '群管理',
+      desc: '只有群主与管理员可以管理进群审核与黑名单。',
+      body: [el('p', { class: 'dialog__hint', text: '你可以先看看成员列表，或让群主把你设为管理员。' })],
+      cancelText: '关闭',
+      confirmText: '知道了',
+      onSubmit: () => {},
+    });
+  }
+
+  const requests = el('div', { class: 'gaccess__list' });
+  const ruleBox = el('div', { class: 'gaccess__rule' });
+  const blocks = el('div', { class: 'gaccess__list' });
+  const blockInput = el('input', {
+    class: 'input input--mono',
+    placeholder: '要拉黑的用户 ID',
+    'aria-label': '要拉黑的用户 ID',
+  });
+
+  async function loadAll() {
+    const token = getToken();
+    if (!token) return;
+    try {
+      const [reqData, ruleData, blockData] = await Promise.all([
+        api.groupAccessRequests(token, groupId),
+        api.groupJoinRule(token, groupId),
+        api.groupBlocks(token, groupId),
+      ]);
+      renderRequests(Array.isArray(reqData?.items) ? reqData.items : []);
+      renderRule(ruleData?.rule ?? { mode: 'off', keywords: [] });
+      renderBlocks(Array.isArray(blockData?.items) ? blockData.items : []);
+    } catch (err) {
+      requests.replaceChildren(el('p', { class: 'gaccess__empty', text: humanError(err) }));
+    }
+  }
+
+  function renderRequests(items) {
+    requests.replaceChildren();
+    if (items.length === 0) {
+      requests.append(el('p', { class: 'gaccess__empty', text: '没有待审核的申请。' }));
+      return;
+    }
+    for (const item of items) {
+      requests.append(
+        el(
+          'div',
+          { class: 'gaccess__item' },
+          el(
+            'div',
+            { class: 'gaccess__main' },
+            el('span', { class: 'gaccess__title', text: `${item.applicant?.name ?? '用户'} · ${item.applicant?.id ?? ''}` }),
+            el('span', {
+              class: 'gaccess__desc',
+              text: `${item.kind === 'join' ? '申请加入' : '受邀'} · ${item.message || '没有理由'}${item.review_note ? ` · ${item.review_note}` : ''}`,
+            }),
+          ),
+          el(
+            'div',
+            { class: 'gaccess__actions' },
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn--sm',
+                onClick: async () => {
+                  try {
+                    await approveGroupAccess(item.id);
+                    await loadAll();
+                  } catch (err) {
+                    toast(humanError(err), { tone: 'danger' });
+                  }
+                },
+              },
+              '通过',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn--ghost btn--sm',
+                onClick: async () => {
+                  const reason = window.prompt('拒绝理由（可留空）', '');
+                  if (reason === null) return;
+                  try {
+                    await rejectGroupAccess(item.id, reason.trim());
+                    await loadAll();
+                  } catch (err) {
+                    toast(humanError(err), { tone: 'danger' });
+                  }
+                },
+              },
+              '拒绝',
+            ),
+          ),
+        ),
+      );
+    }
+  }
+
+  /**
+   * 极简开关（与群设置里的 .switch 同一套外观/语义）。
+   * @param {{ checked?: boolean, label: string }} options
+   * @returns {{ node: HTMLElement, readonly checked: boolean }}
+   */
+  function createSwitch({ checked = false, label }) {
+    const node = el('button', {
+      type: 'button',
+      class: 'switch',
+      role: 'switch',
+      'aria-checked': checked ? 'true' : 'false',
+      'aria-label': label,
+    });
+    node.addEventListener('click', () => {
+      if (node.disabled) return;
+      const next = node.getAttribute('aria-checked') !== 'true';
+      node.setAttribute('aria-checked', next ? 'true' : 'false');
+    });
+    return {
+      node,
+      get checked() {
+        return node.getAttribute('aria-checked') === 'true';
+      },
+    };
+  }
+
+  /**
+   * 进群审核规则（v75）。
+   *
+   * 三种非 LLM 档位只显示「审核方式 / 关键词」；**提示词与 API 配置只在 mode=llm 时渲染**
+   * （完全不进 DOM，不是 disabled）。LLM 档位可以选「使用站点统一 LLM」：
+   *   - 站点已配置 → 开关可用；开启后隐藏本群 API 配置（地址/模型/Key），提交 use_site_llm:true；
+   *   - 站点未配置（site_llm_available=false）→ 开关禁用 + 明确提示。
+   * 服务端契约见 docs/handoff/v75-plan.md §3.6。
+   */
+  function renderRule(rule) {
+    const currentMode = ['off', 'manual', 'keyword', 'llm'].includes(rule?.mode) ? rule.mode : 'off';
+    const mode = el(
+      'select',
+      { class: 'input', 'aria-label': '审核方式' },
+      ...[
+        ['off', '关闭审核（接受邀请/申请即入群）'],
+        ['manual', '人工审核'],
+        ['keyword', '关键词审核（命中即通过，否则转人工）'],
+        ['llm', '模型审核（失败自动转人工）'],
+      ].map(([value, label]) => {
+        const option = el('option', { value, text: label });
+        if (currentMode === value) option.selected = true;
+        return option;
+      }),
+    );
+    // select 选中态在部分浏览器里只认 value 赋值，这里再兜一次
+    mode.value = currentMode;
+
+    const keywords = el('input', {
+      class: 'input',
+      placeholder: '关键词，用逗号分隔（最多 20 个）',
+      'aria-label': '关键词',
+    });
+    keywords.value = (rule?.keywords ?? []).join(', ');
+
+    const prompt = el('textarea', {
+      class: 'input textarea',
+      rows: 3,
+      maxlength: 1000,
+      placeholder: '给模型的补充规则（可留空）',
+      'aria-label': '模型审核提示',
+    });
+    prompt.value = rule?.prompt ?? '';
+    const baseUrl = el('input', {
+      class: 'input input--mono',
+      placeholder: 'API 地址（OpenAI 兼容，如 https://api.example.com/v1）',
+      'aria-label': 'API 地址',
+    });
+    baseUrl.value = rule?.api_base_url ?? '';
+    const model = el('input', {
+      class: 'input input--mono',
+      placeholder: '模型名',
+      'aria-label': '模型名',
+    });
+    model.value = rule?.api_model ?? '';
+    const key = el('input', {
+      class: 'input input--mono',
+      type: 'password',
+      placeholder: rule?.api_key_hint
+        ? `API Key（已存，尾号 ${rule.api_key_hint}；留空不改）`
+        : 'API Key（可留空）',
+      'aria-label': 'API Key',
+    });
+
+    // 站点是否配置了统一 LLM：字段缺失时按「无法确认」处理，不谎报成已配置
+    const siteKnown = typeof rule?.site_llm_available === 'boolean';
+    const siteAvailable = rule?.site_llm_available === true;
+    const siteSwitch = createSwitch({ checked: Boolean(rule?.use_site_llm), label: '使用站点统一 LLM' });
+    const siteRow = el(
+      'div',
+      { class: 'gset__row gaccess__switch' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title', text: '使用站点统一 LLM' }),
+        el('span', {
+          class: 'settings__row-desc',
+          text: '开启后审核改用站点配置的统一 LLM，不再使用本群的 API 地址与 Key；审核失败仍会转人工。',
+        }),
+      ),
+      siteSwitch.node,
+    );
+
+    const llmBox = el('div', { class: 'gaccess__llm' });
+
+    /** 按当前 mode / 站点开关重算 LLM 区块：非 llm 时整块清空（不是 disabled） */
+    function syncLlm() {
+      const isLlm = mode.value === 'llm';
+      llmBox.hidden = !isLlm;
+      if (!isLlm) {
+        llmBox.replaceChildren();
+        return;
+      }
+      const useSite = siteSwitch.checked;
+      siteSwitch.node.disabled = !siteAvailable;
+      siteSwitch.node.setAttribute('aria-disabled', siteAvailable ? 'false' : 'true');
+      const nodes = [siteRow];
+      if (!siteAvailable) {
+        nodes.push(
+          el('p', {
+            class: 'gaccess__warn',
+            text: siteKnown
+              ? '站点未配置统一 LLM，请让管理员配置或改用本群 API'
+              : '暂时无法确认站点是否配置了统一 LLM，先按未配置处理；可以让管理员检查站点 LLM 设置。',
+          }),
+        );
+      }
+      nodes.push(
+        el('label', { class: 'field' }, el('span', { class: 'field__label', text: '提示词' }), prompt),
+      );
+      if (useSite) {
+        nodes.push(
+          el('p', {
+            class: 'gaccess__hint',
+            text: '使用站点统一 LLM 时，本群的提示词与 API 配置都不生效（服务端会忽略它们）。',
+          }),
+        );
+      } else {
+        nodes.push(
+          el('label', { class: 'field' }, el('span', { class: 'field__label', text: 'API 地址' }), baseUrl),
+          el('label', { class: 'field' }, el('span', { class: 'field__label', text: '模型' }), model),
+          el('label', { class: 'field' }, el('span', { class: 'field__label', text: 'API Key' }), key),
+          el('p', {
+            class: 'gaccess__hint',
+            text: 'API Key 由服务端钥匙串加密保存；留空表示不修改已存的 Key。',
+          }),
+        );
+      }
+      llmBox.replaceChildren(...nodes);
+    }
+
+    mode.addEventListener('change', syncLlm);
+    // createSwitch 的内部 click 先更新 aria-checked，再进这里重算（监听顺序保证）
+    siteSwitch.node.addEventListener('click', syncLlm);
+
+    const saveBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm',
+        onClick: async () => {
+          const token = getToken();
+          if (!token) return;
+          const modeValue = mode.value;
+          const list = keywords.value
+            .split(/[,，;；\s]+/)
+            .map((item) => item.trim())
+            .filter(Boolean);
+          if (list.length > 20) {
+            toast('关键词最多 20 个', { tone: 'warn' });
+            return;
+          }
+          if (modeValue === 'keyword' && list.length === 0) {
+            toast('关键词审核至少需要一个关键词', { tone: 'warn' });
+            return;
+          }
+
+          /**
+           * 只提交当前模式下可见的字段：
+           *   - 非 llm：不提交 prompt / api_* / use_site_llm，服务端保留原有值；
+           *   - llm + 站点统一：只提交 use_site_llm:true（服务端会忽略本群 prompt/api_*）；
+           *   - llm + 本群 API：校验必填后提交。
+           */
+          const patch = { mode: modeValue, keywords: list };
+          if (modeValue === 'llm') {
+            const useSite = siteSwitch.checked;
+            patch.use_site_llm = useSite;
+            if (!useSite) {
+              const apiBase = baseUrl.value.trim();
+              const apiModel = model.value.trim();
+              if (!apiBase || !apiModel) {
+                toast(
+                  '模型审核需要填写 API 地址与模型名；也可以改用站点统一 LLM',
+                  { tone: 'warn' },
+                );
+                return;
+              }
+              patch.prompt = prompt.value.trim() || null;
+              patch.api_base_url = apiBase;
+              patch.api_model = apiModel;
+              if (key.value.trim()) patch.api_key = key.value.trim();
+            }
+          }
+
+          try {
+            await api.updateGroupJoinRule(token, groupId, patch);
+            toast('审核规则已保存', { tone: 'ok' });
+            key.value = '';
+            await loadAll();
+          } catch (err) {
+            toast(humanError(err), { tone: 'danger' });
+          }
+        },
+      },
+      '保存规则',
+    );
+
+    ruleBox.replaceChildren(
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '审核方式' }), mode),
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '关键词' }), keywords),
+      llmBox,
+      saveBtn,
+    );
+    syncLlm();
+  }
+
+  function renderBlocks(items) {
+    blocks.replaceChildren();
+    if (items.length === 0) {
+      blocks.append(el('p', { class: 'gaccess__empty', text: '黑名单为空。' }));
+      return;
+    }
+    for (const item of items) {
+      blocks.append(
+        el(
+          'div',
+          { class: 'gaccess__item' },
+          el(
+            'div',
+            { class: 'gaccess__main' },
+            el('span', { class: 'gaccess__title', text: `${item.name} · ${item.id}` }),
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--ghost btn--sm',
+              onClick: async () => {
+                const token = getToken();
+                if (!token) return;
+                try {
+                  await api.unblockGroupUser(token, groupId, item.id);
+                  await loadAll();
+                } catch (err) {
+                  toast(humanError(err), { tone: 'danger' });
+                }
+              },
+            },
+            '解除',
+          ),
+        ),
+      );
+    }
+  }
+
+  const body = el(
+    'div',
+    { class: 'gaccess scroll' },
+    el('h3', { class: 'gaccess__head', text: '待审核' }),
+    requests,
+    el('h3', { class: 'gaccess__head', text: '进群审核规则' }),
+    ruleBox,
+    el('h3', { class: 'gaccess__head', text: '群黑名单' }),
+    el(
+      'div',
+      { class: 'gaccess__add' },
+      blockInput,
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--sm',
+          onClick: async () => {
+            const token = getToken();
+            const id = blockInput.value.trim();
+            if (!token || !ID_PATTERN.test(id)) {
+              toast('用户 ID 格式不对', { tone: 'warn' });
+              return;
+            }
+            try {
+              await api.blockGroupUser(token, groupId, id);
+              blockInput.value = '';
+              await loadAll();
+            } catch (err) {
+              toast(humanError(err), { tone: 'danger' });
+            }
+          },
+        },
+        '拉黑',
+      ),
+    ),
+    blocks,
+  );
+
+  const dialog = openDialog({
+    title: `群管理 · ${peer.name}`,
+    desc: '进群审核与黑名单只影响这个群。拉黑会把已在群里的成员移出，之后邀请/申请都会被拒绝。',
+    body: [body],
+    cancelText: '关闭',
+    confirmText: '刷新',
+    // 同上：刷新是「重新读一遍」，不是「完成」——关掉面板会让管理员每次刷新都重开
+    closeOnSubmit: false,
+    onSubmit: () => loadAll(),
+  });
+  void loadAll();
+  return dialog;
+}
+
+/* -------------------------------- 群公告 --------------------------------- */
+
+export function openAnnouncementDialog({ groupId, group, canEdit }) {
+  const current = group?.announcement ?? '';
+
+  if (!canEdit) {
+    return openDialog({
+      title: '群公告',
+      desc: '仅群主与管理员可以修改群公告。',
+      body: [
+        el('div', {
+          class: 'gnotice__full',
+          text: current || '这个群还没有公告。',
+        }),
+      ],
+      cancelText: '关闭',
+      confirmText: '知道了',
+      onSubmit: () => {},
+    });
+  }
+
+  const textarea = el('textarea', {
+    class: 'input textarea',
+    rows: 6,
+    maxlength: 2000,
+    spellcheck: false,
+    placeholder: '写点什么给所有群成员看（最多 2000 字，清空即删除公告）',
+    'aria-label': '群公告内容',
+  });
+  textarea.value = current;
+
+  return openDialog({
+    title: '群公告',
+    desc: '公告会显示在群聊顶部，所有成员都能看到；修改时群里会出现一条系统提示。',
+    body: [
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '内容' }), textarea),
+    ],
+    confirmText: '保存公告',
+    onSubmit: async () => {
+      const value = textarea.value.trim();
+      if (Array.from(value).length > 2000) throw new Error('公告最多 2000 个字符');
+      await updateGroupMeta(groupId, { announcement: value });
+    },
+  });
+}
+
+/* -------------------------------- 群设置 --------------------------------- */
+
+/**
+ * 选图 → 裁剪 → 上传群头像（群主 / 管理员）。
+ *
+ * v77 修：这里以前是「隐藏 `<input type=file>` 的 change 里再调 `pickCroppedImage()`」——
+ * 那个函数**自己会再弹一次文件选择器**，于是用户选完图又弹一次（第二次在部分 WebView /
+ * 安卓客户端里还会被当成无手势的 `input.click()` 拦掉），表现为「点了更换群头像什么也没发生」。
+ * 现在与账号头像（views/settings.js）同一套：点按钮直接进裁剪器，只弹一次选择器。
+ *
+ * @param {string} rawGroupId 群号（也接受 `group:<群号>` 会话键，内部归一）
+ * @returns {Promise<number|null>} 新的 `avatar_updated_at`；用户取消时返回 null
+ */
+export async function pickAndUploadGroupAvatar(rawGroupId) {
+  const groupId = rawGroupIdOf(rawGroupId);
+  if (!groupId) throw new Error('缺少群号，无法更换群头像');
+  const { pickCroppedImage } = await import('./avatar-crop.js');
+  const cropped = await pickCroppedImage({
+    accept: 'image/png,image/jpeg,image/webp,image/gif',
+    aspect: 1,
+    maxSize: 512,
+    maxBytes: 512 * 1024,
+    title: '裁剪群头像',
+  });
+  if (!cropped) return null;
+  const data = await uploadGroupAvatar(groupId, cropped);
+  return Number(data?.avatar_updated_at) || Date.now();
+}
+
+export function openGroupSettingsDialog({ peer }) {
+  /**
+   * 群号（裸号）：群操作一律用裸群号，`peer.id` 也可能是 `group:<群号>` 会话键。
+   *
+   * 群资料优先读内存里的**最新** peer：调用方给的 `peer` 可能是会话设置页拼出来的
+   * 快照，打开对话框期间刚好收到 group.updated / 刚传完头像时，用旧快照会把已经变了的
+   * 角色、群名、头像版本又画回去（用户会以为「改了没生效」）。
+   */
+  const livePeer = store.state.peers.get(groupConvKey(rawGroupIdOf(peer?.id))) ?? peer;
+  const groupId = rawGroupIdOf(livePeer?.id ?? peer?.id);
+  const group = livePeer?.group ?? peer?.group ?? {};
+  const isOwner = group.my_role === 'owner';
+  const isAdmin = isOwner || group.my_role === 'admin';
+  const selfId = store.state.session?.user?.id ?? null;
+  const selfUsername = store.state.session?.user?.username ?? '';
+
+  const nameInput = nameField('群名', { value: group.name ?? '', maxlength: 32 });
+  const switchEl = el(
+    'button',
+    {
+      type: 'button',
+      class: 'switch',
+      role: 'switch',
+      'aria-checked': group.muted_all ? 'true' : 'false',
+      'aria-label': '全员禁言',
+    },
+  );
+  let mutedAll = Boolean(group.muted_all);
+  switchEl.addEventListener('click', () => {
+    mutedAll = !mutedAll;
+    switchEl.setAttribute('aria-checked', mutedAll ? 'true' : 'false');
+  });
+
+  // v37：默认私有群（不可被聚合搜索找到）；群主/管理员可显式打开
+  const searchSwitch = el('button', {
+    type: 'button',
+    class: 'switch',
+    role: 'switch',
+    'aria-checked': group.searchable ? 'true' : 'false',
+    'aria-label': '允许通过群搜索找到本群',
+  });
+  let searchable = Boolean(group.searchable);
+  searchSwitch.addEventListener('click', () => {
+    searchable = !searchable;
+    searchSwitch.setAttribute('aria-checked', searchable ? 'true' : 'false');
+  });
+
+  const avatarSlot = el('div', { class: 'gset__avatar' });
+
+  /** 上传中：连点会叠出多个系统文件窗口，也会让「更换」按钮看起来没反应 */
+  let avatarBusy = false;
+
+  async function changeAvatar() {
+    if (avatarBusy) return;
+    avatarBusy = true;
+    try {
+      const at = await pickAndUploadGroupAvatar(groupId);
+      if (!at) return; // 用户取消，不算失败
+      group.avatar_updated_at = at;
+      renderGroupAvatar();
+      toast('群头像已更新', { tone: 'ok' });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '群头像上传失败' });
+    } finally {
+      avatarBusy = false;
+    }
+  }
+
+  function renderGroupAvatar() {
+    const preview = avatar({
+      name: group.name ?? livePeer?.name ?? '群',
+      seed: groupId,
+      kind: 'group',
+      size: 'lg',
+      ...(group.avatar_updated_at
+        ? { src: avatarUrl('group', groupId, group.avatar_updated_at) }
+        : {}),
+    });
+    if (!isAdmin) {
+      avatarSlot.replaceChildren(preview);
+      return;
+    }
+    const button = el(
+      'button',
+      {
+        type: 'button',
+        class: 'settings__avatar-btn',
+        title: '更换群头像（PNG / JPEG / WebP / GIF，≤512KB；选择后可缩放 / 拖动裁剪）',
+        'aria-label': '更换群头像',
+        onClick: () => void changeAvatar(),
+      },
+      preview,
+      el('span', { class: 'settings__avatar-hint', text: avatarBusy ? '处理中…' : '更换' }),
+    );
+    const children = [button];
+    if (group.avatar_updated_at) {
+      children.push(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm',
+            onClick: async () => {
+              try {
+                await removeGroupAvatar(groupId);
+                group.avatar_updated_at = null;
+                renderGroupAvatar();
+                toast('群头像已移除', { tone: 'info' });
+              } catch (err) {
+                toast(humanError(err), { tone: 'danger', title: '移除失败' });
+              }
+            },
+          },
+          '移除',
+        ),
+      );
+    }
+    avatarSlot.replaceChildren(...children);
+  }
+  renderGroupAvatar();
+
+  /* ------------------------ 我在本群的昵称（群名片） ------------------------ */
+
+  /**
+   * 群名片 = OneBot 的 set_group_card。**每个人都能改自己的那条**（后端只要求是群成员），
+   * 所以这一行对所有成员可见，不像群名 / 全员禁言那样包在 isAdmin 分支里。
+   * 已退出 / 被移出的群不显示入口：不是成员时改名片一定会失败。
+   */
+  const cardValue = el('span', { class: 'gset__card-value' });
+
+  /**
+   * 读「我」在这个群的成员视图。
+   *
+   * 不用闭包里那个 peer 直接找成员：群设置打开期间可能刚好收到 group.members 帧，
+   * 那份数组会被整块替换；按会话键回查一次内存里的最新对象更稳。
+   */
+  function liveSelfMember() {
+    const live = store.state.peers.get(groupConvKey(groupId)) ?? peer;
+    return selfMemberOf(live, selfId);
+  }
+
+  /** @param {string|null} card 传 null 表示「成员列表还没拉到，当前名片未知」 */
+  function renderSelfCard(card) {
+    const known = typeof card === 'string';
+    const value = known ? card.trim() : '';
+    // 已知且为空才算「未设置」；未知时说「正在读取…」，不能谎报成「未设置」
+    cardValue.textContent = known ? value || '未设置（显示用户名）' : '正在读取…';
+    cardValue.classList.toggle('gset__card-value--muted', !value);
+    cardValue.title = value || (known ? '没有设置群名片时，群内显示你的用户名' : '正在读取成员列表');
+  }
+
+  function openSelfCardEditor() {
+    const mine = liveSelfMember();
+    // 成员列表还没拉到时也得能改：用会话里的用户名拼一个最小成员视图
+    // （openCardDialog 只用到 user_id 与当前群名片，昵称只用于标题）
+    const member = mine ?? {
+      user_id: selfId,
+      kind: 'user',
+      nickname: selfUsername,
+      display_name: selfUsername,
+    };
+    openCardDialog({
+      groupId,
+      member,
+      onSaved: () => {
+        /**
+         * openDialog 同一时间只留一个对话框：点「修改」时群设置已经被名片编辑顶掉了。
+         * 保存成功后把群设置按同一份数据重新打开 —— 用户回到原来的位置，
+         * 而且看到的就是刚保存的新昵称（而不是一个已经脱离文档的旧节点）。
+         */
+        openGroupSettingsDialog({ peer });
+      },
+    });
+  }
+
+  const cardRow = el(
+    'div',
+    { class: 'gset__card' },
+    el(
+      'div',
+      { class: 'settings__row-main' },
+      el('span', { class: 'settings__row-title', text: '我在本群的昵称' }),
+      cardValue,
+      el('span', {
+        class: 'settings__row-desc',
+        text: '只在这个群生效，对应 OneBot 的 set_group_card；留空保存即恢复显示用户名。',
+      }),
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm gset__card-btn',
+        title: '修改我在本群的昵称（群名片）',
+        onClick: openSelfCardEditor,
+      },
+      icon('pencil', { size: 13 }),
+      '修改',
+    ),
+  );
+
+  /* ------------------------------- 我的头衔（v75） ------------------------------- */
+
+  /**
+   * 群主可设自己的头衔。
+   *
+   * 服务端 v75 起允许群主给自己设头衔（旧版本只能给别人设），管理员仍然不能设自己的、
+   * 也不能动群主的；这里只给群主画入口，管理员改他人头衔的入口在成员面板里。
+   */
+  const titleValue = el('span', { class: 'gset__card-value' });
+
+  /** @param {string|null} title 传 null 表示「成员列表还没拉到，当前头衔未知」 */
+  function renderSelfTitle(title) {
+    const known = typeof title === 'string';
+    const value = known ? title.trim() : '';
+    titleValue.textContent = known ? value || '未设置' : '正在读取…';
+    titleValue.classList.toggle('gset__card-value--muted', !value);
+    titleValue.title = value || (known ? '还没有设置头衔' : '正在读取成员列表');
+  }
+
+  function openSelfTitleEditor() {
+    const mine = liveSelfMember();
+    const member = mine ?? {
+      user_id: selfId,
+      kind: 'user',
+      nickname: selfUsername,
+      display_name: selfUsername,
+    };
+    openTitleDialog({
+      groupId,
+      member,
+      onSaved: () => {
+        // 同一时间只允许一个对话框：保存后按同一份群数据重新打开群设置
+        openGroupSettingsDialog({ peer });
+      },
+    });
+  }
+
+  const titleRow = el(
+    'div',
+    { class: 'gset__card gset__card--title' },
+    el(
+      'div',
+      { class: 'settings__row-main' },
+      el('span', { class: 'settings__row-title', text: '我的头衔' }),
+      titleValue,
+      el('span', {
+        class: 'settings__row-desc',
+        text: '头衔会显示在这个群的成员列表里，只在这个群生效；留空保存即清除。',
+      }),
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm gset__card-btn',
+        title: '设置我在本群的头衔',
+        onClick: openSelfTitleEditor,
+      },
+      icon('crown', { size: 13 }),
+      '修改',
+    ),
+  );
+
+  /* -------------------------------- 群资料 -------------------------------- */
+
+  /** 群头像行：所有成员都看得到，只有群主 / 管理员能换（能不能换由 renderGroupAvatar 决定） */
+  const avatarRow = el(
+    'div',
+    { class: 'gset__row' },
+    el(
+      'div',
+      { class: 'settings__row-main' },
+      el('span', { class: 'settings__row-title', text: '群头像' }),
+      el('span', {
+        class: 'settings__row-desc',
+        text: isAdmin
+          ? '群主与管理员可以更换：点头像选图 → 缩放 / 拖动裁剪 → 自动上传。头像会展示在群列表与会话头部。'
+          : '只有群主与管理员可以更换。',
+      }),
+    ),
+    avatarSlot,
+  );
+
+  const body = [avatarRow];
+  // 已退出 / 被移出的群不显示群名片/头衔入口（不是成员了，服务端会拒绝）
+  if (!livePeer?.left) {
+    body.push(cardRow);
+    // 只有群主能设自己的头衔（管理员改他人头衔的入口在成员面板）
+    if (isOwner) body.push(titleRow);
+  }
+  if (isAdmin) {
+    body.push(
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '群名' }), nameInput),
+      el(
+        'div',
+        { class: 'gset__row' },
+        el(
+          'div',
+          { class: 'settings__row-main' },
+          el('span', { class: 'settings__row-title', text: '全员禁言' }),
+          el('span', {
+            class: 'settings__row-desc',
+            text: '开启后只有群主与管理员可以发言（成员仍可查看历史、撤回自己的消息）。',
+          }),
+        ),
+        switchEl,
+      ),
+      el(
+        'div',
+        { class: 'gset__row' },
+        el(
+          'div',
+          { class: 'settings__row-main' },
+          el('span', { class: 'settings__row-title', text: '允许被搜索' }),
+          el('span', {
+            class: 'settings__row-desc',
+            text: '开启后其他人能在「发现群」里搜到本群并申请加入；关闭时只能靠邀请或群号精确加入。默认关闭。',
+          }),
+        ),
+        searchSwitch,
+      ),
+    );
+  } else {
+    body.push(
+      el('p', {
+        class: 'dialog__hint',
+        text: '群名、公告与全员禁言由群主与管理员管理。你可以退出这个群，或先在成员面板里查看成员。',
+      }),
+    );
+  }
+
+  if (group.official === true) {
+    body.push(
+      el('p', {
+        class: 'dialog__hint',
+        text: '这是平台官方群（群号 10000）：群主是根管理员、管理员跟随平台管理员自动同步，不可解散；任何成员都可以自己退出。',
+      }),
+    );
+  }
+
+  body.push(
+    el('p', {
+      class: 'dialog__hint',
+      text: '群资料只影响这个群本身；聊天记录始终留在每个成员自己的设备上，解散或退出都不会删除任何人的本地历史。',
+    }),
+  );
+
+  const dialog = openDialog({
+    title: '群设置',
+    desc: `你在这个群里的身份：${roleLabel(group.my_role ?? 'member')}。`,
+    body,
+    cancelText: '关闭',
+    confirmText: isAdmin ? '保存' : '知道了',
+    onSubmit: async () => {
+      if (!isAdmin) return;
+      const name = nameInput.value.trim();
+      if (!name) throw new Error('群名不能为空');
+      const patch = {};
+      if (name !== group.name) patch.name = name;
+      if (mutedAll !== Boolean(group.muted_all)) patch.mutedAll = mutedAll;
+      if (searchable !== Boolean(group.searchable)) patch.searchable = searchable;
+      if (Object.keys(patch).length === 0) {
+        toast('没有需要保存的改动', { tone: 'info' });
+        return;
+      }
+      await updateGroupMeta(groupId, patch);
+    },
+  });
+
+  /**
+   * 群名片的初始显示。
+   *
+   * 成员列表还没拉到（刚进群 / 拉取失败）时，「我」的名片是未知的：
+   * 这时不能显示「未设置（显示用户名）」——那会让已经设过名片的人以为自己的名片丢了。
+   * 做法是先显示「正在读取…」，顺手拉一次成员列表，再短轮询几拍；
+   * 对话框关掉（节点脱离文档）或超过约 4 秒就停，不留定时器。
+   */
+  if (!livePeer?.left) {
+    const mine = liveSelfMember();
+    renderSelfCard(mine ? memberCard(mine) : null);
+    if (isOwner) renderSelfTitle(mine ? memberTitle(mine) : null);
+    if (!mine) {
+      void refreshGroupMembers(groupId);
+      let tries = 0;
+      const tick = () => {
+        if (!dialog.panel.isConnected || tries >= 10) return;
+        const latest = liveSelfMember();
+        if (latest) {
+          renderSelfCard(memberCard(latest));
+          if (isOwner) renderSelfTitle(memberTitle(latest));
+          return;
+        }
+        tries += 1;
+        window.setTimeout(tick, 400);
+      };
+      window.setTimeout(tick, 400);
+    }
+  }
+
+  return dialog;
+}
+
+/** 解散（群主）或退群（其他人）的危险确认 */
+export function openLeaveOrDisbandDialog({ peer }) {
+  const groupId = rawGroupIdOf(peer?.id);
+  const group = peer?.group ?? {};
+  const isOwner = group.my_role === 'owner';
+
+  /**
+   * 官方群（群号 10000）：由平台维护，**不可解散**。
+   * 群主是根管理员，点「解散」只给一句说明；普通成员仍可退出（退出后按群号 10000 重新加入）。
+   */
+  if (group.official === true && isOwner) {
+    return openConfirmDialog({
+      title: '官方群不可解散',
+      desc: '这是平台官方群，由平台维护；群主与管理员跟随平台账号角色自动同步，成员也不能被解散操作移除。如果你想退出，需要先把根管理员身份转交出去（本版本不支持）。',
+      confirmText: '知道了',
+      danger: false,
+      onConfirm: async () => {},
+    });
+  }
+
+  if (isOwner) {
+    return openConfirmDialog({
+      title: `解散「${peer.name}」`,
+      desc: '解散后所有成员都会收到通知，群从所有人的列表里消失。本地聊天记录不会被删除，仍可在这台设备上查看。',
+      confirmText: '解散群聊',
+      onConfirm: async () => {
+        await disbandGroup(groupId);
+      },
+    });
+  }
+
+  return openConfirmDialog({
+    title: `退出「${peer.name}」`,
+    desc: group.official === true
+      ? '退出后不再收到这个群的消息；本地聊天记录仍保留在这台设备上。想回来时搜索群号 10000 重新加入，或让群成员邀请你。'
+      : '退出后不再收到这个群的消息；本地聊天记录仍保留在这台设备上。重新加入需要群成员再次邀请。',
+    confirmText: '退出群聊',
+    onConfirm: async () => {
+      await leaveGroup(groupId);
+    },
+  });
+}
+
+/* -------------------------------- 成员操作 -------------------------------- */
+
+export function openBanDialog({ groupId, member }) {
+  let picked = BAN_OPTIONS[0].seconds;
+  const options = el('div', { class: 'gban__opts', role: 'radiogroup', 'aria-label': '禁言时长' });
+
+  for (const option of BAN_OPTIONS) {
+    const button = el(
+      'button',
+      {
+        type: 'button',
+        class: 'gban__opt',
+        role: 'radio',
+        'aria-checked': option.seconds === picked ? 'true' : 'false',
+        dataset: { seconds: option.seconds },
+        onClick: () => {
+          picked = option.seconds;
+          for (const item of options.children) {
+            item.setAttribute('aria-checked', item === button ? 'true' : 'false');
+          }
+        },
+      },
+      option.release ? icon('volume-x', { size: 13 }) : icon('clock', { size: 13 }),
+      option.label,
+    );
+    options.append(button);
+  }
+
+  return openDialog({
+    title: `禁言 ${memberName(member)}`,
+    desc: '被禁言的成员不能发送消息，但仍能查看历史。群主与管理员不受全员禁言影响。',
+    body: [options],
+    confirmText: '确定',
+    onSubmit: async () => {
+      await banGroupMember(groupId, member.user_id, picked);
+    },
+  });
+}
+
+/**
+ * 群名片编辑（对应 OneBot 的 set_group_card）。
+ *
+ * 权限在后端：群主 / 管理员可以改别人（群主自己的不能改），**任何人都能改自己的**；
+ * Bot 没有群名片（展示名就是 Bot 名称），前端不给入口，服务端也会拒绝。
+ *
+ * @param {{ groupId: string, member: object, onSaved?: (card: string) => void }} params
+ *   onSaved 拿到的是**已 trim 的最终值**（空串 = 恢复显示用户名），用于就地刷新调用方界面。
+ */
+export function openCardDialog({ groupId, member, onSaved }) {
+  const meId = store.state.session?.user?.id ?? null;
+  const isSelf = Boolean(meId) && member?.user_id === meId;
+  const input = nameField('群名片', {
+    value: memberCard(member),
+    maxlength: 32,
+    placeholder: '留空恢复为用户名',
+  });
+
+  return openDialog({
+    // 改自己时用产品文案；管理员改别人时保留「群名片 · 某某」以便确认对象
+    title: isSelf ? '我在本群的昵称' : `群名片 · ${memberName(member)}`,
+    desc: isSelf
+      ? '群名片只在这个群生效（对应 OneBot 的 set_group_card），不会改你的账号用户名。'
+      : '群名片只在这个群生效（对应 OneBot 的 set_group_card），不会改对方的账号用户名。',
+    body: [
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '群名片' }), input),
+      el('p', {
+        class: 'dialog__hint',
+        text: '留空保存即恢复显示用户名。群名片会和你在群里的消息、成员列表、@ 候选项一起显示；Bot 没有群名片，展示名就是 Bot 名称。',
+      }),
+    ],
+    confirmText: '保存',
+    onSubmit: async () => {
+      const value = input.value.trim();
+      if (Array.from(value).length > 32) throw new Error('群名片最多 32 个字符');
+      await setGroupMemberCard(groupId, member.user_id, value);
+      // 保存成功后由动作层统一 toast「群名片已更新」，这里只负责让调用方就地刷新
+      onSaved?.(value);
+    },
+  });
+}
+
+/**
+ * 专属头衔（v75）。
+ *
+ * 权限（服务端 groups/service.ts#setTitle 为准）：
+ *   - 群主可以设自己的头衔，也可以设他人的；
+ *   - 群管理员可以设他人的头衔，但**不能设群主的**（自己的也不走这条）；
+ *   - Bot 没有头衔。
+ * 成员面板 / 群设置只给「有这个权限」的人画入口，这里负责表单与提交。
+ *
+ * @param {{ groupId: string, member: object, onSaved?: (title: string) => void }} params
+ *   onSaved 拿到的是**已 trim 的最终值**（空串 = 清除头衔），用于重新打开群设置等调用方刷新。
+ */
+export function openTitleDialog({ groupId, member, onSaved }) {
+  const meId = store.state.session?.user?.id ?? null;
+  const isSelf = Boolean(meId) && member?.user_id === meId;
+  const input = nameField('头衔', {
+    value: memberTitle(member),
+    maxlength: 32,
+    placeholder: '例如：首席潜水员（留空清除）',
+  });
+
+  return openDialog({
+    title: isSelf ? '我的头衔' : `专属头衔 · ${memberName(member)}`,
+    desc: isSelf
+      ? '头衔会显示在这个群的成员列表里，只在这个群生效；留空保存即清除。'
+      : '头衔会显示在这个群的成员列表里；群主与管理员可以设置他人的头衔，管理员不能修改群主。',
+    body: [
+      el('label', { class: 'field' }, el('span', { class: 'field__label', text: '头衔' }), input),
+      el('p', {
+        class: 'dialog__hint',
+        text: '头衔只是这个群里的展示文字（最多 32 个字符），不会改账号昵称或群名片。',
+      }),
+    ],
+    confirmText: '保存',
+    onSubmit: async () => {
+      const value = input.value.trim();
+      if (Array.from(value).length > 32) throw new Error('头衔最多 32 个字符');
+      await setGroupMemberTitle(groupId, member.user_id, value);
+      // 保存成功后由动作层统一 toast「头衔已更新」，这里只负责让调用方就地刷新
+      onSaved?.(value);
+    },
+  });
+}
+
+/** 把 Bot 拉进群：在成员面板里是一个下拉选择，这里只在需要报错时统一文案 */
+export async function tryAddGroupBot(groupId, botId) {
+  try {
+    await addGroupBot(groupId, botId);
+  } catch (err) {
+    toast(humanError(err), { tone: 'danger', title: '拉 Bot 失败' });
+  }
+}

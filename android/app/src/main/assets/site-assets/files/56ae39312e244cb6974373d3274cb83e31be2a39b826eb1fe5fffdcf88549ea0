@@ -1,0 +1,260 @@
+/**
+ * 最小 WebM（EBML）封装器：把 WebCodecs 编出来的 **Opus 裸包**包成一个能直接播的 .webm。
+ *
+ * ── 为什么需要它 ─────────────────────────────────────────────────────────────
+ * `AudioEncoder` 只吐裸 Opus 帧，没有容器；`<audio>` 播不了裸帧。浏览器里唯一现成的
+ * 容器封装是 `MediaRecorder`，而它只能**实时**工作（1 秒音频 = 1 秒等待）。要非实时
+ * 压缩就必须自己封一个容器，这里实现 WebM 的最小子集：
+ *
+ *   EBML 头 → Segment { Info（含 Duration）、Tracks（A_OPUS + OpusHead）、Cluster* }
+ *
+ * ── 相比 MediaRecorder 的 WebM，这里多了什么 ────────────────────────────────
+ * 1) **写入了 Duration**：MediaRecorder 的流式 WebM 没有时长，`audio.duration` 是
+ *    Infinity，所以全站一直靠「录制时实测的 durationMs」兜着；离线封装知道总时长，
+ *    顺手补上，播放器侧就有了真正的 metadata。
+ * 2) **没有 SeekHead / Cues / 未知长度 Segment**：语音条是线性播放，不需要索引；
+ *    省掉这些以后，10 秒的语音条容器开销从 ~1–2 KB 降到 ~100 字节。
+ *
+ * ── 兼容性 ─────────────────────────────────────────────────────────────────
+ * 只写 Opus（A_OPUS）+ 单声道（多声道也能写，但语音条永远单声道）。
+ * Cluster 用「块相对时间码 int16」，所以每 30 秒切一个 Cluster（int16 上限 32767ms）。
+ *
+ * 这个文件不认识 AudioEncoder、不认识 DOM：只把「时间码 + 字节」变成 Uint8Array，
+ * 因此可以单独测试。
+ */
+
+/** EBML 元素 ID（带自身的长度标记位，按最小字节数写出） */
+const ID = {
+  EBML: 0x1a45dfa3,
+  EBMLVersion: 0x4286,
+  EBMLReadVersion: 0x42f7,
+  EBMLMaxIDLength: 0x42f2,
+  EBMLMaxSizeLength: 0x42f3,
+  DocType: 0x4282,
+  DocTypeVersion: 0x4287,
+  DocTypeReadVersion: 0x4285,
+  Segment: 0x18538067,
+  Info: 0x1549a966,
+  TimecodeScale: 0x2ad7b1,
+  MuxingApp: 0x4d80,
+  WritingApp: 0x5741,
+  Duration: 0x4489,
+  Tracks: 0x1654ae6b,
+  TrackEntry: 0xae,
+  TrackNumber: 0xd7,
+  TrackUID: 0x73c5,
+  TrackType: 0x83,
+  FlagLacing: 0x9c,
+  CodecID: 0x86,
+  CodecPrivate: 0x63a2,
+  DefaultDuration: 0x23e383,
+  Audio: 0xe1,
+  SamplingFrequency: 0xb5,
+  Channels: 0x9f,
+  Cluster: 0x1f43b675,
+  Timecode: 0xe7,
+  SimpleBlock: 0xa3,
+};
+
+/** 一个 Cluster 里的相对时间码是 int16（毫秒），留点余量，30 秒一切 */
+const CLUSTER_MS = 30_000;
+/** TimecodeScale = 1e6 → 时间码单位是毫秒 */
+const TIMECODE_SCALE_MS = 1_000_000;
+const APP_NAME = 'qiniao';
+
+/* ------------------------------- EBML 基础 -------------------------------- */
+
+/** 元素 ID 按最小字节数写出（ID 自带长度标记，不能再加前缀） */
+function idBytes(id) {
+  const bytes = [];
+  let value = id;
+  while (value > 0) {
+    bytes.unshift(value & 0xff);
+    value = Math.floor(value / 256);
+  }
+  return Uint8Array.from(bytes);
+}
+
+/**
+ * 尺寸用 EBML 的 VINT 编码：首字节的最高位是「长度标记」。
+ * 宽度 w 能表示 0 … 2^(7w)-2（全 1 是「未知长度」保留值），所以按需加宽。
+ */
+function sizeBytes(size) {
+  let width = 1;
+  while (width < 8 && size >= 2 ** (7 * width) - 1) width += 1;
+  const out = new Uint8Array(width);
+  let value = size;
+  for (let i = width - 1; i >= 0; i -= 1) {
+    out[i] = value & 0xff;
+    value = Math.floor(value / 256);
+  }
+  out[0] |= 1 << (8 - width);
+  return out;
+}
+
+function concat(parts) {
+  let total = 0;
+  for (const part of parts) total += part.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+/** 元素 = ID + 尺寸 + 载荷 */
+function element(id, payload) {
+  return concat([idBytes(id), sizeBytes(payload.length), payload]);
+}
+
+/** 无符号整数：最短大端表示（至少 1 字节） */
+function uint(value) {
+  const bytes = [];
+  let remaining = Math.max(0, Math.round(value));
+  do {
+    bytes.unshift(remaining & 0xff);
+    remaining = Math.floor(remaining / 256);
+  } while (remaining > 0);
+  return Uint8Array.from(bytes);
+}
+
+function float64(value) {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setFloat64(0, value, false);
+  return out;
+}
+
+function int16(value) {
+  const out = new Uint8Array(2);
+  new DataView(out.buffer).setInt16(0, Math.max(-32768, Math.min(32767, Math.round(value))), false);
+  return out;
+}
+
+function utf8(text) {
+  return new TextEncoder().encode(text);
+}
+
+/* -------------------------------- OpusHead -------------------------------- */
+
+/**
+ * 自己拼一个 OpusHead（RFC 7845 的 Identification Header，19 字节）。
+ * 只有在浏览器没有通过 `decoderConfig.description` 给出来的时候才用；
+ * preSkip 用 libopus 的默认 lookahead（6.5ms @48k = 312 采样）。
+ */
+export function buildOpusHead({ channels = 1, inputSampleRate = 48000, preSkip = 312 } = {}) {
+  const head = new Uint8Array(19);
+  head.set(utf8('OpusHead'), 0);
+  const view = new DataView(head.buffer);
+  view.setUint8(8, 1); // version
+  view.setUint8(9, channels);
+  view.setUint16(10, preSkip, true);
+  view.setUint32(12, inputSampleRate, true);
+  view.setInt16(16, 0, true); // output gain
+  view.setUint8(18, 0); // channel mapping family
+  return head;
+}
+
+/* --------------------------------- 封装 ---------------------------------- */
+
+/**
+ * @param {{
+ *   packets: Array<{ data: Uint8Array, timeMs: number }>,
+ *   durationMs: number,
+ *   codecPrivate?: Uint8Array | null,
+ *   sampleRate?: number,
+ *   channels?: number,
+ *   frameMs?: number,
+ * }} input
+ * @returns {Uint8Array} 完整的 .webm 文件字节
+ */
+export function muxOpusWebM({
+  packets,
+  durationMs,
+  codecPrivate = null,
+  sampleRate = 48000,
+  channels = 1,
+  frameMs = 20,
+}) {
+  if (!Array.isArray(packets) || packets.length === 0) {
+    throw new Error('muxOpusWebM: no packets');
+  }
+
+  const ebmlHeader = element(
+    ID.EBML,
+    concat([
+      element(ID.EBMLVersion, uint(1)),
+      element(ID.EBMLReadVersion, uint(1)),
+      element(ID.EBMLMaxIDLength, uint(4)),
+      element(ID.EBMLMaxSizeLength, uint(8)),
+      element(ID.DocType, utf8('webm')),
+      element(ID.DocTypeVersion, uint(4)),
+      element(ID.DocTypeReadVersion, uint(2)),
+    ]),
+  );
+
+  const info = element(
+    ID.Info,
+    concat([
+      element(ID.TimecodeScale, uint(TIMECODE_SCALE_MS)),
+      element(ID.MuxingApp, utf8(APP_NAME)),
+      element(ID.WritingApp, utf8(APP_NAME)),
+      // Duration 的单位是 TimecodeScale（这里就是毫秒）
+      element(ID.Duration, float64(Math.max(1, Math.round(durationMs)))),
+    ]),
+  );
+
+  const tracks = element(
+    ID.Tracks,
+    element(
+      ID.TrackEntry,
+      concat([
+        element(ID.TrackNumber, uint(1)),
+        element(ID.TrackUID, uint(1)),
+        element(ID.TrackType, uint(2)), // 2 = audio
+        element(ID.FlagLacing, uint(0)),
+        element(ID.CodecID, utf8('A_OPUS')),
+        element(ID.CodecPrivate, codecPrivate ?? buildOpusHead({ channels, inputSampleRate: sampleRate })),
+        element(ID.DefaultDuration, uint(frameMs * 1e6)), // 纳秒
+        element(
+          ID.Audio,
+          concat([
+            element(ID.SamplingFrequency, float64(sampleRate)),
+            element(ID.Channels, uint(channels)),
+          ]),
+        ),
+      ]),
+    ),
+  );
+
+  // Cluster：每块是 SimpleBlock（track 1、相对时间码、keyframe 标记）
+  const clusters = [];
+  let current = null;
+  for (const packet of packets) {
+    const timeMs = Math.max(0, Math.round(packet.timeMs || 0));
+    if (!current || timeMs - current.timecode > CLUSTER_MS) {
+      current = { timecode: timeMs, blocks: [] };
+      clusters.push(current);
+    }
+    const relative = timeMs - current.timecode;
+    current.blocks.push(
+      element(
+        ID.SimpleBlock,
+        concat([
+          Uint8Array.of(0x81), // track number 1（VINT）
+          int16(relative),
+          Uint8Array.of(0x80), // keyframe（音频每块都是关键帧）
+          packet.data,
+        ]),
+      ),
+    );
+  }
+
+  const clusterBytes = clusters.map((cluster) =>
+    element(ID.Cluster, concat([element(ID.Timecode, uint(cluster.timecode)), ...cluster.blocks])),
+  );
+
+  const segment = element(ID.Segment, concat([info, tracks, ...clusterBytes]));
+  return concat([ebmlHeader, segment]);
+}

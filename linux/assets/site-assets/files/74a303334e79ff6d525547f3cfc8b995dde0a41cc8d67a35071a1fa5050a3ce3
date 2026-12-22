@@ -1,0 +1,1536 @@
+/**
+ * 聊天记录本地导出 / 导入 + 上云前的极限无损压缩（零依赖、零构建、纯 ES Module）。
+ *
+ * ── 为什么单独一个文件 ──────────────────────────────────────────────────────
+ * 服务端没有消息表（见 docs/roadmap-v12.md §0）：聊天记录的**唯一**副本就在本机
+ * IndexedDB 里。backup.js 提供的是「加密备份」——ZIP + 上传 / 7 天过期；
+ * 这里提供的是**用户自己的文件**：永不过期、可以拷到 U 盘、可以直接丢给另一台设备，
+ * 并且用比 ZIP 更省的方式（deflate-raw + 统一容器头）压到极限再落盘。
+ * 两者互不覆盖：backup.js 的容器是 'EIMBAK01'，这里的加密容器是 'EIMH'，
+ * 文件头天然可区分（见 detect 逻辑），不会互相误读。
+ *
+ * ── 明文 / 压缩容器（'EIMZ'）───────────────────────────────────────────────
+ *   +--------+---------+--------------------------------------+
+ *   | 'EIMZ' | ver(1B) | body                                 |
+ *   +--------+---------+--------------------------------------+
+ *   ver = 1  body = deflate-raw(UTF-8 JSON)   ← CompressionStream('deflate-raw')
+ *   ver = 0  body = UTF-8 JSON 原文           ← 浏览器没有 CompressionStream 时的回退
+ *   ver = 2  body = 带媒体段的载荷（v19）：
+ *              u32le jsonLen + deflate-raw(UTF-8 JSON)
+ *              u16le mediaCount + [ u32le idLen + id + u32le byteLen + bytes ]…
+ *            媒体字节**不进 JSON**（base64 要多花 33%，而且会让整个字符串爆内存），
+ *            直接按长度前缀拼在后面。旧版本读到 ver=2 会明确报「版本过新」。
+ * 读取端两种都支持；另外**没有魔数**的字节会被当成「纯 JSON 文本」（version 0 的
+ * 另一种形态，也兼容用户手工导出的 .json），再退一步还会尝试整段 raw-deflate。
+ *
+ * ── 加密容器（'EIMH'）─────────────────────────────────────────────────────
+ *   0      4      5         21          33
+ *   +------+------+----------+-----------+------------------------------+
+ *   |'EIMH'| ver=1| salt(16B)| iv(12B)   | AES-256-GCM(ciphertext+tag)  |
+ *   +------+------+----------+-----------+------------------------------+
+ *   KDF  = PBKDF2-SHA256，iterations = 150000（固定在版本 1 里，不随文件走）
+ *   AAD  = 前 33 字节 header（把 magic/version/salt/iv 一起绑进去，防篡改/降级）
+ *   tag  = 128 bit，附在密文末尾（Web Crypto 的输出形态）
+ *
+ * ── 安全约束（与 backup.js 一致，绝不放松）────────────────────────────────
+ *   1) 密码只存在于本次调用的内存里：不写 localStorage / IndexedDB / DOM 之外的地方，
+ *      不 console.log，不上传；忘记密码 = 无法恢复。
+ *   2) 解密失败只回一句「密码不正确，或这个文件已损坏」，不区分「密码错」与「密文被改」，
+ *      不把 OperationError / 内部参数抛给界面（避免成为 oracle）。
+ *   3) 只接受 ≤ 200MB 的文件（MAX_IMPORT_BYTES），避免一次性 arrayBuffer 把标签页撑爆。
+ *   4) 加密必须 Web Crypto（HTTPS / localhost）；不可用时明确报错，绝不退化成明文。
+ *   5) 导入只允许同一 owner（本地库按账号物理隔离），防止把别人的历史混进当前账号。
+ *
+ * ── 与 backup.js 的集成 ───────────────────────────────────────────────────
+ *   backup.js 在打包上云前调用 `compressForCloud(data)` 得到 Uint8Array，
+ *   再走原有的 AES-GCM 加密上传；恢复时用 `decompressJson(bytes)` 还原对象。
+ *   压缩失败时 compressForCloud 返回**原始 JSON 字节**，读取端同样能解析
+ *   （没有 'EIMZ' 魔数 → 直接 JSON.parse），所以压缩永远是可选的优化，不会让旧备份读不出来。
+ */
+
+import { readSession } from './api.js';
+import * as db from './db.js';
+import { convKeyOfPeer, groupConvKey, groupIdOfConv, isGroupConv } from './conversation.js';
+import { assertHistoryOwner, historySelection, readHistoryScope } from './history-scope.js';
+import { mediaIdFrom } from './media.js';
+
+/* ------------------------------- 格式常量 -------------------------------- */
+
+/** 明文记录文件的 format 字段（与 backup.js 的 'ephemeral-chat-backup' 明确区分） */
+export const HISTORY_FORMAT = 'eim.history';
+/** 明文记录文件的结构版本 */
+export const HISTORY_FILE_VERSION = 1;
+
+/** 压缩容器：4 字节魔数 + 1 字节版本 */
+const Z_MAGIC = 'EIMZ';
+const Z_VERSION_DEFLATE = 1;
+const Z_VERSION_RAW = 0;
+/** v19：JSON 段 + 媒体段（见文件头） */
+const Z_VERSION_MEDIA = 2;
+/** 同上，但 JSON 段没压缩（浏览器没有 CompressionStream 时的回退） */
+const Z_VERSION_MEDIA_RAW = 3;
+const Z_HEADER_BYTES = Z_MAGIC.length + 1; // 5
+
+/** 加密容器：magic + version + salt + iv */
+const H_MAGIC = 'EIMH';
+const H_VERSION = 1;
+const KDF_PBKDF2_SHA256 = 1;
+/** 需求固定值：PBKDF2-SHA256 迭代次数（写在版本 1 里，读取端不信任文件里的参数） */
+const KDF_ITERATIONS = 150_000;
+const SALT_BYTES = 16;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+const H_HEADER_BYTES = H_MAGIC.length + 1 + SALT_BYTES + IV_BYTES; // 33
+
+/** backup.js 的容器魔数：误选文件时给一句能看懂的提示 */
+const BACKUP_MAGIC = 'EIMBAK01';
+
+/** 导出密码强度（字符数，非字节；NFKC 归一后按码点计数） */
+export const MIN_HISTORY_PASSWORD_CHARS = 8;
+const MAX_PASSWORD_CHARS = 256;
+
+/** 导入文件体积上限：默认 200MB（超出直接拒绝，不读进内存）。
+ *  v19 起导出会附带媒体缓存，文件可能大得多，所以上限提到 512MB；
+ *  仍然是一次性读进内存，超大文件浏览器自己会先拦一道。 */
+export const MAX_IMPORT_BYTES = 512 * 1024 * 1024;
+/** 单次导出附带的媒体字节上限（超过的部分不附带，导出后会给一句提示） */
+export const MAX_EXPORT_MEDIA_BYTES = 192 * 1024 * 1024;
+/** 单次导入的消息条数上限（防止构造文件把本地库塞爆） */
+const MAX_IMPORT_MESSAGES = 400_000;
+/** 单事务写入条数：既能跑满 IDB，又不会让一次事务占用太久 */
+const WRITE_BATCH = 2_000;
+
+/** 本机「使用说明」等伪会话一律不参与导出 / 导入（跨设备没有意义） */
+const LOCAL_PEER_PREFIX = 'local:';
+/** kv 里可能沾到凭据的键名：导出时一律剔掉（宁缺勿漏） */
+const SENSITIVE_KV_KEY_RE = /token|secret|password|passwd|credential|private|session/i;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/* --------------------------------- 小工具 --------------------------------- */
+
+function codepointLength(value) {
+  return Array.from(String(value ?? '')).length;
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function isWebCryptoAvailable() {
+  return Boolean(window.crypto?.subtle && window.crypto?.getRandomValues);
+}
+
+function requireWebCrypto() {
+  if (!isWebCryptoAvailable()) {
+    throw new Error(
+      '当前页面无法使用 Web Crypto。浏览器只在 HTTPS 或 localhost 下提供加密 API，' +
+        '请改用 https:// 或 http://localhost 打开后再导出加密文件。',
+    );
+  }
+  return window.crypto;
+}
+
+/**
+ * 校验并归一化导出密码。
+ * NFKC 归一的原因：中文/日文输入法可能给出全角或组合字符，同一串密码在不同设备上
+ * 会派生出不同密钥（backup.js 踩过同样的坑）。
+ *
+ * @param {string} password
+ * @returns {string} 归一化后的密码
+ */
+export function validateHistoryPassword(password) {
+  if (typeof password !== 'string' || password.length === 0) throw new Error('请输入导出密码');
+  const normalized = password.normalize('NFKC');
+  const length = codepointLength(normalized);
+  if (length < MIN_HISTORY_PASSWORD_CHARS) {
+    throw new Error(`密码至少 ${MIN_HISTORY_PASSWORD_CHARS} 个字符`);
+  }
+  if (length > MAX_PASSWORD_CHARS) throw new Error(`密码不能超过 ${MAX_PASSWORD_CHARS} 个字符`);
+  return normalized;
+}
+
+/** 判断字节流是否以某个纯 ASCII 魔数开头 */
+function hasAsciiMagic(bytes, magic) {
+  if (!bytes || bytes.byteLength < magic.length) return false;
+  for (let i = 0; i < magic.length; i += 1) {
+    if (bytes[i] !== magic.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/**
+ * 把各种字节输入统一成 Uint8Array。
+ * 兼容 subarray 视图（byteOffset 必须一起带上，否则会读到别人的数据）。
+ *
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView|Blob} input
+ * @returns {Promise<Uint8Array>}
+ */
+async function toUint8Array(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  if (input && typeof input.arrayBuffer === 'function') {
+    return new Uint8Array(await input.arrayBuffer());
+  }
+  throw new Error('需要 Uint8Array / ArrayBuffer / Blob 形式的字节数据');
+}
+
+/** 解析 JSON 文本；错误信息对用户友好，不抛出原始 SyntaxError */
+function parseJsonText(text) {
+  const body = String(text ?? '').replace(/^\uFEFF/, '');
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error('文件内容不是有效的 JSON（可能已损坏，或者不是本应用导出的记录文件）');
+  }
+}
+
+/* ------------------------- deflate-raw 压缩 / 解压 ------------------------- */
+
+/**
+ * deflate-raw 压缩。
+ * @param {Uint8Array} bytes
+ * @returns {Promise<Uint8Array|null>} 不可用（或失败）时返回 null，由调用方回退
+ */
+async function deflateRaw(bytes) {
+  if (typeof CompressionStream !== 'function') return null;
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    // 有些实现认 CompressionStream 这个名字但不支持 'deflate-raw'
+    return null;
+  }
+}
+
+/** 解压后明文上限（256 MB），防止构造极高压缩比的 deflate 炸弹把标签页 OOM */
+const MAX_INFLATE_BYTES = 256 * 1024 * 1024;
+
+/**
+ * deflate-raw 解压（带输出字节上限）。
+ * @param {Uint8Array} bytes
+ * @returns {Promise<Uint8Array|null>} 不支持或数据损坏/超限时返回 null
+ */
+async function inflateRaw(bytes) {
+  if (typeof DecompressionStream !== 'function') return null;
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > MAX_INFLATE_BYTES) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把 JSON 文本打包成 'EIMZ' 容器。
+ * @param {string} text
+ * @returns {Promise<Uint8Array>}
+ */
+async function packText(text) {
+  const raw = encoder.encode(text);
+  const compressed = await deflateRaw(raw);
+  const version = compressed ? Z_VERSION_DEFLATE : Z_VERSION_RAW;
+  const body = compressed ?? raw;
+  const out = new Uint8Array(Z_HEADER_BYTES + body.byteLength);
+  out.set(encoder.encode(Z_MAGIC), 0);
+  out[Z_MAGIC.length] = version;
+  out.set(body, Z_HEADER_BYTES);
+  return out;
+}
+
+/* --------------------------- 载荷打包（v2：带媒体） -------------------------- */
+
+function writeU16(bytes, offset, value) {
+  bytes[offset] = value & 0xff;
+  bytes[offset + 1] = (value >>> 8) & 0xff;
+}
+
+function writeU32(bytes, offset, value) {
+  bytes[offset] = value & 0xff;
+  bytes[offset + 1] = (value >>> 8) & 0xff;
+  bytes[offset + 2] = (value >>> 16) & 0xff;
+  bytes[offset + 3] = (value >>> 24) & 0xff;
+}
+
+function readU16(bytes, offset) {
+  return bytes[offset] | (bytes[offset + 1] << 8);
+}
+
+function readU32(bytes, offset) {
+  return (
+    (bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)) >>>
+    0
+  );
+}
+
+/**
+ * 'EIMZ' + version 2：JSON 段 + 媒体段。
+ *
+ * 为什么媒体不塞进 JSON：base64 要多花 33%，而一个几百 MB 的字符串还很容易
+ * 直接把标签页撑爆。按长度前缀拼在后面，体积是 1:1，解析也只是一次 subarray。
+ *
+ * @param {string} text JSON 文本
+ * @param {Array<{ id: string, bytes: Uint8Array }>} media
+ * @returns {Promise<Uint8Array>}
+ */
+async function packPayload(text, media) {
+  const raw = encoder.encode(text);
+  const compressed = await deflateRaw(raw);
+  const jsonBody = compressed ?? raw;
+  const version = compressed ? Z_VERSION_MEDIA : Z_VERSION_MEDIA_RAW;
+
+  const entries = [];
+  let total = Z_HEADER_BYTES + 4 + jsonBody.byteLength + 2;
+  for (const item of media) {
+    const idBytes = encoder.encode(String(item?.id ?? ''));
+    const bytes = item?.bytes;
+    if (!idBytes.byteLength || !bytes?.byteLength) continue;
+    entries.push({ idBytes, bytes });
+    total += 4 + idBytes.byteLength + 4 + bytes.byteLength;
+  }
+
+  const out = new Uint8Array(total);
+  out.set(encoder.encode(Z_MAGIC), 0);
+  out[Z_MAGIC.length] = version;
+
+  let offset = Z_HEADER_BYTES;
+  writeU32(out, offset, jsonBody.byteLength);
+  offset += 4;
+  out.set(jsonBody, offset);
+  offset += jsonBody.byteLength;
+
+  writeU16(out, offset, entries.length);
+  offset += 2;
+  for (const entry of entries) {
+    writeU32(out, offset, entry.idBytes.byteLength);
+    offset += 4;
+    out.set(entry.idBytes, offset);
+    offset += entry.idBytes.byteLength;
+    writeU32(out, offset, entry.bytes.byteLength);
+    offset += 4;
+    out.set(entry.bytes, offset);
+    offset += entry.bytes.byteLength;
+  }
+  return out;
+}
+
+/**
+ * 解析导出的载荷（v0 / v1 / v2 都认）。
+ *
+ * @returns {Promise<{ data: any, media: Array<{ id: string, bytes: Uint8Array }> }>}
+ */
+async function unpackPayload(input) {
+  if (!hasAsciiMagic(input, Z_MAGIC)) {
+    // 没有魔数：纯 JSON 文本（旧的手工导出 / compressForCloud 的回退形态）
+    return { data: parseJsonText(decoder.decode(input)), media: [] };
+  }
+  if (input.byteLength < Z_HEADER_BYTES) throw new Error('压缩数据已损坏（头部不完整）');
+
+  const version = input[Z_MAGIC.length];
+  const body = input.subarray(Z_HEADER_BYTES);
+
+  if (version === Z_VERSION_RAW) {
+    return { data: parseJsonText(decoder.decode(body)), media: [] };
+  }
+  if (version === Z_VERSION_DEFLATE) {
+    const inflated = await inflateRaw(body);
+    if (!inflated) {
+      throw new Error('无法解压这段数据：文件可能已损坏，或当前浏览器不支持 deflate-raw 解压');
+    }
+    return { data: parseJsonText(decoder.decode(inflated)), media: [] };
+  }
+  if (version !== Z_VERSION_MEDIA && version !== Z_VERSION_MEDIA_RAW) {
+    throw new Error(`不支持的压缩数据版本：${version}（这个文件可能来自更新的版本）`);
+  }
+
+  if (body.byteLength < 6) throw new Error('压缩数据已损坏（载荷不完整）');
+  const jsonLen = readU32(body, 0);
+  if (jsonLen === 0 || 4 + jsonLen > body.byteLength) {
+    throw new Error('压缩数据已损坏（JSON 段长度异常）');
+  }
+  const jsonBytes = body.subarray(4, 4 + jsonLen);
+
+  let jsonText;
+  if (version === Z_VERSION_MEDIA) {
+    const inflated = await inflateRaw(jsonBytes);
+    if (!inflated) {
+      throw new Error('无法解压这段数据：文件可能已损坏，或当前浏览器不支持 deflate-raw 解压');
+    }
+    jsonText = decoder.decode(inflated);
+  } else {
+    jsonText = decoder.decode(jsonBytes);
+  }
+  const data = parseJsonText(jsonText);
+
+  // 媒体段：读不完整就当成没有（消息已经解析出来了，不能因为尾部的媒体块坏掉就整个失败）
+  const media = [];
+  let offset = 4 + jsonLen;
+  if (offset + 2 > body.byteLength) return { data, media };
+  const count = readU16(body, offset);
+  offset += 2;
+  for (let index = 0; index < count; index += 1) {
+    if (offset + 4 > body.byteLength) break;
+    const idLen = readU32(body, offset);
+    offset += 4;
+    if (idLen === 0 || offset + idLen > body.byteLength) break;
+    const id = decoder.decode(body.subarray(offset, offset + idLen));
+    offset += idLen;
+    if (offset + 4 > body.byteLength) break;
+    const byteLen = readU32(body, offset);
+    offset += 4;
+    if (offset + byteLen > body.byteLength) break;
+    media.push({ id, bytes: body.subarray(offset, offset + byteLen) });
+    offset += byteLen;
+  }
+  return { data, media };
+}
+
+/* ------------------------------ 对外：压缩 API ----------------------------- */
+
+/**
+ * 把任意可 JSON 序列化的值压缩成 `Uint8Array`。
+ *
+ * 格式：`'EIMZ'(4B) + version(1B) + deflate-raw 数据`。
+ * 浏览器不支持 CompressionStream('deflate-raw') 时回退成 version = 0（未压缩的 UTF-8 JSON），
+ * 读取端（decompressJson）两种都认。
+ *
+ * @param {unknown} value 任意可 JSON 序列化的值
+ * @returns {Promise<Uint8Array>} 压缩后的字节
+ * @throws {Error} value 无法序列化（循环引用 / BigInt 等）时抛出中文错误
+ */
+export async function compressJson(value) {
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    throw new Error('内容无法序列化为 JSON（可能包含循环引用或不可序列化的值）');
+  }
+  if (typeof text !== 'string') {
+    throw new Error('内容无法序列化为 JSON（结果不是文本）');
+  }
+  return packText(text);
+}
+
+/**
+ * 解压 `compressJson` 的产物（并兼容旧格式）。
+ *
+ * 识别顺序：
+ *   1. 'EIMZ' + version 1 → deflate-raw 解压后 JSON.parse；
+ *   2. 'EIMZ' + version 0 → 直接当 UTF-8 JSON；
+ *   3. 没有魔数 → 先当纯 JSON 文本解析，失败再尝试整段作为 raw deflate 解压。
+ *
+ * @param {Uint8Array|ArrayBuffer|ArrayBufferView|Blob} bytes
+ * @returns {Promise<any>} 解析出的值
+ * @throws {Error} 数据为空 / 版本不支持 / 浏览器无法解压 / JSON 损坏
+ */
+export async function decompressJson(bytes) {
+  const input = await toUint8Array(bytes);
+  if (input.byteLength === 0) throw new Error('内容为空，无法解析');
+
+  if (hasAsciiMagic(input, Z_MAGIC)) {
+    if (input.byteLength < Z_HEADER_BYTES) throw new Error('压缩数据已损坏（头部不完整）');
+    const version = input[Z_MAGIC.length];
+    const body = input.subarray(Z_HEADER_BYTES);
+
+    if (version === Z_VERSION_RAW) return parseJsonText(decoder.decode(body));
+    if (version === Z_VERSION_DEFLATE) {
+      const inflated = await inflateRaw(body);
+      if (!inflated) {
+        throw new Error('无法解压这段数据：文件可能已损坏，或当前浏览器不支持 deflate-raw 解压');
+      }
+      return parseJsonText(decoder.decode(inflated));
+    }
+    throw new Error(`不支持的压缩数据版本：${version}`);
+  }
+
+  // 没有魔数：当作纯 JSON 文本（version 0 的另一种形态 / 手工导出的 .json）
+  let jsonError = null;
+  try {
+    return parseJsonText(decoder.decode(input));
+  } catch (err) {
+    jsonError = err;
+  }
+  // 最后一种可能：整段数据是没有头的 raw deflate
+  const inflated = await inflateRaw(input);
+  if (inflated) return parseJsonText(decoder.decode(inflated));
+  throw jsonError;
+}
+
+/**
+ * 给 backup.js 用的便捷入口：上云前把 payload 压到极限。
+ *
+ * 与 `compressJson` 的区别：payload 是**已经序列化好的 JSON 文本**时不会再包一层字符串引号，
+ * 解出来的仍然是同一个对象（backup.js 手上正好是 `JSON.stringify(data)` 的结果）。
+ *
+ * 压缩失败（浏览器不支持 / 内存不足）时回退为**原始 JSON 字节**：
+ * 读取端看到没有 'EIMZ' 魔数会直接 JSON.parse，因此旧备份、新备份都能读。
+ *
+ * @param {unknown|string} payload 可 JSON 序列化的值，或已经是 JSON 文本的字符串
+ * @returns {Promise<Uint8Array>} 压缩后的字节（失败时为未压缩的 JSON 字节）
+ */
+export async function compressForCloud(payload) {
+  let text;
+  if (typeof payload === 'string') {
+    text = payload;
+  } else {
+    try {
+      text = JSON.stringify(payload);
+    } catch {
+      throw new Error('内容无法序列化为 JSON（可能包含循环引用或不可序列化的值）');
+    }
+  }
+  if (typeof text !== 'string') throw new Error('内容无法序列化为 JSON（结果不是文本）');
+
+  try {
+    return await packText(text);
+  } catch {
+    // 压缩路径整体失败：回退原始 JSON 字节，绝不让备份因此失败
+    return encoder.encode(text);
+  }
+}
+
+/* --------------------------------- 加密 ---------------------------------- */
+
+function buildEncryptedHeader(salt, iv) {
+  const header = new Uint8Array(H_HEADER_BYTES);
+  header.set(encoder.encode(H_MAGIC), 0);
+  header[H_MAGIC.length] = H_VERSION;
+  header.set(salt, H_MAGIC.length + 1);
+  header.set(iv, H_MAGIC.length + 1 + SALT_BYTES);
+  return header;
+}
+
+/**
+ * 解析 'EIMH' 容器头。
+ * 版本 / 魔数不对时给出可读错误；KDF 参数固定在版本里，不信任文件内容。
+ *
+ * @param {Uint8Array} bytes
+ */
+function parseEncryptedHeader(bytes) {
+  if (bytes.byteLength < H_HEADER_BYTES + TAG_BYTES) {
+    throw new Error('这不是有效的加密聊天记录文件（文件体积过小）');
+  }
+  if (!hasAsciiMagic(bytes, H_MAGIC)) {
+    throw new Error('这不是有效的加密聊天记录文件（文件头不匹配）');
+  }
+  const version = bytes[H_MAGIC.length];
+  if (version !== H_VERSION) {
+    throw new Error(`不支持的加密文件版本：${version}（当前版本只支持 v${H_VERSION}）`);
+  }
+  return {
+    version,
+    kdf: KDF_PBKDF2_SHA256,
+    salt: bytes.slice(H_MAGIC.length + 1, H_MAGIC.length + 1 + SALT_BYTES),
+    iv: bytes.slice(H_MAGIC.length + 1 + SALT_BYTES, H_HEADER_BYTES),
+    header: bytes.slice(0, H_HEADER_BYTES),
+    ciphertext: bytes.subarray(H_HEADER_BYTES),
+  };
+}
+
+async function deriveAesKey(password, salt, usage) {
+  const crypto = requireWebCrypto();
+  const material = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(password),
+    'PBKDF2',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: KDF_ITERATIONS, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    [usage],
+  );
+}
+
+/**
+ * 明文压缩字节 → 'EIMH' 容器字节。
+ *
+ * @param {Uint8Array} plain 压缩后的 JSON 字节（也可以是不压缩的 JSON 字节）
+ * @param {string} password 已归一化的密码
+ * @returns {Promise<Uint8Array>}
+ */
+async function encryptContainer(plain, password) {
+  const crypto = requireWebCrypto();
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES)); // 每次导出都换，绝不复用
+  const header = buildEncryptedHeader(salt, iv);
+
+  const key = await deriveAesKey(password, salt, 'encrypt');
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: header, tagLength: 128 },
+    key,
+    plain,
+  );
+
+  const out = new Uint8Array(H_HEADER_BYTES + ciphertext.byteLength);
+  out.set(header, 0);
+  out.set(new Uint8Array(ciphertext), H_HEADER_BYTES);
+  return out;
+}
+
+/**
+ * 'EIMH' 容器字节 → 明文压缩字节。
+ * 解密失败统一报「密码不正确，或这个文件已损坏」，不泄露底层原因。
+ *
+ * @param {Uint8Array} bytes
+ * @param {string} password
+ * @returns {Promise<Uint8Array>}
+ */
+async function decryptContainer(bytes, password) {
+  const parsed = parseEncryptedHeader(bytes);
+  const crypto = requireWebCrypto();
+  const key = await deriveAesKey(String(password ?? '').normalize('NFKC'), parsed.salt, 'decrypt');
+
+  let plaintext;
+  try {
+    plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: parsed.iv, additionalData: parsed.header, tagLength: 128 },
+      key,
+      parsed.ciphertext,
+    );
+  } catch {
+    throw new Error('密码不正确，或这个文件已损坏');
+  }
+  return new Uint8Array(plaintext);
+}
+
+/* --------------------- 原生 IndexedDB 辅助（不改 db.js） -------------------- */
+
+function promisify(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
+  });
+}
+
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('transaction failed'));
+    tx.onabort = () => reject(tx.error || new Error('transaction aborted'));
+  });
+}
+
+/** 连接被关掉（bfcache / 存储回收 / 别的标签页升版本）时会出现的错误 */
+function isStaleConnectionError(err) {
+  if (!err) return false;
+  if (err.name === 'InvalidStateError' || err.name === 'AbortError') return true;
+  return /closing|closed|not open/i.test(String(err.message ?? ''));
+}
+
+/**
+ * 用 db.js 的连接在本文件里跑一个原生事务。
+ *
+ * 只是「读取 / 批量写入」这些 db.js 没有开放的操作，所以不新增/不修改 db.js 的接口。
+ * 缓存的连接可能已经被关掉：第一次失败时用 closeDB() 作废连接，再重试一次
+ * （与 db.js 内部 runInTx 的策略一致，事务内容都是幂等的 put/read）。
+ *
+ * @param {string|string[]} storeNames
+ * @param {IDBTransactionMode} mode
+ * @param {(tx: IDBTransaction) => Promise<any>} body
+ */
+async function nativeTx(storeNames, mode, body) {
+  for (let attempt = 0; ; attempt += 1) {
+    const handle = await db.openDB();
+
+    let tx;
+    try {
+      tx = handle.transaction(storeNames, mode);
+    } catch (err) {
+      if (attempt === 0 && isStaleConnectionError(err)) {
+        db.closeDB();
+        continue;
+      }
+      throw err;
+    }
+
+    try {
+      return await body(tx);
+    } catch (err) {
+      if (attempt === 0 && isStaleConnectionError(err)) {
+        db.closeDB();
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * 读取全部消息。
+ * 优先用 db.js 未来新增的 `exportAllMessages()`；还没有就自己开事务 getAll
+ * （契约要求：需要底层读取就在本文件实现，不去改 db.js）。
+ *
+ * @returns {Promise<object[]>}
+ */
+async function readAllMessages() {
+  if (typeof db.exportAllMessages === 'function') {
+    return db.exportAllMessages();
+  }
+  return nativeTx('messages', 'readonly', (tx) => promisify(tx.objectStore('messages').getAll()));
+}
+
+/**
+ * 读取 kv 全部行，并剔掉看起来像凭据的键。
+ * kv 里目前只有 guideSeeded / ownPresence 这类本机状态，但导出文件可能被拷得到处都是，
+ * 所以按「宁缺勿漏」的规则过滤。
+ *
+ * @returns {Promise<Array<{ key: string, value: unknown }>>}
+ */
+async function readSafeKvRows() {
+  const rows = await nativeTx('kv', 'readonly', (tx) =>
+    promisify(tx.objectStore('kv').getAll()),
+  );
+  return (Array.isArray(rows) ? rows : []).filter(
+    (row) =>
+      row &&
+      typeof row.key === 'string' &&
+      row.key.length > 0 &&
+      row.key.length <= 128 &&
+      !SENSITIVE_KV_KEY_RE.test(row.key),
+  );
+}
+
+/**
+ * 一次性取出用于去重的键集合（只取键，不取正文，几十万条也不吃内存）：
+ *   messageIds 消息主键（去重按 message.id）
+ *   clientIds  已有消息的 clientMsgId（判断 outbox 条目是否「其实已经落定过」）
+ *   outboxIds  待发队列的 clientMsgId
+ *
+ * @returns {Promise<{ messageIds: Set<string>, clientIds: Set<string>, outboxIds: Set<string> }>}
+ */
+async function readExistingKeys() {
+  return nativeTx(['messages', 'outbox'], 'readonly', async (tx) => {
+    const messages = tx.objectStore('messages');
+    const outbox = tx.objectStore('outbox');
+    const [messageKeys, clientKeys, outboxKeys] = await Promise.all([
+      promisify(messages.getAllKeys()),
+      promisify(messages.index('byClient').getAllKeys()),
+      promisify(outbox.getAllKeys()),
+    ]);
+    const asSet = (list) => new Set(list.filter((key) => typeof key === 'string' && key));
+    return {
+      messageIds: asSet(messageKeys),
+      clientIds: asSet(clientKeys),
+      outboxIds: asSet(outboxKeys),
+    };
+  });
+}
+
+/**
+ * 批量写待发队列。
+ * 故意**不**用 db.putOutbox 逐条写：导入几千条时逐条事务会慢到离谱。
+ *
+ * @param {object[]} items
+ */
+async function putOutboxBatch(items) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  await nativeTx('outbox', 'readwrite', (tx) => {
+    const store = tx.objectStore('outbox');
+    for (const item of items) {
+      if (item && typeof item.clientMsgId === 'string' && item.clientMsgId) store.put(item);
+    }
+    return txDone(tx);
+  });
+}
+
+/* ------------------------------- 导出数据组装 ------------------------------ */
+
+/** 单条消息落盘前的整形：丢掉只在本机有效的 blob: 预览图，其余字段原样保留（无损） */
+function serializeMessage(row) {
+  const { localPreview: _drop, ...rest } = row;
+  return rest;
+}
+
+function serializePeer(peer) {
+  // ck 是本地存储键（群 = group:<群号>），导出文件只留服务端口径的 id + kind，
+  // 导入端按 kind 重算 ck —— 这样老文件（没有 ck）和新文件都能吃
+  const { ck: _ck, ...rest } = peer;
+  return rest;
+}
+
+/**
+ * 收集当前账号的全部本地数据。
+ *
+ * @param {{ onStep?: (text: string) => void }} [options]
+ * @returns {Promise<object>} 待序列化的记录对象
+ */
+async function collectHistoryData({ onStep, conversationKeys, ownerId = db.currentOwner() } = {}) {
+  if (!ownerId) throw new Error('还没有确定当前账号，无法导出本地记录（请先登录）');
+  assertHistoryOwner(ownerId);
+  const selected = historySelection(conversationKeys);
+  const scope = selected ? await readHistoryScope({ conversationKeys: selected, ownerId }) : null;
+  await db.openDB();
+  assertHistoryOwner(ownerId);
+
+  onStep?.('读取本地会话…');
+  const peers = [];
+  for (const peer of scope ? scope.peers : await db.listPeers()) {
+    if (!peer || typeof peer.id !== 'string' || !peer.id) continue;
+    if (peer.id.startsWith(LOCAL_PEER_PREFIX)) continue; // 本机「使用说明」不导出
+    if (peer.kind === 'system') continue;
+    peers.push(serializePeer(peer));
+  }
+
+  onStep?.('读取本地消息…');
+  const messages = [];
+  for (const row of scope ? scope.messages : await readAllMessages()) {
+    if (!row || typeof row.id !== 'string' || !row.id) continue;
+    if (typeof row.peerId !== 'string' || !row.peerId) continue;
+    if (row.peerId.startsWith(LOCAL_PEER_PREFIX)) continue;
+    messages.push(serializeMessage(row));
+  }
+  // 统一按时间升序：文件本身可读，导入端也能顺带用时间做题注
+  messages.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+
+  onStep?.('读取待发队列…');
+  const outbox = [];
+  for (const item of await db.listOutbox()) {
+    if (!item || typeof item.clientMsgId !== 'string' || !item.clientMsgId) continue;
+    if (typeof item.peerId !== 'string' || !item.peerId) continue;
+    if (item.peerId.startsWith(LOCAL_PEER_PREFIX)) continue;
+    if (selected && !selected.has(item.peerId)) continue;
+    outbox.push({ ...item });
+  }
+  assertHistoryOwner(ownerId);
+
+  onStep?.('读取本机状态…');
+  // 按会话导出不能夹带全局 kv 中的其它会话状态/预览；导入本来也不恢复这些键。
+  const kv = selected || db.storageMode() === 'memory' ? [] : await readSafeKvRows();
+  assertHistoryOwner(ownerId);
+
+  const session = readSession();
+  return {
+    format: HISTORY_FORMAT,
+    version: HISTORY_FILE_VERSION,
+    exportedAt: Date.now(),
+    owner: {
+      id: ownerId,
+      username:
+        typeof session?.user?.username === 'string' ? session.user.username.slice(0, 64) : '',
+    },
+    counts: { peers: peers.length, messages: messages.length, outbox: outbox.length },
+    peers,
+    messages,
+    outbox,
+    kv,
+  };
+}
+
+/* ------------------------------ 媒体缓存（v19） ----------------------------- */
+
+/**
+ * 收集本机媒体缓存里属于这些会话的字节，供导出时一起打包。
+ *
+ * 为什么媒体算「聊天记录的一部分」：服务端只保留 7 天，聊天记录本来就只有本机一份；
+ * 如果图片/语音不跟着走，换台设备导进来就是一堆「图片已过期」。
+ * 上云（backup.js）则**不带**：那份备份有体积上限、还要过一遍 AES，
+ * 塞进媒体只会让它更难用（见 docs/frontend.md「媒体缓存」）。
+ *
+ * @param {Iterable<string>} peerIds 导出范围内的会话 id
+ * @param {Set<string>} referenced 导出范围内的消息引用到的媒体 id
+ * @returns {Promise<{ media: Array<{ id: string, bytes: Uint8Array }>, total: number, skipped: number }>}
+ */
+async function collectMediaBytes(peerIds, referenced, { onStep, onProgress, referencedOnly = false, ownerId } = {}) {
+  const wanted = new Set(peerIds);
+  let rows = [];
+  try {
+    rows = await db.listMediaMeta();
+  } catch {
+    rows = [];
+  }
+
+  const picked = rows
+    .filter((row) => {
+      if (!row || typeof row.id !== 'string') return false;
+      if (referencedOnly) return referenced.has(row.id.toLowerCase());
+      // 归属会话在导出范围内，或者这条媒体确实被导出的消息引用着
+      // （后者兜住「元数据没记下会话」的老缓存，别让它们白白漏在导出之外）
+      const owner = typeof row.peerId === 'string' ? row.peerId : '';
+      if (owner && wanted.has(owner)) return true;
+      return referenced.has(row.id);
+    })
+    .sort((a, b) => (Number(a.savedAt) || 0) - (Number(b.savedAt) || 0));
+
+  const media = [];
+  let total = 0;
+  let skipped = 0;
+
+  for (const [index, row] of picked.entries()) {
+    assertHistoryOwner(ownerId);
+    onStep?.(`读取本机媒体 ${index + 1}/${picked.length}…`);
+    const size = Number(row.size) || 0;
+    if (size <= 0 || total + size > MAX_EXPORT_MEDIA_BYTES) {
+      skipped += 1;
+      continue;
+    }
+    let blob = null;
+    try {
+      blob = await db.getMediaCache(row.id);
+    } catch {
+      blob = null;
+    }
+    if (!blob) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      media.push({ id: row.id, bytes: new Uint8Array(await blob.arrayBuffer()) });
+      total += blob.size;
+    } catch {
+      skipped += 1;
+    }
+    onProgress?.(0.12 + ((index + 1) / Math.max(1, picked.length)) * 0.23);
+  }
+
+  return { media, total, skipped };
+}
+
+/**
+ * 导入时把媒体段写回本机缓存。
+ *
+ * 归属（会话/文件名/类型）不放在文件里，而是从**文件里的消息**反查：
+ * 同一份内容只存一份，多存一份元数据只会在两边不一致时打架。
+ *
+ * 注意用「文件里的全部消息」而不是「本次新写入的消息」：把一个已经导过的
+ * 记录文件再导一次时，消息全被判重、一条也不写，但媒体可能已经被清理过 ——
+ * 那时候正是最需要把媒体补回来的场景。
+ *
+ * @param {Array<{ id: string, bytes: Uint8Array }>} entries
+ * @param {object[]} messages 文件里解析出来的全部消息（含被判重的）
+ */
+async function restoreMedia(entries, messages) {
+  const MEDIA_ID_RE =
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const info = new Map();
+  for (const message of messages) {
+    const match = MEDIA_ID_RE.exec(String(message?.body ?? ''));
+    if (!match) continue;
+    info.set(match[0].toLowerCase(), {
+      peerId: typeof message.peerId === 'string' ? message.peerId : '',
+      messageId: typeof message.id === 'string' ? message.id : '',
+      kind: message.type === 'image' || message.type === 'audio' ? message.type : 'file',
+      name: typeof message.meta?.name === 'string' ? message.meta.name : '',
+      mime: typeof message.meta?.mime === 'string' ? message.meta.mime : '',
+    });
+  }
+
+  let existing = new Set();
+  try {
+    existing = new Set((await db.listMediaMeta()).map((row) => row.id));
+  } catch {
+    existing = new Set();
+  }
+
+  let restored = 0;
+  let skipped = 0;
+  for (const entry of entries) {
+    const id = String(entry?.id ?? '').toLowerCase();
+    const meta = info.get(id);
+    if (!meta || !entry.bytes?.byteLength || existing.has(id)) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      const blob = new Blob([entry.bytes], {
+        type: meta.mime || 'application/octet-stream',
+      });
+      await db.putMediaCache({ id, ...meta }, blob);
+      existing.add(id);
+      restored += 1;
+    } catch {
+      skipped += 1;
+    }
+  }
+  return { restored, skipped };
+}
+
+/* -------------------------------- 文件名 --------------------------------- */
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+/** yyyyMMdd-HHmm（本地时区，与文件名给人的直觉一致） */
+function stamp(date = new Date()) {
+  return (
+    `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}` +
+    `-${pad2(date.getHours())}${pad2(date.getMinutes())}`
+  );
+}
+
+/** 文件名里只留安全字符（账号 ID 可能是 UUID / 纯数字，也可能被人改过） */
+function safeFileToken(value) {
+  const cleaned = String(value ?? '')
+    .replace(/[\u0000-\u001f]/g, '')
+    .replace(/[\\/:*?"<>|\s]+/g, '_')
+    .replace(/^[._]+/, '')
+    .slice(0, 64);
+  return cleaned || 'account';
+}
+
+/**
+ * `<账号ID>-history-<yyyyMMdd-HHmm>.eimhistory[.enc]`
+ * @param {string} ownerId
+ * @param {'plain'|'encrypted'} mode
+ * @param {Date} [date]
+ * @returns {string}
+ */
+export function historyFileName(ownerId, mode, date = new Date()) {
+  const ext = mode === 'encrypted' ? '.eimhistory.enc' : '.eimhistory';
+  return `${safeFileToken(ownerId)}-history-${stamp(date)}${ext}`;
+}
+
+/** 触发浏览器下载（blob URL 用完即释放；文件名再兜一次底，但不许截掉扩展名） */
+function triggerDownload(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download =
+    String(name || 'history.eimhistory')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+      .slice(0, 140) || 'history.eimhistory';
+  anchor.rel = 'noopener';
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+/* ------------------------------- 对外：导出 -------------------------------- */
+
+/**
+ * 导出当前账号的聊天记录到本地文件（浏览器下载）。
+ *
+ * 流程：读取 peers/messages/outbox/kv → 组装 `eim.history` v1 → compressJson（deflate-raw）
+ *      →（加密模式）PBKDF2-SHA256(150000) + AES-256-GCM(12B iv) 打包成 'EIMH' 容器
+ *      → Blob + a.download 下载为 `<账号ID>-history-<yyyyMMdd-HHmm>.eimhistory(.enc)`。
+ *
+ * @param {{ mode?: 'plain'|'encrypted', password?: string, includeMedia?: boolean,
+ *           onStep?: (text: string) => void, onProgress?: (ratio: number) => void,
+ *           download?: boolean }} [options]
+ *   mode       'encrypted'（默认，需要密码）| 'plain'（明文，谁拿到谁能看）
+ *   password   加密模式必填，≥8 个字符；明文模式忽略
+ *   includeMedia 是否附带本机媒体缓存（默认 true；关掉可显著减小文件）
+ *   onStep     阶段文案回调（给面板显示进度）
+ *   onProgress 0..1 进度回调
+ *   download   false 时只返回结果、不触发下载（测试 / 预打包用）
+ * @returns {Promise<{ blob: Blob, name: string, size: number, mode: 'plain'|'encrypted',
+ *                     counts: { peers: number, messages: number, outbox: number, media: number },
+ *                     mediaBytes: number, mediaSkipped: number, exportedAt: number }>}
+ * @throws {Error} 未登录 / 密码太短 / Web Crypto 不可用 / 无记录可导出
+ */
+export async function exportHistory({
+  mode = 'encrypted',
+  password = '',
+  includeMedia = true,
+  conversationKeys,
+  ownerId = db.currentOwner(),
+  onStep,
+  onProgress,
+  download = true,
+} = {}) {
+  if (mode !== 'plain' && mode !== 'encrypted') {
+    throw new Error(`不支持的导出模式：${mode}（只能是 plain 或 encrypted）`);
+  }
+
+  let secret = '';
+  if (mode === 'encrypted') {
+    requireWebCrypto();
+    secret = validateHistoryPassword(password);
+  }
+
+  onProgress?.(0.02);
+  const data = await collectHistoryData({ onStep, conversationKeys, ownerId });
+  const selected = historySelection(conversationKeys);
+  assertHistoryOwner(ownerId);
+  if (data.messages.length === 0 && data.peers.length === 0) {
+    throw new Error('本机还没有可导出的聊天记录');
+  }
+
+  // 媒体缓存一起带走（图片/语音/文件在本机才有，服务端 7 天后就没了）
+  let mediaEntries = [];
+  let mediaBytes = 0;
+  let mediaSkipped = 0;
+  if (includeMedia) {
+    onStep?.('读取本机媒体缓存…');
+    // 导出范围内消息引用到的媒体 id（附件消息的 body 就是媒体 id）
+    const referenced = new Set();
+    for (const message of data.messages) {
+      const mediaId = mediaIdFrom(message?.body);
+      if (mediaId) referenced.add(mediaId.toLowerCase());
+    }
+    const collected = await collectMediaBytes(
+      data.peers.map((peer) => convKeyOfPeer(peer)),
+      referenced,
+      {
+        onStep,
+        onProgress,
+        referencedOnly: Boolean(selected),
+        ownerId,
+      },
+    );
+    mediaEntries = collected.media;
+    mediaBytes = collected.total;
+    mediaSkipped = collected.skipped;
+  }
+
+  onStep?.('压缩聊天记录…');
+  onProgress?.(0.35);
+  let text;
+  try {
+    text = JSON.stringify(data);
+  } catch {
+    throw new Error('内容无法序列化为 JSON（可能包含循环引用或不可序列化的值）');
+  }
+  // 没有媒体时保持旧的 v1 容器：老版本读得懂，也没必要多一层结构
+  const packed =
+    mediaEntries.length > 0 ? await packPayload(text, mediaEntries) : await packText(text);
+  onProgress?.(0.55);
+
+  let output = packed;
+  if (mode === 'encrypted') {
+    onStep?.('派生密钥并加密…');
+    output = await encryptContainer(packed, secret);
+  }
+  assertHistoryOwner(ownerId);
+  onProgress?.(0.9);
+
+  const name = historyFileName(data.owner.id, mode);
+  const blob = new Blob([output], {
+    type: mode === 'encrypted' ? 'application/octet-stream' : 'application/vnd.eim.history',
+  });
+  if (download) triggerDownload(blob, name);
+  onProgress?.(1);
+
+  return {
+    blob,
+    name,
+    size: blob.size,
+    mode,
+    counts: {
+      peers: data.peers.length,
+      messages: data.messages.length,
+      outbox: data.outbox.length,
+      media: mediaEntries.length,
+    },
+    mediaBytes,
+    mediaSkipped,
+    exportedAt: data.exportedAt,
+  };
+}
+
+/* ------------------------------- 导入：校验 ------------------------------- */
+
+function normalizeImportPeer(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.id !== 'string' || !raw.id || raw.id.length > 128) return null;
+  if (raw.id.startsWith(LOCAL_PEER_PREFIX)) return null;
+
+  const kind =
+    raw.kind === 'bot' || raw.kind === 'group' || raw.kind === 'user' ? raw.kind : 'user';
+  const name = typeof raw.name === 'string' ? Array.from(raw.name).slice(0, 64).join('') : '';
+  return {
+    ...raw,
+    id: raw.id,
+    // 本地主键：群号必须带 group: 前缀（群号与 UID 允许重号）
+    ck: kind === 'group' ? groupConvKey(raw.id) : raw.id,
+    kind,
+    name,
+    createdAt: Number(raw.createdAt) || Date.now(),
+    lastAt: Number(raw.lastAt) || 0,
+    lastPreview: typeof raw.lastPreview === 'string' ? raw.lastPreview.slice(0, 160) : '',
+    unread: Math.max(0, Math.floor(Number(raw.unread) || 0)),
+  };
+}
+
+/** 消息只有 peer、没有会话记录时，按消息内容补一个最小 peer（方向 / 群聊都能看出来） */
+function synthesizePeer(message) {
+  const convKey = String(message.peerId ?? '');
+  const isGroup =
+    isGroupConv(convKey) || (typeof message.groupId === 'string' && message.groupId.length > 0);
+  // 会话键可能是 group:<群号>，也可能是老文件里的裸群号：统一还原成裸号码再落 peer
+  const id = isGroupConv(convKey) ? groupIdOfConv(convKey) : convKey;
+  return {
+    id,
+    ck: isGroup ? groupConvKey(id) : id,
+    kind: isGroup ? 'group' : 'user',
+    name: isGroup ? `群 ${id.slice(0, 6)}` : `用户 ${id.slice(0, 6)}`,
+    createdAt: Number(message.createdAt) || Date.now(),
+    lastAt: Number(message.createdAt) || 0,
+    lastPreview: '',
+    unread: 0, // 导入的历史一律算「已读」，避免一上线顶出一堆红点
+  };
+}
+
+function normalizeImportMessage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.id !== 'string' || !raw.id || raw.id.length > 192) return null;
+  if (typeof raw.peerId !== 'string' || !raw.peerId) return null;
+  if (raw.peerId.startsWith(LOCAL_PEER_PREFIX)) return null;
+  const createdAt = Number(raw.createdAt);
+  if (!Number.isFinite(createdAt) || createdAt <= 0) return null;
+
+  // 无损保留扩展字段（groupId / 撤回标记 / 附件 meta 等），只覆盖索引与渲染必需的字段
+  const { localPreview: _drop, ...rest } = raw;
+  return {
+    ...rest,
+    id: raw.id,
+    peerId: raw.peerId,
+    direction: raw.direction === 'out' ? 'out' : 'in',
+    from: typeof raw.from === 'string' ? raw.from : null,
+    to: typeof raw.to === 'string' ? raw.to : null,
+    type: typeof raw.type === 'string' && raw.type ? raw.type : 'text',
+    body: typeof raw.body === 'string' ? raw.body : '',
+    meta: raw.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta) ? raw.meta : null,
+    clientMsgId: typeof raw.clientMsgId === 'string' && raw.clientMsgId ? raw.clientMsgId : null,
+    createdAt,
+    status: typeof raw.status === 'string' ? raw.status : 'received',
+  };
+}
+
+function normalizeImportOutbox(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const clientMsgId = typeof raw.clientMsgId === 'string' ? raw.clientMsgId : '';
+  if (!clientMsgId || clientMsgId.length > 128) return null;
+  if (typeof raw.peerId !== 'string' || !raw.peerId) return null;
+  if (raw.peerId.startsWith(LOCAL_PEER_PREFIX)) return null;
+  const envelope = raw.envelope && typeof raw.envelope === 'object' ? raw.envelope : null;
+  if (!envelope) return null;
+
+  return {
+    clientMsgId,
+    peerId: raw.peerId,
+    ...(typeof raw.groupId === 'string' && raw.groupId ? { groupId: raw.groupId } : {}),
+    messageId:
+      typeof raw.messageId === 'string' && raw.messageId
+        ? raw.messageId
+        : `${LOCAL_PEER_PREFIX}${clientMsgId}`,
+    envelope: {
+      type: typeof envelope.type === 'string' && envelope.type ? envelope.type : 'text',
+      body: typeof envelope.body === 'string' ? envelope.body : '',
+      ...(envelope.meta && typeof envelope.meta === 'object' ? { meta: envelope.meta } : {}),
+    },
+    createdAt: Number(raw.createdAt) || Date.now(),
+    attempts: Math.max(0, Math.floor(Number(raw.attempts) || 0)),
+  };
+}
+
+/**
+ * 校验记录文件结构。
+ * 只认 `format = 'eim.history'` 且 `version = 1`；owner 必须与当前账号一致。
+ *
+ * @param {any} data decompressJson 的结果
+ * @returns {any} 同一个对象（已校验）
+ */
+function validateHistoryPayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('聊天记录文件结构无效（顶层不是 JSON 对象）');
+  }
+  if (data.format !== HISTORY_FORMAT) {
+    throw new Error('这不是栖鸟导出的聊天记录文件（format 不匹配）');
+  }
+  const version = Number(data.version);
+  if (version !== HISTORY_FILE_VERSION) {
+    throw new Error(`不支持的记录文件版本：${data.version ?? '未知'}（当前只支持 v${HISTORY_FILE_VERSION}）`);
+  }
+  if (!Array.isArray(data.peers) || !Array.isArray(data.messages)) {
+    throw new Error('聊天记录文件缺少 peers / messages 字段');
+  }
+  if (data.outbox !== undefined && !Array.isArray(data.outbox)) {
+    throw new Error('聊天记录文件的 outbox 字段无效');
+  }
+  if (data.messages.length > MAX_IMPORT_MESSAGES) {
+    throw new Error(
+      `文件里有 ${data.messages.length} 条消息，超过 ${MAX_IMPORT_MESSAGES} 条上限，已拒绝导入`,
+    );
+  }
+  const ownerId = db.currentOwner();
+  if (
+    data.owner &&
+    typeof data.owner === 'object' &&
+    typeof data.owner.id === 'string' &&
+    data.owner.id &&
+    ownerId &&
+    data.owner.id !== ownerId
+  ) {
+    throw new Error('这份记录属于另一个账号，不能导入当前账号的本地记录');
+  }
+  return data;
+}
+
+/* ------------------------------- 导入：合并 ------------------------------- */
+
+/**
+ * 合并 peer：本地字段优先，但 lastAt / unread 取较大的，lastPreview 跟较新的那条走。
+ * 「导入不覆盖本地更新版本」是硬要求：本地的未读、群资料、置顶不能被一份旧文件抹掉。
+ */
+function mergePeer(local, incoming) {
+  const localLastAt = Number(local.lastAt) || 0;
+  const incomingLastAt = Number(incoming.lastAt) || 0;
+  const preferIncoming = incomingLastAt > localLastAt;
+
+  const createdAt = [
+    Number(local.createdAt) || 0,
+    Number(incoming.createdAt) || 0,
+  ].filter((n) => n > 0);
+
+  const merged = {
+    ...incoming,
+    ...local,
+    id: local.id,
+    name: local.name || incoming.name || '',
+    kind: local.kind || incoming.kind || 'user',
+    createdAt: createdAt.length > 0 ? Math.min(...createdAt) : Date.now(),
+    lastAt: Math.max(localLastAt, incomingLastAt),
+    lastPreview: preferIncoming
+      ? incoming.lastPreview || local.lastPreview || ''
+      : local.lastPreview || incoming.lastPreview || '',
+    unread: Math.max(Number(local.unread) || 0, Number(incoming.unread) || 0),
+    pinned: local.pinned === true || incoming.pinned === true,
+  };
+  if (merged.pinned !== true) delete merged.pinned;
+
+  // 群资料/成员：本地已有的为准，文件只补本地缺的字段
+  if (local.group || incoming.group) {
+    merged.group = { ...(incoming.group || {}), ...(local.group || {}) };
+  }
+  if (Array.isArray(local.members) && local.members.length > 0) merged.members = local.members;
+  else if (Array.isArray(incoming.members)) merged.members = incoming.members;
+
+  return merged;
+}
+
+/** 判断合并结果相对本地是否有实质变化（避免无意义的 put 触发界面重绘） */
+function peerChanged(before, after) {
+  try {
+    return JSON.stringify(before) !== JSON.stringify(after);
+  } catch {
+    return true; // 序列化不了就保守地写一次
+  }
+}
+
+/**
+ * 从 User 选择/拖入的文件导入聊天记录（明文或 'EIMH' 加密都可以）。
+ *
+ * 去重规则（不覆盖本地更新版本）：
+ *   - 消息：按 `message.id` 去重，已存在一律跳过；
+ *   - outbox：按 `clientMsgId` 去重，另外**跳过本地已有同 clientMsgId 消息的条目**
+ *     （那条消息已经落定/已发出，再导入队列会让它被重发一遍）。
+ *
+ * 写入策略：peers 用 db.putPeer 逐个合并；messages 用 db.putMessagesBatch 分批写；
+ * outbox 用本文件的单事务批量写。导入完成后调用方应刷新本地会话列表与消息。
+ *
+ * @param {File|Blob} file 用户选择的 .eimhistory / .eimhistory.enc 文件
+ * @param {{ password?: string, onStep?: (text: string) => void,
+ *           onProgress?: (ratio: number) => void }} [options]
+ * @returns {Promise<{ imported: number, skipped: number, peers: number, outbox: number }>}
+ *   imported 本次写入的消息条数；skipped 因已存在或格式无效跳过的消息条数；
+ *   peers 新增或更新的会话数；outbox 写入的待发队列条数。
+ * @throws {Error} 文件过大 / 不是本应用的文件 / 需要密码 / 密码错误或文件损坏 / 版本不支持
+ */
+export async function importHistoryFile(file, { password = '', onStep, onProgress } = {}) {
+  if (!file || typeof file.arrayBuffer !== 'function') throw new Error('请选择一个聊天记录文件');
+  const size = Number(file.size) || 0;
+  if (size === 0) throw new Error('这个文件是空的');
+  if (size > MAX_IMPORT_BYTES) {
+    throw new Error(`文件有 ${formatBytes(size)}，超过 ${formatBytes(MAX_IMPORT_BYTES)} 上限，无法导入`);
+  }
+  if (!db.currentOwner()) throw new Error('还没有确定当前账号，无法导入记录（请先登录）');
+
+  onStep?.('读取文件…');
+  onProgress?.(0.05);
+  let bytes;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    throw new Error('读取文件失败（文件可能已被移动，或没有读取权限）');
+  }
+
+  if (hasAsciiMagic(bytes, BACKUP_MAGIC)) {
+    throw new Error(
+      '这是「加密备份」容器（EIMBAK01），请到设置页的「加密备份 → 从文件导入」里恢复',
+    );
+  }
+
+  let payloadBytes = bytes;
+  if (hasAsciiMagic(bytes, H_MAGIC)) {
+    if (typeof password !== 'string' || password.length === 0) {
+      throw new Error('这个文件已加密，请输入导出时设置的密码');
+    }
+    onStep?.('派生密钥并解密…');
+    onProgress?.(0.15);
+    payloadBytes = await decryptContainer(bytes, password);
+  }
+
+  onStep?.('解压并解析内容…');
+  onProgress?.(0.3);
+  const unpacked = await unpackPayload(payloadBytes);
+  const data = validateHistoryPayload(unpacked.data);
+
+  // 先一次性把已有键取出来：比「每条消息查一次库」快几个数量级
+  onStep?.('检查本地已有记录…');
+  const keys = await readExistingKeys();
+  onProgress?.(0.4);
+
+  /* ------------------------------ 会话合并 ------------------------------ */
+
+  const incomingPeers = new Map();
+  for (const raw of data.peers) {
+    const peer = normalizeImportPeer(raw);
+    if (peer && !incomingPeers.has(convKeyOfPeer(peer))) incomingPeers.set(convKeyOfPeer(peer), peer);
+  }
+
+  /**
+   * 文件里的消息可能是两种形状：
+   *   - v58 之后：peerId 已是会话键（群 = group:<群号>）；
+   *   - 更早的文件：peerId 是裸号码，只能靠 peers 里的 kind（或 groupId 字段）认出是群。
+   * 这里统一归一成会话键，后面的「补 peer / 合并 / 落库」就只有一个键空间。
+   */
+  const rawToConv = new Map();
+  for (const peer of incomingPeers.values()) {
+    // 裸 UID 永远优先；只有文件里不存在同号私聊时才兼容老的裸群号。
+    if (peer.kind !== 'group' || !rawToConv.has(peer.id)) rawToConv.set(peer.id, convKeyOfPeer(peer));
+  }
+  const canonicalPeerId = (rawPeerId, groupId) => {
+    const key = String(rawPeerId ?? '');
+    if (!key || isGroupConv(key)) return key;
+    if (typeof groupId === 'string' && groupId === key) return groupConvKey(key);
+    return rawToConv.get(key) ?? key;
+  };
+
+  /* ------------------------------ 消息筛选 ------------------------------ */
+
+  const batch = [];
+  /** 文件里解析成功的全部消息（含稍后判重的）：恢复媒体缓存要按它反查归属 */
+  const fileMessages = [];
+  let skipped = 0;
+  for (const raw of data.messages) {
+    const message = normalizeImportMessage(raw);
+    if (!message) {
+      skipped += 1;
+      continue;
+    }
+    message.peerId = canonicalPeerId(message.peerId, message.groupId);
+    fileMessages.push(message);
+    if (keys.messageIds.has(message.id)) {
+      skipped += 1;
+      continue;
+    }
+    batch.push(message);
+    if (!incomingPeers.has(message.peerId)) {
+      incomingPeers.set(message.peerId, synthesizePeer(message));
+    }
+  }
+
+  /* ------------------------------ 写入 peers ---------------------------- */
+
+  onStep?.('合并会话…');
+  onProgress?.(0.45);
+  const localPeers = new Map();
+  for (const peer of await db.listPeers()) {
+    if (peer && typeof peer.id === 'string') {
+      localPeers.set(peer.ck ?? convKeyOfPeer(peer), peer);
+    }
+  }
+
+  let touchedPeers = 0;
+  for (const incoming of incomingPeers.values()) {
+    const local = localPeers.get(convKeyOfPeer(incoming));
+    if (!local) {
+      await db.putPeer(incoming);
+      touchedPeers += 1;
+      continue;
+    }
+    const merged = mergePeer(local, incoming);
+    if (peerChanged(local, merged)) {
+      await db.putPeer(merged);
+      touchedPeers += 1;
+    }
+  }
+
+  /* ----------------------------- 写入 messages --------------------------- */
+
+  onStep?.(`写入 ${batch.length} 条消息…`);
+  onProgress?.(0.55);
+  for (let offset = 0; offset < batch.length; offset += WRITE_BATCH) {
+    const chunk = batch.slice(offset, offset + WRITE_BATCH);
+    await db.putMessagesBatch(chunk);
+    const ratio = 0.55 + ((offset + chunk.length) / Math.max(1, batch.length)) * 0.35;
+    onProgress?.(Math.min(0.95, ratio));
+  }
+
+  /* ------------------------------ 写入 outbox ---------------------------- */
+
+  onStep?.('合并待发队列…');
+  const outboxItems = [];
+  for (const raw of data.outbox ?? []) {
+    const item = normalizeImportOutbox(raw);
+    if (!item) continue;
+    item.peerId = canonicalPeerId(item.peerId, item.groupId);
+    if (keys.outboxIds.has(item.clientMsgId)) continue;
+    // 本地已经有这条消息（同 clientMsgId）说明它早就落定/发过了，别再塞回队列重发
+    if (keys.clientIds.has(item.clientMsgId)) continue;
+    outboxItems.push(item);
+  }
+  await putOutboxBatch(outboxItems);
+
+  /* ------------------------------ 恢复媒体缓存 --------------------------- */
+
+  // 只恢复「本次真正导入的消息」引用到的那些：已经在本地缓存里的不覆盖
+  let restoredMedia = 0;
+  let skippedMedia = 0;
+  if (unpacked.media.length > 0) {
+    onStep?.('恢复媒体缓存…');
+    const result = await restoreMedia(unpacked.media, fileMessages);
+    restoredMedia = result.restored;
+    skippedMedia = result.skipped;
+  }
+  onProgress?.(1);
+
+  return {
+    imported: batch.length,
+    skipped,
+    peers: touchedPeers,
+    outbox: outboxItems.length,
+    media: restoredMedia,
+    mediaSkipped: skippedMedia,
+  };
+}

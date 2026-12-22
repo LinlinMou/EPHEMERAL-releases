@@ -1,0 +1,1092 @@
+/**
+ * 聚合搜索弹层（v12）
+ *
+ * 用途
+ *   一个入口同时检索三类目标：
+ *     · 用户 / Bot / 群 —— 走服务端 `GET /api/search`（`api.search`），两个命名空间并列展示，
+ *       Bot 用「BOT」小角标区分，命中精确 ID 的项再补一个「精确」角标；
+ *       用户还可按「完整邮箱地址」精确命中（大小写不敏感，结果不含邮箱字段）；
+ *     · 聊天记录       —— 走本地 IndexedDB（`db.searchMessages`）。服务端没有消息表，
+ *       历史只存在浏览器里，所以这一段的检索永远不出本机。
+ *
+ * 依赖（全部是既有模块，不引任何外部库）
+ *   ../dom.js            el() / clear() / fmtSessionTime() / fmtFull() / truncate()
+ *                        —— 渲染一律走 el() 与 textContent，用户输入永远不进 innerHTML
+ *   ../api.js            api.search(token, q) / getToken() / avatarUrl() / humanError()
+ *   ../db.js             searchMessages(query, limit)（本轮新增；缺失时给内联提示而不是整页崩）
+ *   ../icons.js          icon()
+ *   ./avatar.js          avatar()
+ *   ../../css/search.css `.search-overlay` 这套 BEM 样式（主题变量全部来自 tokens.css）
+ *
+ * 约定
+ *   · 不绑定任何全局快捷键：`/` 或 Ctrl+K 由主壳调用 `openSearch()`，避免和侧边栏搜索打架；
+ *   · `initSearch()` 可重复调用：回调整体替换，上一轮挂的 document 级监听先摘掉再按需重挂；
+ *   · 关闭后焦点回到打开前的元素（键盘用户不会掉到 body 上）；
+ *   · 输入 250ms 防抖，短于 2 个字不发请求；用户/群与聊天记录各自缓存「结果对应的关键词」，
+ *     切换分段时只有缓存过期才重新查（服务端限流 30 次/60 秒，不能每次切段都打一发）。
+ */
+
+import { el, clear, fmtFull, fmtSessionTime, truncate } from '../dom.js';
+import { api, avatarUrl, getToken, humanError } from '../api.js';
+import * as db from '../db.js';
+import { icon } from '../icons.js';
+import { avatar } from './avatar.js';
+import { store } from '../store.js';
+
+const MIN_QUERY = 2;
+const DEBOUNCE_MS = 250;
+const MESSAGE_LIMIT = 50;
+/** 与 CSS 里 --dur-2（180ms）对齐：退出动画结束后再真正藏起来 */
+const EXIT_MS = 180;
+
+const ROOT_ID = 'search-overlay';
+const LIST_ID = 'search-overlay-list';
+const BODY_ID = 'search-overlay-body';
+
+/** 非文本消息在摘要里的占位文案 */
+const TYPE_LABEL = { image: '图片', file: '文件', audio: '语音', video: '视频', system: '系统提示' };
+
+/* --------------------------------- 模块状态 -------------------------------- */
+/* 弹层是单例（和 components/dialog.js 同一思路），状态放在模块里而不是闭包里，
+   这样 openSearch/closeSearch 可以在任意模块被调用，钩子还能由 initSearch 后置注入。 */
+
+const handlers = { onOpenUser: null, onOpenGroup: null, onOpenMessage: null };
+
+/** DOM 引用集合，首次打开时创建，之后复用（避免反复重建导致焦点/监听漂移） */
+let ui = null;
+let isOpen = false;
+/** 打开期间挂上的 document 级监听（关闭时全部摘掉） */
+let detachers = [];
+/** 打开前的焦点元素，关闭时还原 */
+let lastFocus = null;
+let searchTimer = 0;
+/** 两个独立请求序号：响应回来时对不上号就丢弃，避免旧结果盖新结果 */
+let requestSeq = 0;
+let messageSeq = 0;
+let activeIndex = -1;
+/** 'people' | 'messages' */
+let segment = 'people';
+let currentQuery = '';
+
+let people = { users: [], groups: [] };
+/** idle | loading | ready | error | short */
+let peopleState = 'idle';
+let peopleError = '';
+/** 当前 people 结果对应的关键词，用于判断切段时缓存是否过期 */
+let peopleQuery = '';
+
+let messageHits = { items: [] };
+let messageState = 'idle';
+let messageError = '';
+let messageQuery = '';
+
+/** 当前被渲染、可通过 ↑↓/Enter 激活的行：[{ node, run }] */
+let rows = [];
+
+/* --------------------------------- 工具函数 -------------------------------- */
+
+/** 取 token：优先用 api 上的方法（本轮新增），否则回落到既有具名导出 */
+function currentToken() {
+  try {
+    if (typeof api.getToken === 'function') return api.getToken();
+  } catch {
+    /* 走到下面的回落 */
+  }
+  try {
+    return getToken();
+  } catch {
+    return null;
+  }
+}
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return minutes > 0 ? `${minutes}:${String(seconds).padStart(2, '0')}` : `${seconds}"`;
+}
+
+/**
+ * 把一段纯文本 + 关键词切成「文本节点 / <mark>」的数组。
+ * 用 indexOf 循环而不是正则：关键词里可能有 . * ( 之类，正则需要转义，还容易踩 ReDoS。
+ */
+function highlightNodes(text, query) {
+  const source = String(text ?? '');
+  const needle = String(query ?? '');
+  if (!needle) return [source];
+  const haystack = source.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  const parts = [];
+  let at = 0;
+  for (;;) {
+    const index = haystack.indexOf(lowerNeedle, at);
+    if (index < 0) break;
+    if (index > at) parts.push(source.slice(at, index));
+    parts.push(
+      el('mark', {
+        class: 'search-overlay__hit',
+        text: source.slice(index, index + lowerNeedle.length),
+      }),
+    );
+    at = index + lowerNeedle.length;
+  }
+  if (parts.length === 0) return [source];
+  if (at < source.length) parts.push(source.slice(at));
+  return parts;
+}
+
+/** 长文本截断：有命中就把关键词放进取景框里，否则从头截 */
+function cutAround(text, query, max) {
+  const source = String(text ?? '');
+  const chars = Array.from(source);
+  if (chars.length <= max) return source;
+  const index = query ? source.toLowerCase().indexOf(String(query).toLowerCase()) : -1;
+  if (index < 0) return `${chars.slice(0, max).join('')}…`;
+  const before = Array.from(source.slice(0, index)).length;
+  const start = Math.max(0, Math.min(before - Math.floor(max / 3), chars.length - max));
+  const head = start > 0 ? '…' : '';
+  const tail = start + max < chars.length ? '…' : '';
+  return `${head}${chars.slice(start, start + max).join('')}${tail}`;
+}
+
+/**
+ * 本地记录摘要。
+ * `db.searchMessages` 契约返回 `{ peerId, peerName, message: { id, createdAt, envelope } }`，
+ * 但为了容错也接受直接给整条消息（message.type/body）的形态。
+ */
+function summaryOf(message) {
+  const envelope =
+    message && typeof message.envelope === 'object' && message.envelope !== null
+      ? message.envelope
+      : message ?? {};
+  const type = typeof envelope.type === 'string' && envelope.type ? envelope.type : 'text';
+  const body = String(envelope.body ?? '').replace(/\s+/g, ' ').trim();
+
+  if (type === 'text' || type === 'markdown') return body || '（空消息）';
+  if (type === 'system') return body || '（系统提示）';
+  if (type === 'forward') {
+    // 合并转发的 body 是节点数组的 JSON：预览只认服务端的 meta.preview，
+    // 否则搜索结果里会出现一整段 `{"v":1,"items":[…]}`（v70）
+    const preview = envelope.meta && typeof envelope.meta.preview === 'string' ? envelope.meta.preview : '';
+    return preview.replace(/\s+/g, ' ').trim() || '[聊天记录]';
+  }
+  if (type === 'audio') {
+    const durationMs = Number(envelope.meta && envelope.meta.durationMs) || 0;
+    return durationMs > 0 ? `[语音] ${formatDuration(durationMs)}` : '[语音]';
+  }
+  const label = TYPE_LABEL[type] ?? '消息';
+  const name =
+    envelope.meta && typeof envelope.meta.name === 'string' ? envelope.meta.name.trim() : '';
+  return name ? `[${label}] ${truncate(name, 24)}` : `[${label}]`;
+}
+
+/* ---------------------------------- DOM ---------------------------------- */
+
+function optionId(index) {
+  return `${ROOT_ID}-opt-${index}`;
+}
+
+function tabButton(which, label) {
+  return el(
+    'button',
+    {
+      type: 'button',
+      class: 'search-overlay__tab',
+      id: `${ROOT_ID}-tab-${which}`,
+      role: 'tab',
+      'aria-selected': which === segment ? 'true' : 'false',
+      'aria-controls': BODY_ID,
+      onClick: () => setSegment(which),
+    },
+    label,
+  );
+}
+
+function skeletonRows(count) {
+  const nodes = [];
+  for (let i = 0; i < count; i += 1) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'search-overlay__skeleton-row' },
+        el('span', { class: 'sk search-overlay__skeleton-avatar' }),
+        el(
+          'div',
+          { class: 'search-overlay__skeleton-lines' },
+          el('span', { class: 'sk', style: { width: '38%', height: '13px' } }),
+          el('span', { class: 'sk', style: { width: '66%', height: '11px' } }),
+        ),
+      ),
+    );
+  }
+  return nodes;
+}
+
+/**
+ * 建（或复用）弹层 DOM。
+ * 只在第一次打开时真正创建；一旦被主壳清空 portal（例如整页登出重建），会自动重建。
+ */
+function ensureUI() {
+  if (ui && ui.root.isConnected) return ui;
+
+  const input = el('input', {
+    class: 'search-overlay__input',
+    id: `${ROOT_ID}-input`,
+    type: 'search',
+    placeholder: '搜索账号 ID、昵称、邮箱或群名',
+    'aria-label': '搜索关键词',
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    spellcheck: false,
+    // 254 = 服务端 SEARCH_MAX_CHARS（也是合法邮箱的最长长度）：要能粘贴完整邮箱地址
+    maxlength: 254,
+    role: 'combobox',
+    'aria-expanded': 'true',
+    'aria-autocomplete': 'list',
+    'aria-controls': LIST_ID,
+  });
+
+  const clearBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'search-overlay__clear',
+      title: '清空',
+      'aria-label': '清空搜索内容',
+      hidden: true,
+      onClick: () => {
+        input.value = '';
+        onInput();
+        input.focus({ preventScroll: true });
+      },
+    },
+    icon('x', { size: 13 }),
+  );
+
+  const closeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'search-overlay__close',
+      title: '关闭搜索（Esc）',
+      'aria-label': '关闭搜索',
+      onClick: () => closeSearch(),
+    },
+    icon('x', { size: 16 }),
+  );
+
+  // 有内容时才出现的分隔线：视觉上把「清空输入」和「关闭弹层」两个叉分开
+  const divider = el('span', {
+    class: 'search-overlay__divider',
+    'aria-hidden': 'true',
+    hidden: true,
+  });
+
+  const searchbar = el(
+    'div',
+    { class: 'search-overlay__bar', role: 'presentation' },
+    el('span', { class: 'search-overlay__bar-icon', 'aria-hidden': 'true' }, icon('search', { size: 16 })),
+    input,
+    clearBtn,
+    divider,
+    closeBtn,
+  );
+
+  const tabPeople = tabButton('people', '用户与群');
+  const tabMessages = tabButton('messages', '聊天记录');
+  const tablist = el(
+    'div',
+    { class: 'search-overlay__tabs', role: 'tablist', 'aria-label': '搜索范围' },
+    tabPeople,
+    tabMessages,
+  );
+
+  const notice = el('div', {
+    class: 'search-overlay__notice',
+    role: 'status',
+    'aria-live': 'polite',
+    hidden: true,
+  });
+
+  const skeleton = el(
+    'div',
+    { class: 'search-overlay__skeleton', 'aria-hidden': 'true', hidden: true },
+    skeletonRows(3),
+  );
+
+  const list = el('div', {
+    class: 'search-overlay__list',
+    id: LIST_ID,
+    role: 'listbox',
+    'aria-label': '搜索结果',
+    'aria-busy': 'false',
+    hidden: true,
+  });
+
+  const emptyTitle = el('p', { class: 'search-overlay__empty-title' });
+  const emptyDesc = el('p', { class: 'search-overlay__empty-desc' });
+  const empty = el(
+    'div',
+    { class: 'search-overlay__empty', hidden: true },
+    el('span', { class: 'search-overlay__empty-icon', 'aria-hidden': 'true' }, icon('search', { size: 20 })),
+    emptyTitle,
+    emptyDesc,
+  );
+
+  // 只给屏幕阅读器播报结果数量；视觉上的数量在底部
+  const live = el('p', { class: 'sr-only', role: 'status', 'aria-live': 'polite' });
+
+  const body = el(
+    'div',
+    {
+      class: 'search-overlay__body scroll',
+      id: BODY_ID,
+      role: 'tabpanel',
+      'aria-labelledby': `${ROOT_ID}-tab-people`,
+    },
+    notice,
+    skeleton,
+    list,
+    empty,
+    live,
+  );
+
+  const count = el('span', { class: 'search-overlay__count' });
+  const hints = el(
+    'span',
+    { class: 'search-overlay__hints' },
+    el('kbd', { class: 'kbd', text: '↑' }),
+    el('kbd', { class: 'kbd', text: '↓' }),
+    el('span', { text: '选择' }),
+    el('kbd', { class: 'kbd', text: 'Enter' }),
+    el('span', { text: '打开' }),
+    el('kbd', { class: 'kbd', text: 'Esc' }),
+    el('span', { text: '关闭' }),
+  );
+  const foot = el('div', { class: 'search-overlay__foot' }, count, hints);
+
+  const panel = el(
+    'section',
+    {
+      class: 'search-overlay__panel',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': '聚合搜索',
+    },
+    el('div', { class: 'search-overlay__head' }, searchbar, tablist),
+    body,
+    foot,
+  );
+
+  const root = el(
+    'div',
+    { class: 'search-overlay', hidden: true, role: 'presentation' },
+    el('div', {
+      class: 'search-overlay__backdrop',
+      'aria-hidden': 'true',
+      onClick: () => closeSearch(),
+    }),
+    panel,
+  );
+
+  input.addEventListener('input', onInput);
+  // 箭头/Enter/Tab 都挂在 panel 上（input 是它的后代，事件会冒泡上来），只挂一次
+  panel.addEventListener('keydown', onPanelKeydown);
+
+  ui = {
+    root,
+    panel,
+    input,
+    clearBtn,
+    divider,
+    closeBtn,
+    tabPeople,
+    tabMessages,
+    tablist,
+    body,
+    list,
+    notice,
+    skeleton,
+    empty,
+    emptyTitle,
+    emptyDesc,
+    live,
+    count,
+  };
+  return ui;
+}
+
+/* ------------------------------- 行（结果项） ------------------------------- */
+
+function addRow(node, run) {
+  const index = rows.length;
+  node.id = optionId(index);
+  node.dataset.index = String(index);
+  node.setAttribute('aria-selected', 'false');
+  node.addEventListener('click', run);
+  rows.push({ node, run });
+  ui.list.append(node);
+}
+
+function peerRow(user, isBot) {
+  const id = String(user && user.id ? user.id : '');
+  const name = String(user && user.name ? user.name : '').trim() || '未命名账号';
+  const bio = user && typeof user.bio === 'string' ? user.bio.trim() : '';
+  const kind = isBot ? 'bot' : 'user';
+  const memberText = bio ? truncate(bio, 42) : '还没有填写简介';
+
+  return el(
+    'div',
+    { class: 'search-overlay__row', role: 'option', 'aria-label': `${name}，ID ${id}` },
+    avatar({
+      name,
+      seed: id || name,
+      kind,
+      size: 'md',
+      // 没有 avatar_updated_at 说明这个人没传过头像：不要发请求，
+      // 否则每条搜索结果都会在控制台留下一个 404。
+      ...(user && user.avatar_updated_at ? { src: avatarUrl(kind, id, user.avatar_updated_at) } : {}),
+      // 名字后面的「BOT」文字角标已经说明了身份，头像上不再叠一个小图标
+      showBadge: false,
+    }),
+    el(
+      'div',
+      { class: 'search-overlay__row-body' },
+      el(
+        'div',
+        { class: 'search-overlay__row-top' },
+        el('span', { class: 'search-overlay__name' }, highlightNodes(name, currentQuery)),
+        isBot ? el('span', { class: 'search-overlay__tag search-overlay__tag--accent', text: 'BOT' }) : null,
+        user && user.exact
+          ? el('span', { class: 'search-overlay__tag search-overlay__tag--exact', text: '精确' })
+          : null,
+      ),
+      el(
+        'div',
+        { class: 'search-overlay__row-meta' },
+        el('span', { class: 'search-overlay__id' }, 'ID ', highlightNodes(id || '无 ID', currentQuery)),
+        el('span', { class: 'search-overlay__sep', 'aria-hidden': 'true', text: '·' }),
+        el('span', { class: 'search-overlay__bio', title: bio || undefined, text: memberText }),
+      ),
+    ),
+    el('span', { class: 'search-overlay__go', 'aria-hidden': 'true' }, icon('chevron-right', { size: 15 })),
+  );
+}
+
+function groupRow(group) {
+  const id = String(group && group.id ? group.id : '');
+  const name = String(group && group.name ? group.name : '').trim() || '未命名群聊';
+  const memberCount = Number(group && group.member_count);
+  const memberText =
+    Number.isFinite(memberCount) && memberCount > 0 ? `${memberCount} 名成员` : '群聊';
+
+  return el(
+    'div',
+    { class: 'search-overlay__row', role: 'option', 'aria-label': `${name}，群号 ${id}` },
+    avatar({
+      name,
+      seed: id || name,
+      kind: 'group',
+      size: 'md',
+      // 同上：群没设置头像时不要请求，避免 404
+      ...(group && group.avatar_updated_at
+        ? { src: avatarUrl('group', id, group.avatar_updated_at) }
+        : {}),
+    }),
+    el(
+      'div',
+      { class: 'search-overlay__row-body' },
+      el(
+        'div',
+        { class: 'search-overlay__row-top' },
+        el('span', { class: 'search-overlay__name' }, highlightNodes(name, currentQuery)),
+        el('span', { class: 'search-overlay__tag', text: '群' }),
+        group && group.exact
+          ? el('span', { class: 'search-overlay__tag search-overlay__tag--exact', text: '精确' })
+          : null,
+      ),
+      el(
+        'div',
+        { class: 'search-overlay__row-meta' },
+        el('span', { class: 'search-overlay__id' }, '群号 ', highlightNodes(id || '无群号', currentQuery)),
+        el('span', { class: 'search-overlay__sep', 'aria-hidden': 'true', text: '·' }),
+        el('span', { class: 'search-overlay__bio', text: memberText }),
+      ),
+    ),
+    el('span', { class: 'search-overlay__go', 'aria-hidden': 'true' }, icon('chevron-right', { size: 15 })),
+  );
+}
+
+function messageRow(item) {
+  const peerId = String(item && item.peerId ? item.peerId : '');
+  const peerName = String(item && item.peerName ? item.peerName : '').trim() || '未知会话';
+  const message = (item && item.message) || {};
+  const createdAt = Number(message.createdAt) || 0;
+  const summary = summaryOf(message);
+  const snippet = cutAround(summary, currentQuery, 72);
+  // peerId 是会话键（群 = group:<群号>）：反查本地会话拿头像，群头像在 group 里
+  const peer = store.state.peers.get(peerId) ?? null;
+  const avatarKind = peer?.kind === 'group' ? 'group' : peer?.kind === 'bot' ? 'bot' : 'user';
+  const avatarAt =
+    peer?.kind === 'group' ? peer?.group?.avatar_updated_at : peer?.avatarUpdatedAt;
+
+  return el(
+    'div',
+    {
+      class: 'search-overlay__row search-overlay__row--msg',
+      role: 'option',
+      'aria-label': `${peerName}：${summary}`,
+    },
+    avatar({
+      name: peerName,
+      seed: peerId || peerName,
+      kind: avatarKind,
+      size: 'sm',
+      // 本地消息索引里没有头像版本号：从会话列表反查，没传过头像就别发请求
+      ...(peer && avatarAt ? { src: avatarUrl(avatarKind, peer.id, avatarAt) } : {}),
+    }),
+    el(
+      'div',
+      { class: 'search-overlay__row-body' },
+      el(
+        'div',
+        { class: 'search-overlay__row-top' },
+        el('span', { class: 'search-overlay__name' }, highlightNodes(peerName, currentQuery)),
+        createdAt
+          ? el('span', {
+              class: 'search-overlay__time',
+              text: fmtSessionTime(createdAt),
+              title: fmtFull(createdAt),
+            })
+          : null,
+      ),
+      el('p', { class: 'search-overlay__snippet' }, highlightNodes(snippet, currentQuery)),
+    ),
+  );
+}
+
+/* --------------------------------- 渲染 ---------------------------------- */
+
+function buildPeopleRows() {
+  for (const user of people.users) {
+    const isBot = Boolean(user) && user.kind === 'bot';
+    addRow(peerRow(user, isBot), () => {
+      const handler = handlers.onOpenUser;
+      closeSearch();
+      handler?.(user);
+    });
+  }
+  for (const group of people.groups) {
+    addRow(groupRow(group), () => {
+      const handler = handlers.onOpenGroup;
+      closeSearch();
+      handler?.(group);
+    });
+  }
+}
+
+function buildMessageRows() {
+  for (const item of messageHits.items) {
+    addRow(messageRow(item), () => {
+      const handler = handlers.onOpenMessage;
+      closeSearch();
+      handler?.(item);
+    });
+  }
+}
+
+function showNotice(text, { tone = 'info', withRetry = false } = {}) {
+  clear(ui.notice);
+  ui.notice.dataset.tone = tone;
+  ui.notice.append(
+    el(
+      'span',
+      { class: 'search-overlay__notice-icon', 'aria-hidden': 'true' },
+      icon(tone === 'danger' ? 'triangle-alert' : 'search', { size: 14 }),
+    ),
+    el('span', { class: 'search-overlay__notice-text', text }),
+  );
+  if (withRetry) {
+    ui.notice.append(
+      el('button', {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm search-overlay__retry',
+        text: '重试',
+        onClick: () => {
+          if (!ui || currentQuery.length < MIN_QUERY) return;
+          setLoading(segment);
+          render();
+          void runSegmentSearch(segment, currentQuery);
+        },
+      }),
+    );
+  }
+  ui.notice.hidden = false;
+}
+
+function showEmpty(title, desc) {
+  ui.emptyTitle.textContent = title;
+  ui.emptyDesc.textContent = desc;
+  ui.empty.hidden = false;
+}
+
+function liveText(state, which) {
+  if (state === 'loading') return '正在搜索';
+  if (state === 'error') return '搜索失败';
+  if (state === 'short') return `至少输入 ${MIN_QUERY} 个字`;
+  if (state === 'ready') {
+    if (which === 'people') {
+      const userCount = people.users.length;
+      const groupCount = people.groups.length;
+      if (userCount + groupCount === 0) return '没有找到匹配的用户或群';
+      return `找到 ${userCount} 个用户或 Bot、${groupCount} 个群`;
+    }
+    const total = messageHits.items.length;
+    return total > 0 ? `找到 ${total} 条聊天记录` : '没有匹配的聊天记录';
+  }
+  return '';
+}
+
+function applyView() {
+  const which = segment;
+  const state = which === 'people' ? peopleState : messageState;
+  const errorText = which === 'people' ? peopleError : messageError;
+  const hasRows = rows.length > 0;
+
+  ui.skeleton.hidden = state !== 'loading';
+  ui.list.hidden = state === 'loading' || !hasRows;
+  ui.list.setAttribute('aria-busy', state === 'loading' ? 'true' : 'false');
+  ui.notice.hidden = true;
+  ui.empty.hidden = true;
+
+  if (state === 'error') {
+    showNotice(errorText || '搜索失败，请稍后重试', { tone: 'danger', withRetry: true });
+  } else if (state === 'short') {
+    showNotice(`至少输入 ${MIN_QUERY} 个字再搜索`);
+  } else if (state !== 'loading' && !hasRows) {
+    if (state === 'idle') {
+      showEmpty(
+        '搜索账号、群聊与聊天记录',
+        '输入账号 ID、昵称、邮箱或群名；切换到「聊天记录」还能翻本机保存的历史。',
+      );
+    } else if (which === 'people') {
+      showEmpty('没有找到匹配的用户或群', '换个账号 ID、邮箱、群号或昵称再试试。');
+    } else {
+      showEmpty('本机没有匹配的聊天记录', '聊天记录只保存在这台设备上，换设备不会同步。');
+    }
+  }
+
+  ui.live.textContent = liveText(state, which);
+}
+
+function syncCount() {
+  if (!ui) return;
+  const state = segment === 'people' ? peopleState : messageState;
+  if (state !== 'ready') {
+    ui.count.textContent = '';
+    return;
+  }
+  if (segment === 'people') {
+    const userCount = people.users.length;
+    const groupCount = people.groups.length;
+    ui.count.textContent = userCount + groupCount === 0 ? '' : `${userCount} 个用户 · ${groupCount} 个群`;
+  } else {
+    const total = messageHits.items.length;
+    ui.count.textContent = total > 0 ? `本机 ${total} 条记录` : '';
+  }
+}
+
+function syncTabs() {
+  if (!ui) return;
+  ui.tabPeople.setAttribute('aria-selected', segment === 'people' ? 'true' : 'false');
+  ui.tabMessages.setAttribute('aria-selected', segment === 'messages' ? 'true' : 'false');
+  ui.body.setAttribute(
+    'aria-labelledby',
+    segment === 'people' ? `${ROOT_ID}-tab-people` : `${ROOT_ID}-tab-messages`,
+  );
+}
+
+/** 输入框有内容时才显示「清空」按钮和它旁边的分隔线 */
+function syncClear() {
+  if (!ui) return;
+  const empty = ui.input.value.length === 0;
+  ui.clearBtn.hidden = empty;
+  ui.divider.hidden = empty;
+}
+
+/** 重建当前分段的结果行 + 视图状态（结果变了才调用） */
+function render() {
+  if (!ui) return;
+  clear(ui.list);
+  rows = [];
+  activeIndex = -1;
+
+  const state = segment === 'people' ? peopleState : messageState;
+  if (state === 'ready') {
+    if (segment === 'people') buildPeopleRows();
+    else buildMessageRows();
+  }
+
+  applyView();
+  updateActive();
+  syncCount();
+}
+
+function updateActive() {
+  if (!ui) return;
+  rows.forEach((row, index) => {
+    const on = index === activeIndex;
+    row.node.classList.toggle('is-active', on);
+    row.node.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  const active = rows[activeIndex];
+  if (active) ui.input.setAttribute('aria-activedescendant', active.node.id);
+  else ui.input.removeAttribute('aria-activedescendant');
+  if (active) active.node.scrollIntoView({ block: 'nearest' });
+}
+
+/* --------------------------------- 交互 ---------------------------------- */
+
+function setLoading(which) {
+  if (which === 'people') {
+    peopleState = 'loading';
+    peopleError = '';
+    peopleQuery = '';
+    people = { users: [], groups: [] };
+  } else {
+    messageState = 'loading';
+    messageError = '';
+    messageQuery = '';
+    messageHits = { items: [] };
+  }
+}
+
+function setSegment(next) {
+  if (!ui || (next !== 'people' && next !== 'messages') || next === segment) return;
+  segment = next;
+  activeIndex = -1;
+  window.clearTimeout(searchTimer);
+  searchTimer = 0;
+  syncTabs();
+
+  if (currentQuery.length >= MIN_QUERY) {
+    const stale = next === 'people' ? peopleQuery !== currentQuery : messageQuery !== currentQuery;
+    if (stale) {
+      setLoading(next);
+      render();
+      void runSegmentSearch(next, currentQuery);
+      return;
+    }
+  }
+  render();
+}
+
+function onInput() {
+  if (!ui) return;
+  const raw = ui.input.value;
+  currentQuery = raw.trim();
+  syncClear();
+  activeIndex = -1;
+  window.clearTimeout(searchTimer);
+  searchTimer = 0;
+
+  if (currentQuery.length < MIN_QUERY) {
+    // 太短不发请求：把在途请求作废，两个分段都退化成「再输入一点」的提示
+    requestSeq += 1;
+    messageSeq += 1;
+    people = { users: [], groups: [] };
+    peopleQuery = '';
+    peopleError = '';
+    peopleState = 'short';
+    messageHits = { items: [] };
+    messageQuery = '';
+    messageError = '';
+    messageState = 'short';
+    render();
+    return;
+  }
+
+  setLoading(segment);
+  render();
+  searchTimer = window.setTimeout(() => {
+    searchTimer = 0;
+    const query = currentQuery;
+    if (query.length < MIN_QUERY) return;
+    void runSegmentSearch(segment, query);
+  }, DEBOUNCE_MS);
+}
+
+function runSegmentSearch(which, query) {
+  return which === 'people' ? runPeopleSearch(query) : runMessageSearch(query);
+}
+
+async function runPeopleSearch(query) {
+  if (!ui) return;
+  const seq = ++requestSeq;
+  peopleState = 'loading';
+  peopleError = '';
+  peopleQuery = '';
+  people = { users: [], groups: [] };
+  if (segment === 'people') render();
+
+  const token = currentToken();
+  if (!token) {
+    peopleState = 'error';
+    peopleError = '登录状态已失效，请重新登录后再搜索';
+    if (segment === 'people') render();
+    return;
+  }
+
+  try {
+    if (typeof api.search !== 'function') throw new Error('搜索接口尚未就绪');
+    const data = await api.search(token, query);
+    if (seq !== requestSeq) return;
+    people = {
+      users: Array.isArray(data && data.users) ? data.users : [],
+      groups: Array.isArray(data && data.groups) ? data.groups : [],
+    };
+    peopleState = 'ready';
+    peopleQuery = query;
+  } catch (err) {
+    if (seq !== requestSeq) return;
+    people = { users: [], groups: [] };
+    peopleState = 'error';
+    peopleError = humanError(err);
+  }
+  if (segment === 'people') render();
+}
+
+async function runMessageSearch(query) {
+  if (!ui) return;
+  const seq = ++messageSeq;
+  messageState = 'loading';
+  messageError = '';
+  messageQuery = '';
+  messageHits = { items: [] };
+  if (segment === 'messages') render();
+
+  try {
+    if (typeof db.searchMessages !== 'function') throw new Error('本地聊天记录搜索尚未就绪');
+    const items = await db.searchMessages(query, MESSAGE_LIMIT);
+    if (seq !== messageSeq) return;
+    messageHits = { items: Array.isArray(items) ? items.slice(0, MESSAGE_LIMIT) : [] };
+    messageState = 'ready';
+    messageQuery = query;
+  } catch (err) {
+    if (seq !== messageSeq) return;
+    messageHits = { items: [] };
+    messageState = 'error';
+    messageError = humanError(err);
+  }
+  if (segment === 'messages') render();
+}
+
+/* -------------------------------- 键盘 / 焦点 ------------------------------- */
+
+function focusableNodes() {
+  if (!ui) return [];
+  const selector = 'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
+  return Array.from(ui.panel.querySelectorAll(selector)).filter(
+    (node) => node.getClientRects().length > 0,
+  );
+}
+
+function trapFocus(event) {
+  const nodes = focusableNodes();
+  if (nodes.length === 0) return;
+  const first = nodes[0];
+  const last = nodes[nodes.length - 1];
+  const current = document.activeElement;
+  if (!ui.panel.contains(current)) {
+    event.preventDefault();
+    first.focus({ preventScroll: true });
+    return;
+  }
+  if (event.shiftKey && current === first) {
+    event.preventDefault();
+    last.focus({ preventScroll: true });
+  } else if (!event.shiftKey && current === last) {
+    event.preventDefault();
+    first.focus({ preventScroll: true });
+  }
+}
+
+function moveActive(delta) {
+  if (rows.length === 0) return;
+  if (activeIndex < 0) activeIndex = delta > 0 ? 0 : rows.length - 1;
+  else activeIndex = (activeIndex + delta + rows.length) % rows.length;
+  updateActive();
+}
+
+function onPanelKeydown(event) {
+  if (!isOpen || !ui) return;
+
+  if (event.key === 'Tab') {
+    trapFocus(event);
+    return;
+  }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    moveActive(event.key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
+  if (event.key === 'Enter' && event.target === ui.input) {
+    // 只处理输入框里的 Enter：分段按钮/清空按钮上的 Enter 走各自的点击语义
+    const row = rows[activeIndex];
+    if (!row) return;
+    event.preventDefault();
+    row.run();
+  }
+}
+
+/**
+ * Esc 挂在 document 捕获阶段：焦点万一被别处抢走也能关，
+ * 并且 stopPropagation 掉，避免同时触发主壳的「抽屉 Esc 关闭」。
+ */
+function onDocumentKeydown(event) {
+  if (event.key !== 'Escape' || !isOpen) return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeSearch();
+}
+
+function attachDocumentListeners() {
+  detachDocumentListeners();
+  document.addEventListener('keydown', onDocumentKeydown, true);
+  detachers.push(() => document.removeEventListener('keydown', onDocumentKeydown, true));
+}
+
+function detachDocumentListeners() {
+  while (detachers.length > 0) {
+    const off = detachers.pop();
+    try {
+      off();
+    } catch {
+      /* 监听可能已经随节点一起消失 */
+    }
+  }
+}
+
+/* -------------------------------- 对外接口 -------------------------------- */
+
+/**
+ * 注入回调。可重复调用：回调整体替换（不传某个键 = 该键置空），
+ * 上一轮挂的 document 级监听从这里先摘掉，需要时再按当前打开状态重挂。
+ *
+ * @param {{ onOpenUser?: (user: any) => void, onOpenGroup?: (group: any) => void,
+ *           onOpenMessage?: (item: any) => void }} [options]
+ * @returns {{ openSearch: (query?: string) => void, closeSearch: () => void }}
+ */
+export function initSearch(options = {}) {
+  const opts = options || {};
+  handlers.onOpenUser = typeof opts.onOpenUser === 'function' ? opts.onOpenUser : null;
+  handlers.onOpenGroup = typeof opts.onOpenGroup === 'function' ? opts.onOpenGroup : null;
+  handlers.onOpenMessage = typeof opts.onOpenMessage === 'function' ? opts.onOpenMessage : null;
+
+  detachDocumentListeners();
+  if (isOpen) attachDocumentListeners();
+
+  return { openSearch, closeSearch };
+}
+
+/**
+ * 打开弹层。快捷键由主壳监听（/ 或 Ctrl+K）后调用这里，本模块不抢全局按键。
+ * 已打开时再调用只更新关键词并聚焦，不会重建 DOM。
+ *
+ * @param {string} [query] 预填关键词；长度 ≥2 会立刻发起一次搜索
+ */
+let searchStyleReady = false;
+function ensureSearchStyle() {
+  if (searchStyleReady) return;
+  searchStyleReady = true;
+  if (document.querySelector('link[href$="/search.css"], link[href*="/search.css?"]')) return;
+  const link = el('link', { rel: 'stylesheet', href: '/assets/css/search.css' });
+  document.head.append(link);
+}
+
+export function openSearch(query = '') {
+  ensureSearchStyle();
+  ensureUI();
+  const initial = typeof query === 'string' ? query : '';
+
+  if (isOpen) {
+    if (initial) {
+      ui.input.value = initial;
+      onInput();
+      ui.input.select?.();
+    }
+    ui.input.focus({ preventScroll: true });
+    return;
+  }
+
+  const portal = document.getElementById('portal') ?? document.body;
+  if (ui.root.parentNode !== portal) portal.append(ui.root);
+
+  isOpen = true;
+  lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  // 复位到干净状态：每次打开都是一次新的搜索会话
+  window.clearTimeout(searchTimer);
+  searchTimer = 0;
+  requestSeq += 1;
+  messageSeq += 1;
+  segment = 'people';
+  currentQuery = '';
+  people = { users: [], groups: [] };
+  peopleState = 'idle';
+  peopleError = '';
+  peopleQuery = '';
+  messageHits = { items: [] };
+  messageState = 'idle';
+  messageError = '';
+  messageQuery = '';
+  activeIndex = -1;
+
+  ui.input.value = initial;
+  syncClear();
+  delete ui.root.dataset.exiting;
+  ui.root.hidden = false;
+  attachDocumentListeners();
+  syncTabs();
+  render();
+
+  ui.input.focus({ preventScroll: true });
+  if (initial.trim()) {
+    // 带上关键词打开（例如从侧边栏搜索词转过来）：不走 250ms 防抖，直接查
+    onInput();
+    ui.input.select?.();
+  }
+}
+
+/** 关闭弹层并把焦点还给触发元素（Esc / 点击遮罩 / 选中结果都会走这里） */
+export function closeSearch() {
+  if (!isOpen || !ui) return;
+  isOpen = false;
+  window.clearTimeout(searchTimer);
+  searchTimer = 0;
+  requestSeq += 1;
+  messageSeq += 1;
+  detachDocumentListeners();
+
+  activeIndex = -1;
+  updateActive();
+
+  ui.root.dataset.exiting = 'true';
+  const root = ui.root;
+  window.setTimeout(() => {
+    if (isOpen || !root.isConnected) return;
+    delete root.dataset.exiting;
+    root.hidden = true;
+  }, EXIT_MS);
+
+  const target = lastFocus;
+  lastFocus = null;
+  if (target && target.isConnected && typeof target.focus === 'function') {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      /* 目标元素可能已经不可聚焦 */
+    }
+  }
+}

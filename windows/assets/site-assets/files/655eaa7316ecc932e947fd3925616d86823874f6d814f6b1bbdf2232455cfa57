@@ -1,0 +1,635 @@
+/**
+ * 设备指纹采集器（v14）。
+ *
+ * 目标：给「这台机器」一个尽可能稳定的标识，作为**设备级限流主桶**；服务端另有一层
+ * 不落库的 IP 后备桶（v37，只用于认证入口，防批量伪造指纹）。
+ * 这样同一 NAT / 校园网 / 公司出口下的多台设备互不牵连，换浏览器也不会
+ * 把额度重置成新设备（服务端会按硬件相似度链回同一台）。
+ *
+ * 两层标识：
+ *   1) install key：本地随机生成 32 字符，存 localStorage + 同源 Cookie。
+ *      同一浏览器永远命中；清掉存储后服务端还能用第 2 层找回来。
+ *   2) 硬件指纹：跨浏览器稳定的系统/硬件特征（OS、架构、GPU、核数、内存档位、
+ *      物理屏幕、时区、语言、系统语音、媒体设备数量、WebGL 上限…）。
+ *      env（canvas / 音频 / 字体 / UA）是浏览器引擎特征，只用于同浏览器内
+ *      重新识别，不参与跨浏览器匹配。
+ *
+ * 隐私：
+ *   - 不读取任何用户内容，不发起网络请求，不上报 Cookie / 账号；
+ *   - 只把规范化后的组件发给自己的服务端（同源 /api），服务端只存 HMAC 与
+ *     规范化组件，不存 IP；
+ *   - 部署者可以用 DEVICE_FINGERPRINT_ENABLED=false 关闭采集（服务端会忽略）。
+ *
+ * 防撞（服务端部分见 src/device/fingerprint.ts）：
+ *   - 组件越多、越稳定，碰撞概率越低；同型号同配置的两台机器在纯浏览器侧
+ *     仍然不可区分，这是 Web 的能力边界；
+ *   - 任何一项取值失败都只是「少一个组件」，不会让整个指纹失效。
+ */
+
+export const DEVICE_HEADER = 'X-Device-Fingerprint';
+export const DEVICE_FINGERPRINT_VERSION = 1;
+
+const INSTALL_STORAGE_KEY = 'ephemeral.device.v1';
+const INSTALL_COOKIE = 'eim_did';
+const COOKIE_MAX_AGE = 2 * 365 * 24 * 60 * 60;
+
+const state = {
+  install: '',
+  hw: /** @type {Record<string, string>} */ ({}),
+  env: /** @type {Record<string, string>} */ ({}),
+};
+
+/* --------------------------------- 工具 ---------------------------------- */
+
+function b64urlFromText(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+  return window
+    .btoa(binary)
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function b64urlFromBytes(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+  return window
+    .btoa(binary)
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+/**
+ * 非加密哈希（64 位，两路 FNV-1a 混合）。
+ * 只用于把 canvas / 语音列表之类压缩成短串；真正的防撞哈希在服务端做 HMAC-SHA256。
+ */
+function hashText(text) {
+  let h = 0x811c9dc5;
+  let g = 0x9e3779b9 ^ text.length;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    h ^= code;
+    h = Math.imul(h, 0x01000193);
+    g ^= code;
+    g = Math.imul(g, 0x85ebca6b);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0') + (g >>> 0).toString(16).padStart(8, '0');
+}
+
+function isInstallKey(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(value);
+}
+
+function safe(fn, fallback = undefined) {
+  try {
+    return fn();
+  } catch {
+    return fallback;
+  }
+}
+
+/* ------------------------------ install key ------------------------------ */
+
+function readLocal() {
+  return safe(() => window.localStorage.getItem(INSTALL_STORAGE_KEY), null);
+}
+
+function writeLocal(value) {
+  safe(() => window.localStorage.setItem(INSTALL_STORAGE_KEY, value));
+}
+
+function readCookie() {
+  return safe(() => {
+    const parts = String(document.cookie || '').split(';');
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith(`${INSTALL_COOKIE}=`)) {
+        return decodeURIComponent(trimmed.slice(INSTALL_COOKIE.length + 1));
+      }
+    }
+    return null;
+  }, null);
+}
+
+function writeCookie(value) {
+  safe(() => {
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    // 不用 HttpOnly：前端需要读回；它只是设备标识，不是登录凭据。
+    document.cookie = `${INSTALL_COOKIE}=${encodeURIComponent(value)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; SameSite=Lax${secure}`;
+  });
+}
+
+function newInstallKey() {
+  const bytes = new Uint8Array(24);
+  let filled = false;
+  try {
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+      window.crypto.getRandomValues(bytes);
+      filled = true;
+    }
+  } catch {
+    /* 极老的浏览器没有 getRandomValues */
+  }
+  if (!filled) {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return b64urlFromBytes(bytes);
+}
+
+function ensureInstallKey() {
+  const local = readLocal();
+  const cookie = readCookie();
+  const chosen = isInstallKey(local) ? local : isInstallKey(cookie) ? cookie : newInstallKey();
+  // 两边都补齐：清 localStorage 还有 Cookie，反之亦然
+  if (local !== chosen) writeLocal(chosen);
+  if (cookie !== chosen) writeCookie(chosen);
+  return chosen;
+}
+
+/* --------------------------------- 系统 ---------------------------------- */
+
+function detectOs(ua) {
+  if (/Android/i.test(ua)) return 'android';
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+  if (/CrOS/i.test(ua)) return 'chromeos';
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Mac OS X|Macintosh/i.test(ua)) return 'macos';
+  if (/Linux/i.test(ua)) return 'linux';
+  return 'unknown';
+}
+
+function detectOsVersion(ua, os) {
+  if (os === 'windows') {
+    const m = ua.match(/Windows NT ([\d.]+)/i);
+    return m ? m[1] : '';
+  }
+  if (os === 'android') {
+    const m = ua.match(/Android ([\d.]+)/i);
+    return m ? m[1] : '';
+  }
+  if (os === 'ios') {
+    const m = ua.match(/(?:CPU |iPhone )?OS (\d+)[_.](\d+)/i);
+    return m ? `${m[1]}.${m[2]}` : '';
+  }
+  if (os === 'macos') {
+    const m = ua.match(/Mac OS X (\d+)[_.](\d+)(?:[_.](\d+))?/i);
+    if (!m) return '';
+    return m[3] ? `${m[1]}.${m[2]}.${m[3]}` : `${m[1]}.${m[2]}`;
+  }
+  if (os === 'chromeos') {
+    const m = ua.match(/CrOS \S+ ([\d.]+)/i);
+    return m ? m[1] : '';
+  }
+  return '';
+}
+
+function detectArch(ua) {
+  if (/arm64|aarch64/i.test(ua)) return 'arm64';
+  if (/x86_64|Win64|x64|amd64/i.test(ua)) return 'x64';
+  if (/i686|i386/i.test(ua)) return 'x86';
+  if (/arm/i.test(ua)) return 'arm';
+  return '';
+}
+
+function detectBits(ua, arch) {
+  if (arch === 'arm64' || arch === 'x64') return '64';
+  if (arch === 'x86' || arch === 'arm') return '32';
+  if (/Win64|x64|x86_64|amd64/i.test(ua)) return '64';
+  if (/i686|i386/i.test(ua)) return '32';
+  return '';
+}
+
+/* --------------------------------- GPU ----------------------------------- */
+
+/** 把 Chrome 的 ANGLE 串和 Firefox 的原生串尽量归一成同一组 vendor/model */
+function parseGpu(vendorRaw, rendererRaw) {
+  const raw = `${vendorRaw || ''} ${rendererRaw || ''}`.toLowerCase();
+  let vendor = '';
+  if (/nvidia|geforce|quadro|rtx|gtx/.test(raw)) vendor = 'nvidia';
+  else if (/amd|radeon|firepro|\bati\b/.test(raw)) vendor = 'amd';
+  else if (/intel|iris|uhd graphics|hd graphics|\barc\b/.test(raw)) vendor = 'intel';
+  else if (/apple/.test(raw)) vendor = 'apple';
+  else if (/qualcomm|adreno/.test(raw)) vendor = 'qualcomm';
+  else if (/mali|arm/.test(raw)) vendor = 'arm';
+  else if (/microsoft|basic render|swiftshader|llvmpipe|software/.test(raw)) vendor = 'software';
+  else if (vendorRaw) vendor = String(vendorRaw).toLowerCase().slice(0, 24);
+
+  let model = '';
+  const patterns = [
+    /((?:geforce\s+)?(?:rtx|gtx|mx)\s*\d{3,4}(?:\s*(?:ti|super))?)/,
+    /(radeon\s+(?:rx\s*)?\d{3,4}(?:\s*(?:xt|xtx))?)/,
+    /(apple\s+m\d(?:\s*(?:pro|max|ultra))?)/,
+    /(iris\s+xe(?:\s+graphics)?)/,
+    /(uhd\s+graphics(?:\s+\d{3})?)/,
+    /(hd\s+graphics(?:\s+\d{3})?)/,
+    /(adreno\s*\(?tm\)?\s*\d{3})/,
+    /(mali-[a-z0-9]+)/,
+    /(arc\s+a\d{3})/,
+  ];
+  for (const pattern of patterns) {
+    const m = raw.match(pattern);
+    if (m && m[1]) {
+      model = m[1];
+      break;
+    }
+  }
+  model = model
+    .replace(/\s+/g, ' ')
+    .replace(/^(nvidia|amd|intel)\s+/, '')
+    .trim()
+    .slice(0, 64);
+  return { vendor, model };
+}
+
+function readWebgl() {
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+  if (!gl) return { vendor: '', model: '', limits: '', extensions: '' };
+
+  const debug = gl.getExtension('WEBGL_debug_renderer_info');
+  const vendorRaw = debug ? gl.getParameter(debug.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+  const rendererRaw = debug
+    ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)
+    : gl.getParameter(gl.RENDERER);
+  const gpu = parseGpu(String(vendorRaw || ''), String(rendererRaw || ''));
+
+  const limits = [
+    gl.getParameter(gl.MAX_TEXTURE_SIZE),
+    gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+    gl.getParameter(gl.MAX_VERTEX_ATTRIBS),
+    gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS),
+  ]
+    .map((value) => (typeof value === 'number' ? value : 0))
+    .join('x');
+
+  const extensions = safe(() => (gl.getSupportedExtensions() || []).slice(0).sort().join(','), '');
+
+  // 读完就释放上下文，避免占用浏览器的 WebGL 上下文配额
+  safe(() => gl.getExtension('WEBGL_lose_context')?.loseContext());
+
+  return { vendor: gpu.vendor, model: gpu.model, limits, extensions };
+}
+
+/* -------------------------------- 音频 ----------------------------------- */
+
+function readAudioParams() {
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!Ctor) return '';
+  const ctx = new Ctor();
+  const sampleRate = ctx.sampleRate || 0;
+  const channels = ctx.destination?.maxChannelCount || 0;
+  safe(() => ctx.close());
+  return `${sampleRate}x${channels}`;
+}
+
+function readAudioFingerprint() {
+  const Ctor = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!Ctor) return;
+  let ctx;
+  try {
+    ctx = new Ctor(1, 5000, 44100);
+  } catch {
+    return;
+  }
+  const osc = ctx.createOscillator();
+  osc.type = 'triangle';
+  osc.frequency.value = 1000;
+  const compressor = ctx.createDynamicsCompressor();
+  osc.connect(compressor);
+  compressor.connect(ctx.destination);
+  osc.start(0);
+  // startRendering 在部分浏览器里可能永远不 resolve（隐私模式/无音频设备），
+  // 所以这里只挂回调，不阻塞主流程。
+  ctx.startRendering().then(
+    (buffer) => {
+      safe(() => {
+        const data = buffer.getChannelData(0);
+        let acc = '';
+        for (let i = 0; i < data.length; i += 250) {
+          acc += String(Math.round((data[i] || 0) * 1e6));
+          if (acc.length > 2000) break;
+        }
+        state.env.audiofp = hashText(acc);
+      });
+    },
+    () => undefined,
+  );
+}
+
+/* -------------------------------- 字体 ----------------------------------- */
+
+const FONT_CANDIDATES = [
+  'Arial',
+  'Calibri',
+  'Cambria',
+  'Consolas',
+  'Courier New',
+  'Georgia',
+  'Helvetica',
+  'Microsoft YaHei',
+  'SimSun',
+  'SimHei',
+  'Segoe UI',
+  'Tahoma',
+  'Times New Roman',
+  'Verdana',
+  'PingFang SC',
+  'Hiragino Sans GB',
+  'Noto Sans CJK SC',
+  'Segoe UI Emoji',
+  'Wingdings',
+];
+
+function readFonts() {
+  const span = document.createElement('span');
+  span.textContent = 'mmmmmmmmmmlli';
+  span.style.cssText =
+    'position:absolute;left:-9999px;top:-9999px;font-size:72px;visibility:hidden;white-space:nowrap;';
+  document.body.appendChild(span);
+  try {
+    const bases = ['monospace', 'sans-serif', 'serif'];
+    const baseSizes = {};
+    for (const base of bases) {
+      span.style.fontFamily = base;
+      baseSizes[base] = `${span.offsetWidth}x${span.offsetHeight}`;
+    }
+    let bits = '';
+    for (const font of FONT_CANDIDATES) {
+      let detected = false;
+      for (const base of bases) {
+        span.style.fontFamily = `"${font}",${base}`;
+        if (`${span.offsetWidth}x${span.offsetHeight}` !== baseSizes[base]) {
+          detected = true;
+          break;
+        }
+      }
+      bits += detected ? '1' : '0';
+    }
+    return hashText(bits);
+  } finally {
+    span.remove();
+  }
+}
+
+/* -------------------------------- canvas --------------------------------- */
+
+function readCanvas() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 220;
+  canvas.height = 48;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+  ctx.textBaseline = 'top';
+  ctx.font = '14px "Arial"';
+  ctx.fillStyle = '#f60';
+  ctx.fillRect(8, 8, 90, 22);
+  ctx.fillStyle = '#069';
+  ctx.fillText('栖鸟 Ephemeral 0123456789', 2, 16);
+  ctx.strokeStyle = 'rgba(102,204,0,0.72)';
+  ctx.beginPath();
+  ctx.arc(170, 24, 16, 0, Math.PI * 2);
+  ctx.stroke();
+  return hashText(canvas.toDataURL());
+}
+
+/* --------------------------------- 语音 ---------------------------------- */
+
+function readVoices() {
+  const synth = window.speechSynthesis;
+  if (!synth || typeof synth.getVoices !== 'function') return false;
+  const voices = safe(() => synth.getVoices() || [], []);
+  if (!voices.length) return false;
+  const local = voices
+    .filter((voice) => voice && voice.localService !== false)
+    .map((voice) => `${String(voice.name || '')}|${String(voice.lang || '')}`.toLowerCase())
+    .sort();
+  if (!local.length) return false;
+  state.hw.voices = hashText(local.join('\n'));
+  state.hw.vcount = String(local.length);
+  return true;
+}
+
+/* ------------------------------ 浏览器特征 -------------------------------- */
+
+function readBrowserFamily() {
+  const ua = navigator.userAgent || '';
+  const tests = [
+    ['edge', /Edg\/(\d+)/],
+    ['opera', /OPR\/(\d+)/],
+    ['samsung', /SamsungBrowser\/(\d+)/],
+    ['firefox', /Firefox\/(\d+)/],
+    ['chrome', /Chrome\/(\d+)/],
+    ['safari', /Version\/(\d+).*Safari/],
+  ];
+  for (const [name, pattern] of tests) {
+    const m = ua.match(pattern);
+    if (m) return name;
+  }
+  return 'other';
+}
+
+/* -------------------------------- 采集 ----------------------------------- */
+
+function collectSync() {
+  const ua = navigator.userAgent || '';
+  const os = detectOs(ua);
+  const arch = detectArch(ua);
+  const bits = detectBits(ua, arch);
+
+  state.hw.os = os;
+  const osVersion = detectOsVersion(ua, os);
+  if (osVersion) state.hw.os_ver = osVersion;
+  if (arch) state.hw.arch = arch;
+  if (bits) state.hw.bits = bits;
+  if (navigator.platform) state.hw.plat = String(navigator.platform).toLowerCase();
+
+  const webgl = safe(() => readWebgl(), { vendor: '', model: '', limits: '', extensions: '' });
+  if (webgl.vendor) state.hw.gpu_v = webgl.vendor;
+  if (webgl.model) state.hw.gpu_m = webgl.model;
+  if (webgl.limits) state.hw.glmax = webgl.limits;
+  if (webgl.extensions) state.env.gl_ext = hashText(webgl.extensions);
+
+  if (navigator.hardwareConcurrency) state.hw.cores = String(navigator.hardwareConcurrency);
+  const memory = Number(navigator.deviceMemory);
+  if (Number.isFinite(memory) && memory > 0) {
+    state.hw.mem = String(memory);
+  } else {
+    const heap = Number(performance?.memory?.jsHeapSizeLimit);
+    if (Number.isFinite(heap) && heap > 0) state.hw.mem = String(Math.round(heap / 1e9));
+  }
+
+  const dpr = Number(window.devicePixelRatio) || 1;
+  // 用物理像素，避免浏览器缩放改变 screen.width：缩放时 width 与 dpr 反向变化，乘积稳定
+  const screenWidth = Math.round((screen.width || 0) * dpr);
+  const screenHeight = Math.round((screen.height || 0) * dpr);
+  if (screenWidth > 0) state.hw.sw = String(screenWidth);
+  if (screenHeight > 0) state.hw.sh = String(screenHeight);
+  if (screen.availWidth) state.hw.saw = String(Math.round(screen.availWidth * dpr));
+  if (screen.availHeight) state.hw.sah = String(Math.round(screen.availHeight * dpr));
+  state.hw.dpr = String(Math.round(dpr * 100) / 100);
+  if (screen.colorDepth) state.hw.depth = String(screen.colorDepth);
+
+  const timezone = safe(() => Intl.DateTimeFormat().resolvedOptions().timeZone, '');
+  if (timezone) state.hw.tz = String(timezone).toLowerCase();
+
+  const language = safe(() => navigator.language, '');
+  if (language) state.hw.lang = String(language).toLowerCase();
+  const languages = safe(() => navigator.languages, []);
+  if (languages && languages.length) {
+    state.hw.langs = languages.map((item) => String(item).toLowerCase()).join(',');
+  }
+
+  state.hw.touch = String(navigator.maxTouchPoints || 0);
+
+  const audio = safe(() => readAudioParams(), '');
+  if (audio) state.hw.audio = audio;
+
+  const p3 = safe(() => window.matchMedia('(color-gamut: p3)').matches, false);
+  const rec2020 = safe(() => window.matchMedia('(color-gamut: rec2020)').matches, false);
+  state.hw.gamut = rec2020 ? 'rec2020' : p3 ? 'p3' : 'srgb';
+  state.hw.hdr = safe(() => window.matchMedia('(dynamic-range: high)').matches, false)
+    ? 'hdr'
+    : 'sdr';
+
+  const canvas = safe(() => readCanvas(), '');
+  if (canvas) state.env.canvas = canvas;
+  const fonts = safe(() => readFonts(), '');
+  if (fonts) state.env.fonts = fonts;
+  state.env.plugins = String(navigator.plugins?.length || 0);
+  state.env.ua = readBrowserFamily();
+
+  readVoices();
+}
+
+function collectVoicesLater() {
+  if (readVoices()) return;
+  const synth = window.speechSynthesis;
+  if (!synth) return;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    readVoices();
+  };
+  safe(() => synth.addEventListener('voiceschanged', finish));
+  // 某些浏览器不派发 voiceschanged，只异步填充；补一次定时检查
+  window.setTimeout(finish, 1200);
+  window.setTimeout(readVoices, 4000);
+}
+
+function collectMediaDevices() {
+  const mediaDevices = navigator.mediaDevices;
+  if (!mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') return;
+  mediaDevices.enumerateDevices().then(
+    (devices) => {
+      safe(() => {
+        const counts = { audioinput: 0, audiooutput: 0, videoinput: 0 };
+        for (const device of devices) {
+          const kind = device?.kind;
+          if (kind === 'audioinput') counts.audioinput += 1;
+          else if (kind === 'audiooutput') counts.audiooutput += 1;
+          else if (kind === 'videoinput') counts.videoinput += 1;
+        }
+        state.hw.media = `a${counts.audioinput},o${counts.audiooutput},v${counts.videoinput}`;
+      });
+    },
+    () => undefined,
+  );
+}
+
+function collectClientHints() {
+  const uaData = navigator.userAgentData;
+  if (!uaData || typeof uaData.getHighEntropyValues !== 'function') return;
+  uaData
+    .getHighEntropyValues([
+      'platformVersion',
+      'architecture',
+      'bitness',
+      'model',
+      'uaFullVersion',
+    ])
+    .then(
+      (values) => {
+        safe(() => {
+          // 只把「跨 Chromium 一致」的 platformVersion / model 放进 hw；
+          // architecture/bitness 在 Apple Silicon 上与 Firefox/Safari 的 UA 不一致，
+          // 放进 env，不参与跨浏览器比较。
+          if (values.platformVersion) {
+            state.hw.ch_ver = String(values.platformVersion).toLowerCase().slice(0, 32);
+          }
+          if (values.model) {
+            state.hw.ch_model = String(values.model).toLowerCase().slice(0, 64);
+          }
+          if (values.architecture) {
+            state.env.ch_arch = String(values.architecture).toLowerCase().slice(0, 24);
+          }
+          if (values.bitness) state.env.ch_bits = String(values.bitness).slice(0, 8);
+          if (values.uaFullVersion) state.env.ch_uav = String(values.uaFullVersion).toLowerCase();
+        });
+      },
+      () => undefined,
+    );
+}
+
+/* --------------------------------- 导出 ---------------------------------- */
+
+/**
+ * 当前指纹头。同步返回，随时可以调用；异步组件（语音/相机/Client Hints）
+ * 到达后，下一次调用会自动带上，服务端用 install key 保证还是同一台设备。
+ */
+export function deviceHeaderValue() {
+  const payload = {
+    v: DEVICE_FINGERPRINT_VERSION,
+    i: state.install,
+    hw: state.hw,
+  };
+  if (Object.keys(state.env).length > 0) payload.env = state.env;
+
+  let header = safe(() => b64urlFromText(JSON.stringify(payload)), '');
+  // 请求头有大小限制：极端情况下退化为只带核心硬件字段
+  if (header.length > 3800) {
+    const core = {};
+    for (const key of ['os', 'os_ver', 'arch', 'bits', 'plat', 'gpu_v', 'gpu_m', 'cores', 'sw', 'sh', 'tz']) {
+      if (state.hw[key] !== undefined) core[key] = state.hw[key];
+    }
+    header = safe(
+      () => b64urlFromText(JSON.stringify({ v: DEVICE_FINGERPRINT_VERSION, i: state.install, hw: core })),
+      '',
+    );
+  }
+  return header;
+}
+
+/** 只用于排错：返回组件数量等信息，不返回任何具体指纹值 */
+export function deviceDebugInfo() {
+  return {
+    install: state.install ? 'set' : 'missing',
+    hardwareComponents: Object.keys(state.hw).length,
+    engineComponents: Object.keys(state.env).length,
+  };
+}
+
+/**
+ * 当前浏览器的 install key。
+ *
+ * 浏览器无法给 WebSocket 握手设置自定义请求头，所以桥接控制通道只能把它放
+ * 查询参数里用于限流分桶（它不是登录凭据，也不能用来认证；服务端只拿它做
+ * 限流键，不落库）。
+ */
+export function deviceInstallKey() {
+  return state.install;
+}
+
+function bootstrap() {
+  state.install = ensureInstallKey();
+  safe(collectSync);
+  collectVoicesLater();
+  safe(collectMediaDevices);
+  safe(collectClientHints);
+  safe(readAudioFingerprint);
+}
+
+bootstrap();

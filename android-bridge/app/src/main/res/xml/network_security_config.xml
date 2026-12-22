@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AstrBot 的反向 WS 服务端通常是 ws://（明文），手机连电脑内网 IP 时也必须允许明文；
+     平台侧一律 https/wss。这里只放开明文传输，不做任何证书校验降级。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

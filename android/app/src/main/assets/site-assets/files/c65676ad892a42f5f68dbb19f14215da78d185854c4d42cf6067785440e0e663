@@ -1,0 +1,401 @@
+/**
+ * GeneralUser GS 音色库（**sf2**，32.3 MB 裸 PCM16）的「下载 → 缓存 → 解压 → 解析」。
+ *
+ * 为什么换回 GeneralUser GS（v47）：v45/v46 试过 FluidR3 Mono GM（124 MB sf2 / 14.6 MB sf3），
+ * 用户听下来觉得音色不对味，要求换回 v43/v44 用的这份。同一时间还查出解析器的真 bug ——
+ * 生成器编号把 57（exclusiveClass）当成了 overridingRootKey（58），鼓件被按 (键号 − 60)
+ * 变调变慢、闭镲直接没声（见 soundfont.js 里 GEN 的注释），所以 GeneralUser 现在比 v43 更准。
+ *
+ * 为什么从 GitHub 取而不是打进包里 / 由本站发：32.3 MB 对一个「只有发 MIDI 才用得上」的
+ * 资源仍然太大，不该每次部署都带在仓库里、也不该吃本站流量（v45 用本站发 124 MB 时
+ * 用户明确说过「太吃带宽、流量」）。文件钉在 mrbumpy409/GeneralUser-GS 的 684543d
+ * （GeneralUser GS r6），字节数固定 32,319,396；下载端校验字节数 + `RIFF`/`sfbk` 头，
+ * 任何一个不对就换下一个源。
+ *
+ * 三级缓存（从快到慢）：
+ *   1) 模块级内存：同一次会话里第二次合成不再解压、不再解析；
+ *   2) Cache Storage：**gzip 压缩后**存（32.3 MB → 29.3 MB，PCM16 本来就压不动），
+ *      用的时候 `DecompressionStream` 现场解压；
+ *   3) 网络：加速镜像 → 直连 GitHub（固定 commit，逐个回退，任一个成功就停）。
+ *
+ * 音色库格式：解析器同时支持 sf2 与 sf3（sf3 = 样本逐段压成 Ogg Vorbis，14.6 MB 的 FluidR3
+ * 就是那种；要解码，见 soundfont-decode.js）。**当前用的是 sf2**，sf3 那条路保留着，
+ * 换回去只要改下面的 REPO_PATH / SOUNDFONT_INFO（sf3: true）即可。
+ *
+ * 换音色库 = 换合成产物：改 `SOUNDFONT_INFO`（id/bytes）的**同时**必须改
+ * `hash.js` 的 `PIPELINE.midiVoiceHi`，否则老用户命中旧管线缓存，听到的还是旧音色。
+ */
+
+/** 固定到某个 commit：内容、字节数都能事先断言，缓存也不会「今天一套明天一套」 */
+const REPO_PATH = 'mrbumpy409/GeneralUser-GS/684543d/GeneralUser-GS.sf2';
+
+/**
+ * 音源站台（按「国内是否能连上」排序，逐个回退）。
+ *
+ * ghfast.top / gh-proxy.com 都是 GitHub 的加速反代，大陆网络通常几 MB/s；
+ * raw.githubusercontent.com 直连在境外/代理环境下最快。三个源返回同一份字节
+ * （同一个 commit），所以谁先成功都一样。
+ */
+export const SOUNDFONT_MIRRORS = [
+  `https://ghfast.top/https://raw.githubusercontent.com/${REPO_PATH}`,
+  `https://gh-proxy.com/https://raw.githubusercontent.com/${REPO_PATH}`,
+  `https://raw.githubusercontent.com/${REPO_PATH}`,
+];
+
+/** 音色库元信息：界面上的「需下载 xx MB」和校验都用它 */
+export const SOUNDFONT_INFO = {
+  /** 换文件时这里一起改，Cache Storage 里的旧条目自然失效（v46 的 FluidR3 会被清掉） */
+  id: 'generaluser-gs-sf2-684543d',
+  label: 'GeneralUser GS',
+  /** 字节数（文件固定后就是常量；不匹配的响应一律丢弃） */
+  bytes: 32319396,
+  fileName: 'GeneralUser-GS.sf2',
+  /** sf2：样本区是裸 PCM16，解析后直接能播（sf3 才需要按需解码） */
+  sf3: false,
+  /** 校验失败/下载失败时可以在这里加源，不用改别处（外网镜像必须逐字节同一份文件） */
+  mirrors: SOUNDFONT_MIRRORS,
+};
+
+/** 下载时「多少毫秒没有任何新字节」就放弃当前源、换下一个 */
+const STALL_TIMEOUT_MS = 30000;
+
+/** 缓存名沿用 v1：换音色库靠 id 变化 + pruneStaleEntries()，而不是换名字把旧数据留在磁盘 */
+const CACHE_NAME = 'eim-soundfont-v1';
+const CACHE_KEY = `/assets/__soundfont/${SOUNDFONT_INFO.id}.sf2`;
+
+/** 同一次会话里的解析结果（presets/regions + 按需解码出来的 PCM） */
+let parsed = null;
+let loading = null;
+
+/**
+ * 后台「写 Cache Storage」的任务。
+ *
+ * 32.3 MB 的 PCM16 gzip 完是 29.3 MB（只省 9%），压缩放后台做；这里**不等**它，
+ * 让「第一次合成」不必多等一次磁盘 IO。页面提前关掉最多是「下次还得重下」。
+ */
+let cacheWrite = null;
+
+/** 等后台缓存写完（测试与「缓存状态」提示用；正常流程不用等） */
+export function whenSoundFontCached() {
+  return cacheWrite ?? Promise.resolve();
+}
+
+function cacheAvailable() {
+  return typeof caches !== 'undefined' && typeof caches.open === 'function';
+}
+
+async function openCache() {
+  if (!cacheAvailable()) return null;
+  try {
+    return await caches.open(CACHE_NAME);
+  } catch {
+    // 隐私模式 / 存储被禁用：退回「只用内存缓存」
+    return null;
+  }
+}
+
+/**
+ * 本机是否已经存过音色库（给「合成方案」对话框显示「需下载/已缓存」用）。
+ *
+ * @returns {Promise<{ cached: boolean, bytes: number, storedBytes: number, compressedBytes: number }>}
+ */
+export async function soundFontStatus() {
+  if (parsed) {
+    return { cached: true, bytes: SOUNDFONT_INFO.bytes, storedBytes: 0, compressedBytes: 0 };
+  }
+  const cache = await openCache();
+  if (!cache) return { cached: false, bytes: SOUNDFONT_INFO.bytes, storedBytes: 0, compressedBytes: 0 };
+  try {
+    const hit = await cache.match(CACHE_KEY);
+    if (!hit) return { cached: false, bytes: SOUNDFONT_INFO.bytes, storedBytes: 0, compressedBytes: 0 };
+    const storedBytes = Number(hit.headers.get('x-soundfont-stored-bytes') ?? 0) || 0;
+    const compressedBytes = Number(hit.headers.get('x-soundfont-gzip-bytes') ?? 0) || 0;
+    return { cached: true, bytes: SOUNDFONT_INFO.bytes, storedBytes, compressedBytes };
+  } catch {
+    return { cached: false, bytes: SOUNDFONT_INFO.bytes, storedBytes: 0, compressedBytes: 0 };
+  }
+}
+
+/** 清掉本机缓存（设置页/调试用；正常流程用不到） */
+export async function forgetSoundFont() {
+  parsed = null;
+  loading = null;
+  const cache = await openCache();
+  try {
+    await cache?.delete(CACHE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 拉取音色库并解析。命中本机缓存时完全不联网。
+ *
+ * @param {{
+ *   onProgress?: (info: { stage: 'download'|'parse'|'cache', received: number,
+ *     total: number, ratio: number }) => void,
+ *   signal?: AbortSignal,
+ * }} [options]
+ * @returns {Promise<object>} parseSoundFont() 的结果（sf3 时 pcm 为空、按需解码；sf2 直接可用）
+ */
+export function loadSoundFont(options = {}) {
+  const { onProgress, signal } = options;
+  if (parsed) {
+    onProgress?.({ stage: 'cache', received: SOUNDFONT_INFO.bytes, total: SOUNDFONT_INFO.bytes, ratio: 1 });
+    return Promise.resolve(parsed);
+  }
+  if (loading) return loading;
+
+  loading = (async () => {
+    const buffer = await readFromCache(signal)
+      .catch(() => null)
+      .then((cached) => cached ?? downloadFromMirrors({ onProgress, signal }));
+
+    if (signal?.aborted) throw new Error('已取消');
+
+    assertSoundFontBytes(buffer);
+
+    onProgress?.({ stage: 'parse', received: buffer.byteLength, total: buffer.byteLength, ratio: 1 });
+    // 动态引入：解析器只在「高质合成」这条路才会被打包/下载
+    const { parseSoundFont } = await import('./soundfont.js');
+    const soundfont = parseSoundFont(buffer);
+    parsed = soundfont;
+    onProgress?.({ stage: 'parse', received: buffer.byteLength, total: buffer.byteLength, ratio: 1 });
+    return soundfont;
+  })()
+    .catch((error) => {
+      loading = null;
+      throw error;
+    });
+
+  return loading;
+}
+
+/** 从 Cache Storage 读回；没有/坏了返回 null（当作没缓存，重新下载） */
+async function readFromCache(signal) {
+  const cache = await openCache();
+  if (!cache) return null;
+  let hit;
+  try {
+    hit = await cache.match(CACHE_KEY);
+  } catch {
+    return null;
+  }
+  if (!hit) return null;
+  try {
+    const stored = await hit.arrayBuffer();
+    if (signal?.aborted) throw new Error('已取消');
+    // 老条目没有 encoding 头：v1 时代只存过 gzip
+    const encoding = hit.headers.get('x-soundfont-encoding') ?? 'gzip';
+    if (encoding === 'gzip') {
+      if (typeof DecompressionStream !== 'function') return null;
+      return await gunzip(stored);
+    }
+    return stored;
+  } catch {
+    // 缓存文件坏了（写一半、被别的版本覆盖）：删掉重下，别让用户卡在坏缓存上
+    try {
+      await cache.delete(CACHE_KEY);
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+}
+
+async function downloadFromMirrors({ onProgress, signal }) {
+  const failures = [];
+  for (const url of SOUNDFONT_INFO.mirrors) {
+    if (signal?.aborted) throw new Error('已取消');
+    let bytes;
+    try {
+      bytes = await downloadOne(url, { onProgress, signal });
+    } catch (error) {
+      if (signal?.aborted) throw new Error('已取消');
+      failures.push(`${hostOf(url)}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    if (!looksLikeSoundFont(bytes)) {
+      failures.push(`${hostOf(url)}: 内容不是 SoundFont`);
+      continue;
+    }
+
+    // 写盘在后台：gzip 一下能省 3.7 MB，但别让首次合成等它
+    cacheWrite = storeInCache(bytes).finally(() => {
+      onProgress?.({ stage: 'cache', received: bytes.byteLength, total: bytes.byteLength, ratio: 1 });
+    });
+    return bytes;
+  }
+
+  throw new Error(
+    failures.length > 0
+      ? `音色库下载失败（${failures.join('；')}）。可以先选「内置合成器」，或稍后重试`
+      : '音色库下载失败，请稍后重试',
+  );
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url, globalThis.location?.href ?? 'http://localhost/').host;
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * 从单个源下载，带进度与「卡住就换源」的看门狗。
+ *
+ * 只要响应带 `content-length` 就先按总长分配、边收边拷：32.3 MB 这样能省掉
+ * 一整份「收集后合并」的拷贝（sf3 只下 14.6 MB 时也没必要改回去）。
+ *
+ * @returns {Promise<ArrayBuffer>}
+ */
+async function downloadOne(url, { onProgress, signal }) {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  signal?.addEventListener?.('abort', stop, { once: true });
+
+  let stallTimer = 0;
+  const armStall = () => {
+    globalThis.clearTimeout(stallTimer);
+    stallTimer = globalThis.setTimeout(() => controller.abort(), STALL_TIMEOUT_MS);
+  };
+
+  try {
+    armStall();
+    const response = await fetch(url, {
+      signal: controller.signal,
+      // 跨域拉 GitHub：镜像与 raw 都带 CORS 头
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store',
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const rawTotal = Number(response.headers.get('content-length')) || SOUNDFONT_INFO.bytes;
+    const maxAllowed = Math.ceil(SOUNDFONT_INFO.bytes * 1.2);
+    if (rawTotal > maxAllowed) throw new Error(`unexpected soundfont size: ${rawTotal}`);
+    const total = Math.min(rawTotal, maxAllowed);
+    if (!response.body) return response.arrayBuffer();
+
+    const reader = response.body.getReader();
+    const target = total > 0 ? new Uint8Array(total) : null;
+    const chunks = [];
+    let received = 0;
+    let overflowed = false;
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      armStall();
+      if (target && !overflowed && received + value.byteLength <= target.byteLength) {
+        target.set(value, received);
+      } else if (target && !overflowed) {
+        // 服务端给的比 content-length 多（代理/编码异常）：退回累加，末尾再合并
+        overflowed = true;
+        chunks.push(target.subarray(0, received), value);
+      } else {
+        chunks.push(value);
+      }
+      received += value.byteLength;
+      onProgress?.({ stage: 'download', received, total, ratio: Math.min(0.99, received / total) });
+    }
+    onProgress?.({ stage: 'download', received, total, ratio: 1 });
+
+    if (!target) return mergeChunks(chunks, received);
+    if (!overflowed && received === target.byteLength) return target.buffer;
+    if (!overflowed) return target.buffer.slice(0, received);
+    return mergeChunks(chunks, received);
+  } finally {
+    globalThis.clearTimeout(stallTimer);
+    signal?.removeEventListener?.('abort', stop);
+  }
+}
+
+function mergeChunks(chunks, byteLength) {
+  const merged = new Uint8Array(byteLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
+}
+
+/** 字节数 + 文件头双重校验：镜像挂了可能返回 200 + HTML 错误页 */
+function looksLikeSoundFont(buffer) {
+  if (!buffer || buffer.byteLength < 12) return false;
+  const head = new Uint8Array(buffer, 0, 12);
+  const tag = (offset, length) => String.fromCharCode(...head.subarray(offset, offset + length));
+  return tag(0, 4) === 'RIFF' && tag(8, 4) === 'sfbk';
+}
+
+function assertSoundFontBytes(buffer) {
+  if (!looksLikeSoundFont(buffer)) throw new Error('下载到的不是 SoundFont 文件（可能被镜像拦截了）');
+  if (buffer.byteLength !== SOUNDFONT_INFO.bytes) {
+    throw new Error(
+      `${SOUNDFONT_INFO.fileName} 大小不对（${buffer.byteLength} / ${SOUNDFONT_INFO.bytes} 字节），文件不完整，请重试`,
+    );
+  }
+}
+
+/**
+ * 写进 Cache Storage。
+ *
+ * 规则只有一条：**压得动就压**。裸 PCM16 的 sf2 收益只有 ~9%（32.3 → 29.3 MB），
+ * sf3 的 Ogg 能压掉 1/4；两者都用同一套逻辑，gzip 没变小就存原字节。
+ * 读回时按 `x-soundfont-encoding` 分派。
+ */
+async function storeInCache(buffer) {
+  const cache = await openCache();
+  if (!cache) return;
+  // 换音色库（id 变了）时顺手清掉旧库：否则上一版那份会一直占着配额
+  await pruneStaleEntries(cache);
+  try {
+    let gz = null;
+    if (typeof CompressionStream === 'function') {
+      gz = await gzip(buffer).catch(() => null);
+    }
+    const useGzip = Boolean(gz && gz.size > 0 && gz.size < buffer.byteLength);
+    const body = useGzip ? gz : new Blob([buffer]);
+    const storedBytes = useGzip ? gz.size : buffer.byteLength;
+    await cache.put(
+      CACHE_KEY,
+      new Response(body, {
+        headers: {
+          'content-type': useGzip ? 'application/gzip' : 'application/octet-stream',
+          // Content-Length 是 fetch 的「禁止头」，构造 Response 时会被丢掉，所以字节数自己记
+          'x-soundfont-encoding': useGzip ? 'gzip' : 'raw',
+          'x-soundfont-stored-bytes': String(storedBytes),
+          'x-soundfont-gzip-bytes': String(useGzip ? storedBytes : 0),
+          'x-soundfont-bytes': String(buffer.byteLength),
+        },
+      }),
+    );
+  } catch {
+    // 存不下（配额满/隐私模式）不影响这次合成，只是下次还得重新下载
+  }
+}
+
+/** 删掉缓存里不属于当前音色库的条目（只放音色库这一个条目，安全的清法） */
+async function pruneStaleEntries(cache) {
+  try {
+    const keep = new URL(CACHE_KEY, globalThis.location?.href ?? 'http://localhost/').href;
+    for (const request of await cache.keys()) {
+      if (request.url !== keep) await cache.delete(request);
+    }
+  } catch {
+    /* 清理失败不影响本次合成 */
+  }
+}
+
+/** gzip 压缩（PCM16 只能压掉 9% 左右，Ogg 大概 1/4；压不小就存原样） */
+async function gzip(buffer) {
+  const stream = new Blob([buffer]).stream().pipeThrough(new CompressionStream('gzip'));
+  return new Blob([await new Response(stream).arrayBuffer()]);
+}
+
+/** 解压：读回 gzip 缓存时现场解压，不落第二份 */
+async function gunzip(buffer) {
+  const stream = new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}

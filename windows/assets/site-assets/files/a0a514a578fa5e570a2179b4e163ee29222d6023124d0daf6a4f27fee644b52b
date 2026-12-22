@@ -1,0 +1,345 @@
+/**
+ * 设置页里的「注销账号」面板（v15）。
+ *
+ * 与 src/auth/routes.ts 的主动注销接口对应：
+ *   1) 密码 + 邮箱验证码（验证码发到绑定邮箱，发码前必须先过 PoW）；
+ *   2) 提交后账号进入 24 小时冷静期，并立即退出登录；
+ *   3) 冷静期内**重新登录一次即可取消注销**；
+ *   4) 到期仍无登录，服务端清理任务会真正删除账号（含 Bot / 媒体 / 备份 / 群关系）。
+ *
+ * 根管理员账号不可注销（服务端 403，前端也直接禁用入口）。
+ */
+
+import { api, getToken, humanError } from '../api.js';
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { store } from '../store.js';
+import { toast } from '../toast.js';
+import { logout } from '../actions.js';
+import { solvePow, progressText } from '../pow.js';
+import { createPowProgress } from './pow-progress.js';
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const date = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function createAccountDeletionPanel() {
+  let state = { email: null, smtp_configured: false };
+  let loading = true;
+  let busy = false;
+  let countdownTimer = 0;
+  let resendReadyAt = 0;
+  let formOpen = false;
+
+  const role = store.state.session?.user?.role ?? 'user';
+  const isRoot = role === 'root';
+
+  const statusLine = el('div', { class: 'email-panel__status', text: '加载中…' });
+  const hintLine = el('p', { class: 'email-panel__hint', text: '' });
+  const warning = el(
+    'div',
+    { class: 'deletion-panel__warn' },
+    icon('triangle-alert', { size: 15 }),
+    el('span', {
+      text: '注销会删除账号及其 Bot、媒体文件、加密备份与群成员关系，无法恢复。提交后进入 24 小时冷静期；期间重新登录一次即可取消。',
+    }),
+  );
+
+  const passwordInput = el('input', {
+    class: 'input',
+    type: 'password',
+    name: 'deletion-password',
+    autocomplete: 'current-password',
+    placeholder: '当前登录密码',
+    maxlength: '128',
+    'aria-label': '当前密码',
+  });
+
+  const codeInput = el('input', {
+    class: 'input',
+    type: 'text',
+    name: 'deletion-code',
+    inputmode: 'numeric',
+    autocomplete: 'one-time-code',
+    placeholder: '6 位验证码',
+    maxlength: '6',
+    'aria-label': '注销验证码',
+  });
+
+  const sendBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm code-send',
+      onClick: () => void sendCode(),
+    },
+    icon('mail', { size: 14 }),
+    el('span', { text: '获取验证码' }),
+  );
+
+  const submitBtn = el(
+    'button',
+    { type: 'submit', class: 'btn btn--danger btn--sm' },
+    icon('ban', { size: 14 }),
+    '提交注销申请',
+  );
+
+  const powProgress = createPowProgress({
+    onEvent: (event) => {
+      if (event.phase !== 'round' && event.phase !== 'round-done') return;
+      submitBtn.disabled = true;
+      // 同 email-panel：只有百分比变化时才重写，避免每帧重建按钮内容
+      const label = `验证 ${progressText(event.total)}`;
+      if (submitBtn.dataset.powLabel === label) return;
+      submitBtn.dataset.powLabel = label;
+      submitBtn.replaceChildren(
+        el('span', { class: 'btn__spin' }, icon('loader-circle', { size: 14 })),
+        el('span', { text: label }),
+      );
+    },
+  });
+
+  const form = el(
+    'form',
+    {
+      class: 'deletion-panel__form',
+      hidden: true,
+      onSubmit: (event) => {
+        event.preventDefault();
+        void submitDeletion();
+      },
+    },
+    el(
+      'div',
+      { class: 'field' },
+      el('span', { class: 'field__label', text: '当前密码' }),
+      passwordInput,
+    ),
+    el(
+      'div',
+      { class: 'field' },
+      el('span', { class: 'field__label', text: '邮箱验证码' }),
+      el('div', { class: 'code-row' }, codeInput, sendBtn),
+    ),
+    powProgress.element,
+    el(
+      'div',
+      { class: 'email-panel__actions' },
+      submitBtn,
+      el(
+        'button',
+        { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => toggleForm(false) },
+        '取消',
+      ),
+    ),
+  );
+
+  const openBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--danger btn--sm', onClick: () => toggleForm(true) },
+    icon('ban', { size: 14 }),
+    '申请注销',
+  );
+
+  const root = el(
+    'div',
+    { class: 'deletion-panel' },
+    statusLine,
+    warning,
+    hintLine,
+    el('div', { class: 'email-panel__actions' }, openBtn),
+    form,
+  );
+
+  /* -------------------------------- 数据层 -------------------------------- */
+
+  async function load() {
+    const token = getToken();
+    if (!token) {
+      loading = false;
+      render();
+      return;
+    }
+    try {
+      const data = await api.getEmail(token);
+      state = {
+        email: data?.email ?? null,
+        smtp_configured: data?.smtp_configured === true,
+      };
+    } catch (err) {
+      if (err?.code !== 'unauthorized') hintLine.textContent = humanError(err);
+    } finally {
+      loading = false;
+      render();
+    }
+  }
+
+  /* -------------------------------- 渲染层 -------------------------------- */
+
+  function render() {
+    if (loading) return;
+
+    statusLine.replaceChildren(
+      ...[
+        state.email
+          ? el('span', { class: 'email-panel__mail', text: state.email })
+          : el('span', { class: 'badge badge--danger', text: '未绑定邮箱' }),
+        isRoot
+          ? el('span', { class: 'badge badge--accent', text: '根管理员不可注销' })
+          : el('span', { class: 'badge', text: '冷静期 24 小时' }),
+      ].filter(Boolean),
+    );
+
+    if (isRoot) {
+      hintLine.textContent = '根管理员账号是平台的最后兜底，按规则不可删除。';
+      openBtn.disabled = true;
+    } else if (!state.email) {
+      hintLine.textContent = '需要先绑定邮箱，才能通过邮箱验证码确认注销申请。';
+      openBtn.disabled = true;
+    } else if (!state.smtp_configured) {
+      hintLine.textContent = '平台还没有配置 SMTP 发信通道，暂时无法发送注销验证码。';
+      openBtn.disabled = true;
+    } else {
+      hintLine.textContent =
+        '需要输入当前密码，并向绑定邮箱发送一次性验证码。提交成功后会自动退出登录。';
+      openBtn.disabled = busy;
+    }
+
+    syncCountdown();
+  }
+
+  function syncCountdown() {
+    if (!resendReadyAt) {
+      sendBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '获取验证码' }));
+      sendBtn.disabled = busy || !state.email || !state.smtp_configured;
+      return;
+    }
+    const left = Math.ceil((resendReadyAt - Date.now()) / 1000);
+    if (left <= 0) {
+      resendReadyAt = 0;
+      sendBtn.replaceChildren(icon('mail', { size: 14 }), el('span', { text: '重新发送' }));
+      sendBtn.disabled = busy;
+      return;
+    }
+    sendBtn.replaceChildren(icon('clock', { size: 14 }), el('span', { text: `${left}s 后重发` }));
+    sendBtn.disabled = true;
+  }
+
+  function startCountdown(ms) {
+    window.clearInterval(countdownTimer);
+    resendReadyAt = Date.now() + Math.max(1000, Number(ms) || 60_000);
+    syncCountdown();
+    countdownTimer = window.setInterval(() => {
+      syncCountdown();
+      if (!resendReadyAt) window.clearInterval(countdownTimer);
+    }, 1000);
+  }
+
+  function setBusy(next) {
+    busy = next;
+    passwordInput.disabled = next;
+    codeInput.disabled = next;
+    submitBtn.disabled = next;
+    if (!next) {
+      submitBtn.replaceChildren(icon('ban', { size: 14 }), '提交注销申请');
+      syncCountdown();
+    } else {
+      sendBtn.disabled = true;
+    }
+  }
+
+  function toggleForm(open) {
+    formOpen = open;
+    form.hidden = !open;
+    if (open) {
+      passwordInput.value = '';
+      codeInput.value = '';
+      powProgress.reset();
+      syncCountdown();
+      passwordInput.focus();
+    }
+  }
+
+  /* -------------------------------- 动作层 -------------------------------- */
+
+  async function sendCode() {
+    if (busy || !formOpen) return;
+    const token = getToken();
+    if (!token) return;
+
+    setBusy(true);
+    try {
+      powProgress.reset();
+      const powResult = await solvePow({ onProgress: powProgress.handle });
+      const result = await api.sendDeletionCode(token, powResult.proof);
+      startCountdown(result?.resend_after_ms);
+      toast(`验证码已发送到 ${result?.masked_email ?? state.email}`, {
+        tone: 'ok',
+        title: '请查收邮箱',
+      });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '验证码发送失败' });
+      powProgress.reset();
+    } finally {
+      setBusy(false);
+      if (resendReadyAt) syncCountdown();
+    }
+  }
+
+  async function submitDeletion() {
+    if (busy) return;
+    const token = getToken();
+    if (!token) return;
+
+    const password = passwordInput.value;
+    const code = codeInput.value.trim();
+    if (!password) {
+      toast('请输入当前登录密码', { tone: 'danger' });
+      passwordInput.focus();
+      return;
+    }
+    if (!/^\d{6}$/.test(code)) {
+      toast('请填写 6 位邮箱验证码', { tone: 'danger' });
+      codeInput.focus();
+      return;
+    }
+
+    setBusy(true);
+    try {
+      powProgress.reset();
+      const powResult = await solvePow({ onProgress: powProgress.handle });
+      const data = await api.requestAccountDeletion(token, {
+        password,
+        code,
+        powProof: powResult.proof,
+      });
+      const when = fmtTime(data?.deletion_at);
+      toast(
+        when
+          ? `注销申请已提交，预计 ${when} 执行。在此之前登录一次即可取消。`
+          : '注销申请已提交，24 小时内登录一次即可取消。',
+        { tone: 'warn', title: '已进入冷静期' },
+      );
+      toggleForm(false);
+      // 主动退出登录：这样「重新登录」才是取消注销的明确动作
+      window.setTimeout(() => logout({ silent: true }), 700);
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '注销申请失败' });
+      powProgress.reset();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  void load();
+
+  return {
+    element: root,
+    destroy() {
+      window.clearInterval(countdownTimer);
+    },
+  };
+}

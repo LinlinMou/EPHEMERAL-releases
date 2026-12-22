@@ -1,0 +1,52 @@
+/**
+ * 前端资源版本（`GET /healthz` 的 `build` 字段）。
+ *
+ * 为什么需要它：前端是零构建的源码直发（`Cache-Control: no-cache` + ETag），
+ * **重新加载文档**时一定能拿到最新代码；但一个开着几小时的管理面板/聊天页，
+ * 内存里的模块不会自己更新 —— 新加的界面就会「看起来根本没做」。
+ *
+ * 两个用途：
+ *   1) 动态 import 分区模块时带上 `?v=<build>`，每次导航都拿到磁盘上最新的那份
+ *      （模块图里只有被 import 的那个文件换 URL，它内部的 `../api.js` 等同源依赖
+ *      仍是同一个 URL，不会产生两份状态）；
+ *   2) 长时间开着的页面定期比一次版本，变了就提示用户刷新。
+ *
+ * 拿不到（离线、被拦截、老服务端没有这个字段）时返回空串：一切照旧，不影响功能。
+ */
+
+const ENDPOINT = '/healthz';
+
+let cached = null;
+let inflight = null;
+
+/** 每次都真的问一次服务端（用于「版本变了吗」的轮询）；失败返回 '' */
+export async function fetchBuild() {
+  try {
+    const response = await fetch(ENDPOINT, { cache: 'no-store', credentials: 'omit' });
+    if (!response.ok) return '';
+    const data = await response.json();
+    return typeof data?.build === 'string' ? data.build : '';
+  } catch {
+    return '';
+  }
+}
+
+/** @returns {Promise<string>} 版本串（本次页面生命周期内只取一次）；取不到就是 '' */
+export async function buildStamp() {
+  if (cached !== null) return cached;
+  if (inflight) return inflight;
+  inflight = (async () => {
+    try {
+      return await fetchBuild();
+    } finally {
+      inflight = null;
+    }
+  })();
+  cached = await inflight;
+  return cached;
+}
+
+/** `''` 或 `?v=123`：直接拼在 import 的路径后面 */
+export function buildQuery(stamp) {
+  return stamp ? `?v=${encodeURIComponent(stamp)}` : '';
+}

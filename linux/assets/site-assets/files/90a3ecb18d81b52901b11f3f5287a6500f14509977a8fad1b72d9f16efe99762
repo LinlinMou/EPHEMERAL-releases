@@ -1,0 +1,563 @@
+/**
+ * 消息附件渲染：图片缩略图（点击放大）、文件卡片（名称/大小/下载）、语音条（时长/播放）。
+ *
+ * 所有二进制都通过 media.js 的「带 JWT 的 fetch → blob: URL」拿到，
+ * 因此 <img>/<Audio> 永远只接触同源 blob，不存在把 token 拼进 URL 的问题。
+ *
+ * 大图不在渲染时就下载：用 IntersectionObserver 等它真的滚进视口再拉，
+ * 否则一个几十张图的会话会瞬间发起几十个请求。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+import {
+  IMAGE_AUTO_MAX_BYTES,
+  MEDIA_MAX_BYTES,
+  downloadMedia,
+  formatBytes,
+  formatDuration,
+  mediaIdFrom,
+  mediaInlineUrl,
+  mediaObjectUrl,
+  mediaStreamUrl,
+  mediaThumbUrl,
+} from '../media.js';
+import { createVoicePlayer } from '../recorder.js';
+import { closeActiveLightbox as closeViewer, openLightbox as openImageViewer } from './media.js';
+
+/** 全局唯一的播放器：同一时刻只播一条语音 */
+const voicePlayer = createVoicePlayer();
+
+/* ---------------------------- 图片懒加载 ---------------------------- */
+
+const imageObserver =
+  typeof IntersectionObserver === 'function'
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            imageObserver.unobserve(entry.target);
+            entry.target.__loadImage?.();
+          }
+        },
+        { rootMargin: '320px 0px' },
+      )
+    : null;
+
+function observeImage(node) {
+  if (!imageObserver) {
+    node.__loadImage?.();
+    return;
+  }
+  imageObserver.observe(node);
+}
+
+/* ------------------------------ 图片气泡 ----------------------------- */
+
+/**
+ * 图片气泡盒子的尺寸上限（v83，必须与 media.css 的 `.media-img` 规则保持一致）：
+ *   - 桌面：340×320（宽上限同时受 62vw 约束，见 CSS）；
+ *   - ≤640px：58vw × 260。
+ * 另外 CSS 还有 min-width:120 / min-height:84 的地板，这里不重复计算 —— 由 CSS 兜底。
+ */
+const IMAGE_BOX_MAX = { width: 340, height: 320, narrowWidthRatio: 0.58, narrowHeight: 260 };
+
+/**
+ * 根据 meta.w/h 算出气泡盒子宽度（v83）。
+ *
+ * 只要发送端记录过原图宽高，接收方就能在**任何图片请求发出之前**把按钮盒子
+ * 铺成最终显示尺寸（`style.width` + `style.aspectRatio`）。图片加载完成后盒子
+ * 不会再撑开一次，用户也就看不到「先 120×84、再突然变大」的跳变。
+ *
+ * 返回 null = 旧消息 / 没有有效宽高 → 保持原来的 CSS 行为（不回归）。
+ *
+ * @param {Record<string, unknown>} meta 消息 meta
+ * @returns {{ width: number, height: number, boxWidth: number, ratio: number } | null}
+ */
+function imageBoxOf(meta) {
+  const width = Number(meta?.w);
+  const height = Number(meta?.h);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  const narrow =
+    typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 640px)').matches;
+  const maxWidth = narrow
+    ? Math.max(1, window.innerWidth * IMAGE_BOX_MAX.narrowWidthRatio)
+    : IMAGE_BOX_MAX.width;
+  const maxHeight = narrow ? IMAGE_BOX_MAX.narrowHeight : IMAGE_BOX_MAX.height;
+  // 等比缩放到上限之内（小图不放大：scale 最多 1）
+  const scale = Math.min(1, maxWidth / width, maxHeight / height);
+  return {
+    width,
+    height,
+    boxWidth: Math.max(1, Math.round(width * scale)),
+    ratio: width / height,
+  };
+}
+
+/**
+ * @param {object} message 本地消息记录
+ * @returns {HTMLElement}
+ */
+export function imageBubble(message) {
+  const meta = message.meta ?? {};
+  const name = typeof meta.name === 'string' && meta.name ? meta.name : '图片';
+  const reportedSize = Number(meta.size) || 0;
+  const mediaId = mediaIdFrom(message.body) ?? (typeof meta.mediaId === 'string' ? meta.mediaId : null);
+  const localUrl = typeof message.localPreview === 'string' ? message.localPreview : '';
+
+  /**
+   * 本机缓存归属：设置页要按会话列大小、按文件清理，
+   * 所以每条媒体落盘时都记下「哪个会话的哪条消息的什么文件」。
+   */
+  const cacheContext = {
+    peerId: typeof message.peerId === 'string' ? message.peerId : '',
+    messageId: typeof message.id === 'string' ? message.id : '',
+    kind: 'image',
+    name,
+    mime: typeof meta.mime === 'string' ? meta.mime : '',
+  };
+
+  const image = el('img', {
+    class: 'media-img__pic',
+    alt: name,
+    decoding: 'async',
+    draggable: 'false',
+  });
+  const skeleton = el('span', { class: 'media-img__sk', 'aria-hidden': 'true' });
+  const hint = el('span', { class: 'media-img__hint' }, icon('image', { size: 13 }), name);
+
+  const button = el(
+    'button',
+    {
+      type: 'button',
+      class: 'media-img',
+      title: name,
+      'aria-label': `查看图片：${name}`,
+      dataset: { state: 'idle' },
+      style: { touchAction: 'pan-y' },
+    },
+    skeleton,
+    image,
+    hint,
+  );
+
+  /**
+   * v83：有原图宽高时**先**把盒子定成最终尺寸（此时一张图片请求都还没发出去）。
+   * `style.width` + `style.aspectRatio` 给出确定尺寸，骨架/提示都铺在这个盒子里；
+   * 图片 onload 之后按钮尺寸不变，不再发生「加载完跳一下」。
+   * 旧消息没有 meta.w/h 时不写任何 inline 尺寸，完全保持原来的 CSS 行为。
+   */
+  const imageBox = imageBoxOf(meta);
+  if (imageBox) {
+    button.dataset.sized = 'true';
+    button.dataset.ratio = imageBox.ratio.toFixed(3);
+    button.style.width = `${imageBox.boxWidth}px`;
+    button.style.aspectRatio = `${imageBox.width} / ${imageBox.height}`;
+  }
+
+  let loadedUrl = '';
+  /** 已经拿到的**原图** URL（缩略图/本地预览不算；点开灯箱时要的是它） */
+  let fullUrl = '';
+  let loading = false;
+  let loadingFull = false;
+
+  /**
+   * v81：新消息的 meta 带 `thumb: true`（发送方上传时顺带提交了 480px WebP 缩略图）。
+   * 气泡首屏只拉缩略图（15–45KB），点开才拉原图；旧消息 / Bot 入站 / 浏览器不支持
+   * OffscreenCanvas 时没有这个标记，保持原来的「直接原图」行为。
+   */
+  const hasThumb = meta.thumb === true;
+  /**
+   * 主色占位（`#rrggbb`，发送方从缩略图算出来的 1×1 平均色）：
+   * 在缩略图到达之前先把气泡底色铺上，图片出现时不会从灰块突然跳变。
+   * 只传颜色，不传图片内容。
+   */
+  if (typeof meta.accent === 'string' && /^#[0-9a-f]{6}$/i.test(meta.accent)) {
+    skeleton.style.background = meta.accent;
+    skeleton.style.animation = 'none';
+  }
+
+  async function loadFull() {
+    if (fullUrl) return fullUrl;
+    if (!mediaId) throw new Error('missing media id');
+    if (loadingFull) {
+      // 并发点击合并：等同一个 mediaObjectUrl 的 inflight 即可
+      fullUrl = await mediaInlineUrl(mediaId, cacheContext);
+      return fullUrl;
+    }
+    loadingFull = true;
+    try {
+      fullUrl = await mediaInlineUrl(mediaId, cacheContext);
+      return fullUrl;
+    } finally {
+      loadingFull = false;
+    }
+  }
+
+  async function load() {
+    if (loading || loadedUrl) return;
+    if (!mediaId) {
+      button.dataset.state = 'failed';
+      skeleton.hidden = true;
+      hint.lastChild.textContent = '图片引用无效';
+      return;
+    }
+    loading = true;
+    button.dataset.state = 'loading';
+    try {
+      let url = '';
+      if (hasThumb) {
+        try {
+          url = await mediaThumbUrl(mediaId);
+        } catch (err) {
+          // 服务端没有缩略图（旧内容缓存 / 上传时被拒）就退回原图；
+          // 只有真正的加载失败（401/网络）才把气泡标成失败。
+          if (err?.code !== 'thumb_missing' && err?.code !== 'media_expired') throw err;
+        }
+      }
+      if (!url) {
+        url = await mediaInlineUrl(mediaId, cacheContext);
+        fullUrl = url;
+      }
+      loadedUrl = url;
+      if (url.startsWith('/api/media/')) {
+        // 原图走服务端响应流：尽早显示浏览器已解码的部分（progressive JPEG/WebP）。
+        button.dataset.streaming = 'true';
+        skeleton.hidden = true;
+      }
+      image.src = url;
+      image.addEventListener(
+        'load',
+        () => {
+          button.dataset.state = 'ready';
+          skeleton.hidden = true;
+          button.dataset.loaded = 'true';
+          if (image.naturalWidth && image.naturalHeight) {
+            button.dataset.ratio = (image.naturalWidth / image.naturalHeight).toFixed(3);
+          }
+        },
+        { once: true },
+      );
+      image.addEventListener(
+        'error',
+        () => {
+          button.dataset.state = 'failed';
+          skeleton.hidden = true;
+          hint.lastChild.textContent = '图片已失效';
+        },
+        { once: true },
+      );
+    } catch (err) {
+      loading = false;
+      button.dataset.state = 'failed';
+      skeleton.hidden = true;
+      hint.lastChild.textContent = err?.code === 'media_expired' ? '图片已过期' : '图片加载失败';
+    }
+  }
+
+  // 本地刚上传的图片：立即用本地缩略图显示，不等服务端
+  if (localUrl) {
+    loadedUrl = localUrl;
+    image.src = localUrl;
+    button.dataset.state = 'ready';
+    button.dataset.loaded = 'true';
+    skeleton.hidden = true;
+    image.addEventListener(
+      'error',
+      () => {
+        button.dataset.state = 'failed';
+        skeleton.hidden = true;
+        hint.lastChild.textContent = '图片已失效';
+      },
+      { once: true },
+    );
+  } else if (!mediaId) {
+    button.dataset.state = 'failed';
+    skeleton.hidden = true;
+    hint.lastChild.textContent = '图片引用无效';
+  } else if (reportedSize > IMAGE_AUTO_MAX_BYTES && !hasThumb) {
+    // 超大图且没有缩略图：不自动拉取，点击才加载
+    button.dataset.state = 'manual';
+    skeleton.hidden = true;
+    hint.lastChild.textContent = `${name} · ${formatBytes(reportedSize)} · 点击加载`;
+  } else {
+    // 有缩略图的超大图也自动拉：缩略图 15–45KB，点开再拉原图
+    button.__loadImage = load;
+    observeImage(button);
+  }
+
+  button.addEventListener('click', async () => {
+    if (button.dataset.state === 'manual') {
+      delete button.__loadImage;
+      button.dataset.state = 'idle';
+      skeleton.hidden = false;
+      hint.lastChild.textContent = name;
+      void load();
+      return;
+    }
+    if (!loadedUrl) {
+      void load();
+      return;
+    }
+
+    // 气泡中显示缩略图或本地预览时，先打开预览；原图由预览内的「加载原图」按钮按需读取
+    if (mediaId && !fullUrl) {
+      openLightbox({ url: loadedUrl, name, loadOriginal: loadFull });
+      return;
+    }
+    openLightbox({ url: fullUrl || loadedUrl, name });
+  });
+
+  return button;
+}
+
+/* ------------------------------- 灯箱 -------------------------------- */
+
+/*
+ * v75：灯箱本体搬到了 `./media.js`（双指 pinch 缩放 1–5×、放大后单指拖动、
+ * 双击放大/还原、滚轮缩放、切换图片重置、边界回弹），这里只保留**原来的导出名**：
+ * `openLightbox` 被 space.js（动态图片）与本文件（消息里的图片）使用，
+ * `closeActiveLightbox` 被 actions.js（退出登录 / 切会话）使用 —— 一个都不用改。
+ */
+
+/**
+ * 全屏看图。点背景 / 点叉 / Esc 关闭；支持缩放、拖动、左右切换。
+ * @param {{ url: string, name?: string, items?: Array<{ url: string, name?: string }>, index?: number }} options
+ */
+export function openLightbox(options) {
+  return openImageViewer(options);
+}
+
+export function closeActiveLightbox() {
+  closeViewer();
+}
+
+/* ------------------------------ 文件气泡 ----------------------------- */
+
+export function fileBubble(message) {
+  const meta = message.meta ?? {};
+  const name = typeof meta.name === 'string' && meta.name ? meta.name : '文件';
+  const size = Number(meta.size) || 0;
+  const mime = typeof meta.mime === 'string' ? meta.mime : '';
+  const mediaId = mediaIdFrom(message.body) ?? (typeof meta.mediaId === 'string' ? meta.mediaId : null);
+
+  const button = el(
+    'button',
+    {
+      type: 'button',
+      class: 'media-file__btn',
+      title: '下载',
+      'aria-label': `下载 ${name}`,
+    },
+    icon('download', { size: 15 }),
+  );
+
+  const card = el(
+    'div',
+    { class: 'media-file' },
+    el('span', { class: 'media-file__icon' }, icon('file-text', { size: 18 })),
+    el(
+      'span',
+      { class: 'media-file__text' },
+      el('span', { class: 'media-file__name', text: name, title: name }),
+      el('span', {
+        class: 'media-file__meta',
+        text: [size > 0 ? formatBytes(size) : '', mime.replace(/^application\//, '')]
+          .filter(Boolean)
+          .join(' · '),
+      }),
+    ),
+    button,
+  );
+
+  button.addEventListener('click', async () => {
+    if (!mediaId) {
+      toast('这个文件没有有效的引用', { tone: 'danger' });
+      return;
+    }
+    if (size > MEDIA_MAX_BYTES) {
+      toast('文件超过 100 MB，无法下载', { tone: 'danger' });
+      return;
+    }
+    button.classList.add('is-busy');
+    button.disabled = true;
+    try {
+      await downloadMedia(mediaId, name, {
+        peerId: typeof message.peerId === 'string' ? message.peerId : '',
+        messageId: typeof message.id === 'string' ? message.id : '',
+        kind: 'file',
+        name,
+        mime,
+        // v81：≥1MB 的文件走短时签名 URL 直接下载（浏览器原生进度/续传）
+        size,
+      });
+    } catch (err) {
+      toast(err?.code === 'media_expired' ? '文件已过期（服务端只保留 7 天）' : '下载失败，请稍后重试', {
+        tone: 'danger',
+      });
+    } finally {
+      button.classList.remove('is-busy');
+      button.disabled = false;
+    }
+  });
+
+  return card;
+}
+
+/* ------------------------------ 语音气泡 ----------------------------- */
+
+/** 用消息 id 派生一个稳定的「伪波形」，同一条语音每次绘制都一样 */
+function waveHeights(seed) {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) hash = (hash * 31 + seed.charCodeAt(i)) % 100000;
+  const bars = [];
+  for (let i = 0; i < 28; i += 1) {
+    hash = (hash * 1103515245 + 12345) % 2147483648;
+    const amplitude = 0.25 + ((Math.sin(i * 0.7) + 1) / 2) * 0.75; // 中间高两侧低
+    bars.push(Math.round(22 + (hash % 1000) / 1000 * 62 * amplitude));
+  }
+  return bars;
+}
+
+/**
+ * 语音条：播放按钮 + 进度条 + 时长。
+ * 播放用 Audio 对象（recorder.js 的 createVoicePlayer），不用原生 <audio> 控件。
+ */
+export function voiceBubble(message) {
+  const meta = message.meta ?? {};
+  const mediaId = mediaIdFrom(message.body) ?? (typeof meta.mediaId === 'string' ? meta.mediaId : null);
+  const declaredMs = Number(meta.durationMs) || 0;
+  const key = String(message.id ?? message.clientMsgId ?? Math.random());
+
+  const bars = waveHeights(key).map((height) =>
+    el('i', { class: 'voice__bar', style: { height: `${height}%` } }),
+  );
+
+  const playIcon = el('span', { class: 'voice__icon' }, icon('play', { size: 13 }));
+  const button = el(
+    'button',
+    {
+      type: 'button',
+      class: 'voice__play',
+      title: '播放语音',
+      'aria-label': '播放语音',
+    },
+    playIcon,
+  );
+  const time = el('span', { class: 'voice__time', text: formatDuration(declaredMs) });
+  const progress = el('span', { class: 'voice__progress', 'aria-hidden': 'true' });
+
+  const root = el(
+    'div',
+    { class: 'voice', dataset: { state: 'idle', duration: String(declaredMs) } },
+    button,
+    el('span', { class: 'voice__wave' }, ...bars),
+    progress,
+    time,
+  );
+
+  function paint(state, positionMs, durationMs) {
+    const total = durationMs || declaredMs || 0;
+    const ratio = total > 0 ? Math.min(1, positionMs / total) : 0;
+    progress.style.width = `${Math.round(ratio * 100)}%`;
+    root.dataset.state = state;
+    root.dataset.progress = ratio.toFixed(3);
+
+    if (state === 'playing' || state === 'paused') {
+      const remaining = Math.max(0, total - positionMs);
+      time.textContent = formatDuration(remaining);
+      playIcon.replaceChildren(icon(state === 'playing' ? 'pause' : 'play', { size: 13 }));
+      button.title = state === 'playing' ? '暂停' : '继续播放';
+    } else {
+      time.textContent = formatDuration(total || declaredMs);
+      playIcon.replaceChildren(icon('play', { size: 13 }));
+      button.title = '播放语音';
+    }
+  }
+
+  let busy = false;
+
+  button.addEventListener('click', async () => {
+    if (!mediaId) {
+      toast('这条语音没有有效的引用', { tone: 'danger' });
+      return;
+    }
+    // 已经在播/暂停中：交给播放器做暂停/继续
+    if (voicePlayer.playingKey === key) {
+      voicePlayer.toggle(key, '', paint);
+      return;
+    }
+    if (busy) return;
+    busy = true;
+    root.dataset.state = 'loading';
+    try {
+      /**
+       * v81：长语音（≥128KB 的 WebM/OGG）在支持的浏览器里边下边播：
+       * 第一段数据到就开始响，不用等整段（公网弱网下 4 分钟语音能省十几秒）。
+       * 不支持 MSE / 已缓存 / 小文件时自动走原来的 blob 路径。
+       */
+      const url = await mediaStreamUrl(mediaId, {
+        peerId: typeof message.peerId === 'string' ? message.peerId : '',
+        messageId: typeof message.id === 'string' ? message.id : '',
+        kind: 'audio',
+        name: typeof meta.name === 'string' ? meta.name : '',
+        mime: typeof meta.mime === 'string' ? meta.mime : '',
+        size: Number(meta.size) || 0,
+        durationMs: declaredMs,
+      });
+      voicePlayer.toggle(key, url, (state, position, duration) => {
+        paint(state, position, duration);
+        if (state === 'error') {
+          toast('语音播放失败：文件可能已过期', { tone: 'danger' });
+        }
+      });
+    } catch (err) {
+      paint('idle', 0, declaredMs);
+      toast(err?.code === 'media_expired' ? '这条语音已过期（服务端只保留 7 天）' : '语音加载失败', {
+        tone: 'danger',
+      });
+    } finally {
+      busy = false;
+    }
+  });
+
+  paint('idle', 0, declaredMs);
+  return root;
+}
+
+/** 切换会话/清空消息时停掉正在播的语音 */
+export function stopVoicePlayback() {
+  voicePlayer.stop();
+}
+
+/* ---------------------- Markdown 里的站内图片 ------------------------ */
+
+/**
+ * Markdown 渲染出的 `![x](media:<uuid>)` 只带了 data-media-id，
+ * 这里用带鉴权的 fetch 换成 blob: URL（同样会进本机缓存）。
+ *
+ * @param {HTMLElement} root
+ * @param {{ peerId?: string, messageId?: string }} [context] 缓存归属
+ */
+export function hydrateMarkdownMedia(root, context = {}) {
+  for (const image of root.querySelectorAll('img[data-media-id]')) {
+    const id = image.dataset.mediaId;
+    if (!id || image.src) continue;
+    mediaObjectUrl(id, { ...context, kind: 'image', name: image.getAttribute('alt') || '' })
+      .then((url) => {
+        if (image.isConnected) image.src = url;
+      })
+      .catch(() => {
+        const fallback = document.createElement('span');
+        fallback.className = 'md__img-failed';
+        fallback.textContent = `[${image.getAttribute('alt') || '图片'} 已过期或无法加载]`;
+        image.replaceWith(fallback);
+      });
+  }
+}
+
+/** 判断一条消息是否属于「附件类」 */
+export function isAttachmentType(type) {
+  return type === 'image' || type === 'file' || type === 'audio';
+}

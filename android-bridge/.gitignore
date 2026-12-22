@@ -1,0 +1,11 @@
+# Android 构建产物与本地配置
+.gradle/
+build/
+app/build/
+local.properties
+keystore.properties
+*.jks
+*.keystore
+captures/
+.externalNativeBuild/
+.cxx/

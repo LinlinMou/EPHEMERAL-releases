@@ -1,0 +1,132 @@
+/**
+ * 图片长按保护（第 2 层：JS 精准拦截）。
+ *
+ * 背景（实测 + 需求）：
+ *   - 部分安卓内核（Via 这类基于 Android WebView 的浏览器、微信 X5）并不理会纯 CSS 的
+ *     `-webkit-touch-callout: none`，长按图片照样弹「保存图片 / 在新标签页打开」；
+ *   - 这些内核的 `contextmenu` 往往不冒泡到 document，只挂全局监听会漏掉，所以必须**直接
+ *     绑在图片节点上**；
+ *   - 而且必须显式 `{ passive: false }`，否则内核把监听当被动、忽略 `preventDefault()`。
+ *
+ * 做法（第 1 层在 base.css：`-webkit-touch-callout` / `user-select` / `-webkit-user-drag`）：
+ *   1) `touchstart` 起 500ms 计时器（系统长按判定的时间差），到点 `preventDefault()` 并标记
+ *      `held`；`touchend` 时若 `held` 再 `preventDefault()` 一次 —— 安卓多数内核是抬手才弹菜单；
+ *   2) `touchend` / `touchmove` / `touchcancel` 取消计时器：滑动即视为滚动，绝不能误伤；
+ *   3) 图片自己的 `contextmenu` / `dragstart` 也拦（CSS + 全局拦截的兜底）。
+ *
+ * 为什么不改第 3 层（用 background-image 承载图片）：会丢掉 `alt` 语义，也会让消息图片的
+ * 点击放大 / 预览 / 失败重试这些交互全部要重写，代价远大于收益。
+ *
+ * 不使用 `pointer-events: none`：那会让图片上的点击、放大、轮播彻底失效。
+ */
+
+/** 系统判定「长按」的时间差（Android 约 500ms，iOS 约 600ms，取 500 早一步拦） */
+const HOLD_MS = 500;
+
+/** 已经挂过监听的图片（同一节点只挂一次，MutationObserver 会反复扫到旧节点） */
+const patched = new WeakSet();
+
+/** 给单张图片挂上长按保护；重复调用是安全的 */
+function guardImage(img) {
+  if (!(img instanceof HTMLImageElement) || patched.has(img)) return;
+  patched.add(img);
+  // 标签级兜底：即使脚本执行前用户就开始长按，CSS 的 -webkit-user-drag 也挡得住拖拽
+  img.draggable = false;
+
+  /** @type {number} */
+  let timer = 0;
+  /** 这一轮触摸是否已经判定为长按（决定 touchend 要不要再拦一次） */
+  let held = false;
+
+  const clear = () => {
+    if (timer) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+  };
+
+  img.addEventListener(
+    'touchstart',
+    (event) => {
+      // 多指（双指缩放等）不算长按，别把手势拦掉
+      if (event.touches && event.touches.length > 1) {
+        clear();
+        held = false;
+        return;
+      }
+      clear();
+      held = false;
+      timer = window.setTimeout(() => {
+        timer = 0;
+        held = true;
+        // 事件对象是同一个 touchstart：此时拦默认行为，系统就不会弹长按菜单
+        if (event.cancelable) event.preventDefault();
+      }, HOLD_MS);
+    },
+    { passive: false },
+  );
+
+  // 手指一滑动就说明是在滚动 / 拖页面，立刻放弃判定
+  img.addEventListener(
+    'touchmove',
+    () => {
+      clear();
+      held = false;
+    },
+    { passive: false },
+  );
+
+  img.addEventListener(
+    'touchend',
+    (event) => {
+      const wasHeld = held;
+      clear();
+      held = false;
+      // 安卓上真正的「保存图片」菜单常常在 touchend 才弹，这里补一刀
+      if (wasHeld && event.cancelable) event.preventDefault();
+    },
+    { passive: false },
+  );
+
+  img.addEventListener(
+    'touchcancel',
+    () => {
+      clear();
+      held = false;
+    },
+    { passive: false },
+  );
+
+  // 兜底：即使 contextmenu 不冒泡到 document，图片自己的监听也能拦下来
+  img.addEventListener('contextmenu', (event) => event.preventDefault(), { passive: false });
+  // 长按拖动图片（拖到新标签页 / 拖进相册）同样没有意义
+  img.addEventListener('dragstart', (event) => event.preventDefault(), { passive: false });
+}
+
+/**
+ * 给当前与后续插入的图片都挂上长按保护。
+ *
+ * 消息流、相册、动态九宫格、头像都是渲染后才插进 DOM 的，所以用 MutationObserver 补挂，
+ * 免得每个渲染点都得手动调一次（漏一个就有一个能弹「保存图片」）。
+ *
+ * @returns {() => void} 取消观察（测试或热重载用）
+ */
+export function installImageLongPressGuard() {
+  const scan = (node) => {
+    if (!(node instanceof Element)) return;
+    if (node.tagName === 'IMG') guardImage(node);
+    for (const img of node.querySelectorAll('img')) guardImage(img);
+  };
+
+  const host = document.body ?? document.documentElement;
+  if (!host) return () => {};
+  scan(document.documentElement);
+
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of record.addedNodes) scan(node);
+    }
+  });
+  observer.observe(host, { childList: true, subtree: true });
+  return () => observer.disconnect();
+}

@@ -1,0 +1,686 @@
+/**
+ * 会话列表：头像（带状态点）、昵称、最新消息、时间、未读数。
+ * 只在 peers / presence / search / active 变化时重绘；条数很少（上限 200），整体重绘足够快。
+ *
+ * 列表最前面（未读时）固定挂着「平台公告」：它不是 IndexedDB 里的 peer，
+ * 而是 announcement-panel.js 用内存态渲染出来的一行，点击时把 activePeerId 指向
+ * ANNOUNCEMENT_PEER_ID。已读之后它按最新公告的发布时间参与正常排序，不再钉在顶部。
+ *
+ * v79 新增两件事（用户原话「允许触屏在会话列表右滑某个会话选择置顶/取消置顶、
+ * 标为未读/标为已读、删除」；方向最终确认为**只保留左滑**，即手指向左拖、露出右侧按钮）：
+ *
+ *   1. 置顶会话在名字后画一个小 pin 图标。排序本身在 store.js#peerList() 完成
+ *      （置顶优先、再按 lastAt），公告行仍按 announcementInsertIndex() 插：
+ *      **未读公告永远第 0 行，置顶会话排在它之后**；
+ *   2. 每个普通会话行外面多包一层 `.session-row`：背后是三个整行高的操作按钮，
+ *      **触屏 / 触控笔在行上向左滑**即可拉出（右侧按钮，与参考图/QQ 一致）；
+ *      右滑不响应。鼠标（pointerType === 'mouse'）完全不参与，桌面行为不变。
+ *      内层仍是原来的 `<button class="session" data-peer-id data-peer-kind>`，
+ *      `.session[data-peer-id]` 这套选择器契约不动；公告行结构同样不动。
+ */
+
+import { clear, el, fmtSessionTime, formatUnread } from '../dom.js';
+import { icon } from '../icons.js';
+import { avatarWithPresence } from './avatar.js';
+import { avatarUrl } from '../api.js';
+import { store, peerList } from '../store.js';
+import { customStatusText, presenceOf, publicStateOf } from '../presence.js';
+import { memberCountText } from '../groups.js';
+import {
+  hideConversation,
+  markPeerUnread,
+  markRead,
+  openPeer,
+  sendPoke,
+  togglePeerPinned,
+} from '../actions.js';
+import { attachPoke } from '../poke.js';
+import {
+  ANNOUNCEMENT_NAME,
+  ANNOUNCEMENT_PEER_ID,
+  announcementState,
+  createAnnouncementSessionItem,
+} from './announcement-panel.js';
+
+/* ------------------------------ 滑动操作栏参数 ------------------------------ */
+
+/**
+ * 手势判定（与 message-list.js 的左滑引用同一套手感，阈值按这里的需求收紧）：
+ *   - 只有触屏 / 触控笔（pointerType !== 'mouse'）参与，鼠标桌面行为不变；
+ *   - 位移 ≥10px 且 |dx| > |dy| * 1.2 才锁定为横滑；纵向更大就立刻放弃，
+ *     滚动列表的优先级永远更高（锁定后才 preventDefault touchmove）；
+ *   - 松手时超过操作栏宽度的 35%，或者末段速度够快（甩动）就吸附展开，否则回弹；
+ *   - **关闭态只认左滑**（手指向左拖、内容左移，露出右侧操作栏，与参考图 / QQ 一致）；
+ *     右滑不打开操作栏；
+ *   - 已展开时向右拖回去是收起。
+ */
+const SWIPE_LOCK_PX = 10;
+const SWIPE_AXIS_RATIO = 1.2;
+const SWIPE_OPEN_RATIO = 0.35;
+const SWIPE_FLICK_SPEED = 0.45; // px/ms
+const SWIPE_FLICK_MIN_PX = 24;
+/** 操作栏宽度的兜底值（与 components.css 的 --session-actions-w 一致，只在量不到时用） */
+const ACTIONS_FALLBACK_W = 186;
+/** 吸附/回弹时长，与 components.css 的 `.session-row.is-settling > .session` 对齐 */
+const SWIPE_SETTLE_MS = 200;
+/** 滑动结束后浏览器会补一个 click：这段时间内吃掉它，免得顺手进会话 */
+const SUPPRESS_CLICK_MS = 400;
+
+/**
+ * 公告这一行插在哪个下标。
+ *   未读 > 0 → 0（最上面，带未读徽标）；
+ *   已读     → 拿最新公告的 published_at 与其它会话的 lastAt 比，落到正常的时间序里。
+ * 其它会话的相对顺序完全不动（置顶会话本来就在前面，跳过它们）。
+ */
+function announcementInsertIndex(peers) {
+  if ((announcementState.unread ?? 0) > 0) return 0;
+  const at = announcementState.lastAt ?? 0;
+  if (!at) return peers.length;
+  for (let i = 0; i < peers.length; i += 1) {
+    if (peers[i].pinned) continue;
+    if ((peers[i].lastAt ?? 0) < at) return i;
+  }
+  return peers.length;
+}
+
+/**
+ * @param {{ onOpen?: (id: string) => void, onNew?: () => void }} [options]
+ */
+export function createSessionList(options = {}) {
+  const root = el('div', {
+    class: 'sessions scroll',
+    'aria-label': '会话列表',
+  });
+
+  let animateNext = true;
+  let lastScroll = 0;
+
+  /** 当前展开的那一行（同一时间只允许一行展开） */
+  let openRow = null;
+  /** @type {null | { row: HTMLElement, startX: number, startY: number, lastX: number,
+   *                 lastT: number, base: number, trayW: number, offset: number,
+   *                 speed: number, mode: 'pending' | 'swipe' | 'aborted' }} */
+  let gesture = null;
+  /** 每行的回弹/吸附计时器（同一行可能连续滑两次，不能互相踩掉） */
+  const settleTimers = new WeakMap();
+  let suppressClickUntil = 0;
+  /** @type {HTMLElement | null} */
+  let suppressClickRow = null;
+
+  function render() {
+    lastScroll = root.scrollTop;
+    // 重绘前记住哪一行是展开的：presence / 新消息都会触发重绘，
+    // 已经拉出来的操作栏不能因此自己弹回去（同一行会在重绘后原地恢复）。
+    const keepKey = openRow?.dataset?.sessionKey ?? null;
+    const query = store.state.search.trim().toLowerCase();
+    const peers = peerList().filter((peer) => {
+      if (peer.kind === 'system') return !query || peer.name.toLowerCase().includes(query);
+      if (!query) return true;
+      return (
+        peer.name.toLowerCase().includes(query) ||
+        String(peer.id).toLowerCase().includes(query)
+      );
+    });
+
+    // 搜索时公告行也参与过滤：按名字或固定 id 匹配
+    const showAnnouncement =
+      !query ||
+      ANNOUNCEMENT_NAME.toLowerCase().includes(query) ||
+      ANNOUNCEMENT_PEER_ID.toLowerCase().includes(query);
+    const announceIndex = showAnnouncement ? announcementInsertIndex(peers) : -1;
+
+    clear(root);
+    openRow = null;
+
+    if (peers.length === 0 && !showAnnouncement) {
+      root.append(
+        el(
+          'div',
+          { class: 'sessions__empty' },
+          el('p', { text: query ? '没有匹配的会话' : '还没有会话' }),
+          query
+            ? null
+            : el(
+                'button',
+                { type: 'button', class: 'btn btn--sm', onClick: () => options.onNew?.() },
+                '添加好友',
+              ),
+        ),
+      );
+      return;
+    }
+
+    const total = peers.length + (showAnnouncement ? 1 : 0);
+    for (let i = 0; i < total; i += 1) {
+      if (showAnnouncement && i === announceIndex) {
+        // 公告行保持原结构（不包 .session-row）：它没有置顶/未读/删除这些动作
+        root.append(
+          createAnnouncementSessionItem({
+            active: store.state.activePeerId === ANNOUNCEMENT_PEER_ID,
+            index: i,
+            onOpen: () => (options.onOpen ?? openPeer)(ANNOUNCEMENT_PEER_ID),
+          }),
+        );
+        continue;
+      }
+      // 公告行占掉一个下标，真实 peer 的下标要减回去
+      const peerIndex = showAnnouncement && i > announceIndex ? i - 1 : i;
+      root.append(buildItem(peers[peerIndex], i));
+    }
+
+    // 只剩公告、一条会话都没有时，别让用户以为「列表空了」
+    if (peers.length === 0 && !query) {
+      root.append(
+        el(
+          'div',
+          { class: 'sessions__empty' },
+          el('p', { text: '还没有会话，点右上角「+」添加好友' }),
+        ),
+      );
+    }
+
+    if (animateNext) {
+      root.classList.add('sessions--enter');
+      animateNext = false;
+      window.setTimeout(() => root.classList.remove('sessions--enter'), 700);
+    }
+    root.scrollTop = lastScroll;
+
+    if (keepKey) restoreOpenRow(keepKey);
+  }
+
+  /* ------------------------------ 滑动操作栏 DOM ----------------------------- */
+
+  /** 操作栏宽度：优先量真实布局，量不到（还没上屏）时用 CSS 兜底值 */
+  function actionsWidth(row) {
+    const tray = row?.querySelector('.session-row__actions');
+    const width = tray ? tray.getBoundingClientRect().width : 0;
+    return width > 1 ? width : ACTIONS_FALLBACK_W;
+  }
+
+  function setSwipeOffset(row, offset) {
+    row.style.setProperty('--swipe-x', `${-Math.round(offset)}px`);
+  }
+
+  function clearSettleTimer(row) {
+    const timer = settleTimers.get(row);
+    if (timer) {
+      window.clearTimeout(timer);
+      settleTimers.delete(row);
+    }
+  }
+
+  /** 吸附 / 回弹：松手后平滑到 0 或操作栏宽度（过渡交给 CSS） */
+  function settleRow(row, open) {
+    if (!row) return;
+    clearSettleTimer(row);
+    row.classList.remove('is-dragging');
+    row.classList.add('is-settling');
+    row.classList.toggle('is-open', open);
+    setSwipeOffset(row, open ? actionsWidth(row) : 0);
+    if (open) {
+      openRow = row;
+    } else if (openRow === row) {
+      openRow = null;
+    }
+    const timer = window.setTimeout(() => {
+      settleTimers.delete(row);
+      row.classList.remove('is-settling');
+    }, SWIPE_SETTLE_MS + 60);
+    settleTimers.set(row, timer);
+  }
+
+  /** 收起当前展开的行；instant 用于「点了操作按钮」这类不需要动画的场景 */
+  function closeOpenRow({ instant = false } = {}) {
+    const row = openRow;
+    if (!row) return false;
+    openRow = null;
+    if (instant) {
+      clearSettleTimer(row);
+      row.classList.remove('is-open', 'is-settling', 'is-dragging');
+      row.style.removeProperty('--swipe-x');
+      return true;
+    }
+    settleRow(row, false);
+    return true;
+  }
+
+  /** 重绘后把之前展开的那一行原地恢复（新节点，所以直接落位、不播动画） */
+  function restoreOpenRow(key) {
+    for (const node of root.children) {
+      if (node?.dataset?.sessionKey !== key) continue;
+      const row = /** @type {HTMLElement} */ (node);
+      clearSettleTimer(row);
+      row.classList.add('is-open');
+      setSwipeOffset(row, actionsWidth(row));
+      openRow = row;
+      return;
+    }
+  }
+
+  function runAction(action) {
+    // 动作会改 peers → 触发整列重绘，先把操作栏收掉，避免出现「旧行还开着」的残影
+    closeOpenRow({ instant: true });
+    // 动作失败（离线、IDB 写失败）只记日志：按钮不能把异常抛进事件循环
+    Promise.resolve()
+      .then(action)
+      .catch((err) => console.warn('[session-list] 会话操作失败', err));
+  }
+
+  /**
+   * 操作栏：三个等宽、整行高的色块按钮。
+   * 文案跟着当前状态走（置顶/取消置顶、标为未读/标为已读）。
+   */
+  function buildActions(peer) {
+    const ck = peer.ck ?? peer.id;
+    const pinned = peer.pinned === true;
+    const unread = peer.unread ?? 0;
+    const button = (variant, label, action) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          class: `session-row__action session-row__action--${variant}`,
+          dataset: { sessionAction: variant },
+          'aria-label': label,
+          title: label,
+          onClick: (event) => {
+            // 按钮在行的后面，别让点击冒泡到会话行 / 文档级「收起」判断
+            event.preventDefault();
+            event.stopPropagation();
+            runAction(action);
+          },
+        },
+        label,
+      );
+
+    return el(
+      'div',
+      { class: 'session-row__actions' },
+      button('pin', pinned ? '取消置顶' : '置顶', () => togglePeerPinned(ck)),
+      button(unread > 0 ? 'read' : 'unread', unread > 0 ? '标为已读' : '标为未读', () =>
+        unread > 0 ? markRead(ck) : markPeerUnread(ck),
+      ),
+      button('delete', '删除', () => hideConversation(ck)),
+    );
+  }
+
+  function buildItem(peer, index) {
+    const isSystem = peer.kind === 'system';
+    const isGroup = peer.kind === 'group';
+    const state = isSystem || isGroup ? null : publicStateOf(store.state.presence, peer.id);
+    const view = presenceOf(store.state.presence, peer.id);
+    const custom = isSystem ? '本机说明' : isGroup ? memberCountText(peer) : customStatusText(view);
+    const active = store.state.activePeerId === (peer.ck ?? peer.id);
+    const unread = peer.unread ?? 0;
+    const preview = peer.lastPreview || custom || '还没有消息';
+    // 群消息预览带上发送者名（"张三：晚上开会"），私聊保持原来的「你:」前缀
+    const prefix = peer.lastFrom === 'me' ? '你:' : isGroup && peer.lastFromName ? `${peer.lastFromName}:` : '';
+
+    const avatarNode = avatarWithPresence({
+      name: peer.name,
+      seed: peer.id,
+      kind: peer.kind,
+      size: 'md',
+      ...(peer.kind === 'bot' ? { showBadge: peer.badgeHidden !== true } : {}),
+      state: isSystem ? null : state,
+      stateLabel: isSystem ? '' : undefined,
+      ...(isGroup
+        ? peer.group?.avatar_updated_at
+          ? { src: avatarUrl('group', peer.id, peer.group.avatar_updated_at) }
+          : {}
+        : (peer.kind === 'user' || peer.kind === 'bot') && peer.avatarUpdatedAt
+          ? { src: avatarUrl(peer.kind === 'bot' ? 'bot' : 'user', peer.id, peer.avatarUpdatedAt) }
+          : {}),
+    });
+    if (!isGroup && !isSystem) {
+      attachPoke(avatarNode, {
+        targetId: peer.id,
+        name: peer.name,
+        selfId: store.state.session?.user?.id ?? null,
+        onPoke: sendPoke,
+      });
+    }
+
+    const row = el('div', {
+      class: `session-row${active ? ' is-active' : ''}`,
+      // 内部用于「重绘后恢复展开态」；data-peer-id 仍只在内层 .session 上（测试契约）
+      dataset: { sessionKey: peer.ck ?? peer.id },
+    });
+
+    const item = el(
+      'button',
+      {
+        type: 'button',
+        class: `session${active ? ' is-active' : ''}${peer.left ? ' session--left' : ''}${
+          peer.pinned === true ? ' session--pinned' : ''
+        }`,
+        // data-peer-id 保留服务端口径的裸号码（测试/外部脚本的既有契约）；
+// 群号与 UID 允许重号，所以再带上 kind 供选择器消歧（群 10000 vs 官方客服 UID 10000）
+        dataset: { peerId: peer.id, peerKind: peer.kind },
+        style: { '--i': index },
+        title: isGroup
+          ? `${peer.name}${peer.left ? '（已退出）' : ''} · ${custom}`
+          : `${peer.name}${custom ? ` · ${custom}` : ''}`,
+        'aria-current': active ? 'true' : false,
+        onClick: () => {
+          // 操作栏开着时，点行内容的语义是「收起」，不是进会话
+          if (row.classList.contains('is-open') || row.classList.contains('is-settling')) {
+            closeOpenRow();
+            return;
+          }
+          (options.onOpen ?? openPeer)(peer.ck ?? peer.id);
+        },
+      },
+      avatarNode,
+      el(
+        'span',
+        { class: 'session__body' },
+        el(
+          'span',
+          { class: 'session__top' },
+          el('span', { class: 'session__name', text: peer.name }),
+          peer.pinned === true
+            ? el(
+                'span',
+                { class: 'session__pin', title: '置顶', 'aria-label': '置顶' },
+                icon('pin', { size: 11 }),
+              )
+            : null,
+          peer.muted
+            ? el(
+                'span',
+                { class: 'session__flag session__flag--muted', title: '免打扰：接收消息但不提醒' },
+                icon('volume-x', { size: 11 }),
+              )
+            : null,
+          isGroup && peer.left
+            ? el('span', { class: 'session__flag', text: '已退出' })
+            : null,
+          el('span', {
+            class: 'session__time',
+            text: peer.lastAt ? fmtSessionTime(peer.lastAt) : '',
+          }),
+        ),
+        el(
+          'span',
+          { class: 'session__preview' },
+          prefix ? el('span', { class: 'prefix', text: prefix }) : null,
+          el('span', { class: 'truncate', text: preview }),
+        ),
+      ),
+      unread > 0
+        ? el('span', {
+            class: 'session__unread',
+            text: formatUnread(unread),
+            'aria-label': `${unread} 条未读`,
+          })
+        : null,
+    );
+
+    if (isGroup && peer.group) {
+      item.dataset.groupRole = peer.group.my_role;
+      if (peer.group.muted_all) item.dataset.mutedAll = 'true';
+    }
+
+    row.append(buildActions(peer), item);
+    return row;
+  }
+
+  /* -------------------------------- 手势接线 -------------------------------- */
+
+  function rowOf(target) {
+    if (!(target instanceof Element)) return null;
+    return target.closest('.session-row');
+  }
+
+  function cancelGesture() {
+    const current = gesture;
+    gesture = null;
+    if (!current) return;
+    if (current.mode === 'swipe') settleRow(current.row, current.base > 0);
+    else if (current.row) current.row.classList.remove('is-dragging');
+  }
+
+  /**
+   * 关闭态**只认左滑**（手指向左拖，内容跟随左移，露出右侧操作栏，与参考图/QQ 一致）；
+   * 右滑不响应（也不会被当成打开手势，见 lockCheck）。
+   * 已展开时向右拖回去是收起，向左拖保持展开。
+   */
+  function dragOffset(current, dx) {
+    if (current.base > 0) {
+      return Math.max(0, Math.min(current.trayW, current.base - Math.max(0, dx)));
+    }
+    // 只接受 dx < 0：向右拖时 offset 保持 0，行内容不动
+    return Math.max(0, Math.min(current.trayW, -dx));
+  }
+
+  function lockCheck(dx, dy) {
+    const horizontal =
+      Math.abs(dx) >= SWIPE_LOCK_PX && Math.abs(dx) > Math.abs(dy) * SWIPE_AXIS_RATIO;
+    if (horizontal) {
+      // 关闭态只允许左滑打开；已展开时左右都能拖（向右=收起）
+      if ((gesture?.base ?? 0) <= 0 && dx > 0) return null;
+      return 'swipe';
+    }
+    // 纵向明显更大 = 在滚列表，绝不抢手势
+    if (Math.abs(dy) >= SWIPE_LOCK_PX && Math.abs(dy) > Math.abs(dx)) return 'aborted';
+    return null;
+  }
+
+  function applyDrag(clientX, timeStamp) {
+    const current = gesture;
+    if (!current || current.mode !== 'swipe') return;
+    current.offset = dragOffset(current, clientX - current.startX);
+    setSwipeOffset(current.row, current.offset);
+    const stamp = Number(timeStamp) || performance.now();
+    const dt = Math.max(1, stamp - current.lastT);
+    current.speed = Math.abs(clientX - current.lastX) / dt;
+    current.lastX = clientX;
+    current.lastT = stamp;
+  }
+
+  function onPointerDown(event) {
+    // 鼠标（桌面）不参与：不跟踪、不改任何行的偏移
+    if (event.pointerType === 'mouse') return;
+    const row = rowOf(event.target);
+    if (!row) {
+      // 点空白处（列表底部 / 列表外由文档级监听处理）：收起已展开的行
+      closeOpenRow();
+      return;
+    }
+    // 点在操作菜单的按钮上：交给按钮自己的 click，不在这里起手势
+    if (event.target instanceof Element && event.target.closest('.session-row__actions')) return;
+    // 多指时以第一根为准，第二根不重置手势
+    if (gesture) return;
+    // 按下其它行 = 先收起原来那行
+    if (openRow && openRow !== row) closeOpenRow();
+
+    const base = row.classList.contains('is-open') ? actionsWidth(row) : 0;
+    // 继续拖已展开的行：收掉还没跑完的吸附动画
+    clearSettleTimer(row);
+    row.classList.remove('is-settling');
+    gesture = {
+      row,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastT: Number(event.timeStamp) || performance.now(),
+      base,
+      trayW: actionsWidth(row),
+      offset: base,
+      speed: 0,
+      mode: 'pending',
+    };
+  }
+
+  function onPointerMove(event) {
+    if (!gesture || event.pointerType === 'mouse') return;
+    const dx = event.clientX - gesture.startX;
+    const dy = event.clientY - gesture.startY;
+    if (gesture.mode === 'pending') {
+      const next = lockCheck(dx, dy);
+      if (!next) return;
+      gesture.mode = next;
+      if (next === 'aborted') return;
+      clearSettleTimer(gesture.row);
+      gesture.row.classList.add('is-dragging');
+    }
+    applyDrag(event.clientX, event.timeStamp);
+  }
+
+  function onPointerUp(event) {
+    if (!gesture || event.pointerType === 'mouse') return;
+    const current = gesture;
+    gesture = null;
+    const dx = Number.isFinite(event.clientX) ? event.clientX - current.startX : 0;
+    const dy = Number.isFinite(event.clientY) ? event.clientY - current.startY : 0;
+    if (current.mode !== 'swipe') {
+      /**
+       * 关闭态右滑不打开操作栏；但浏览器可能把这次横向拖动补成一个 click，
+       * 顺手进会话（用户只是往右划了一下）。这里把它吃掉，只在该行生效。
+       */
+      if (current.mode === 'pending' && current.row && dx > SWIPE_LOCK_PX && Math.abs(dx) > Math.abs(dy)) {
+        suppressClickUntil = Date.now() + SUPPRESS_CLICK_MS;
+        suppressClickRow = current.row;
+      }
+      // 没锁定就抬手 = 普通点击，展开状态交给 click / 按钮自己处理
+      return;
+    }
+    const offset = dragOffset(current, dx);
+    const flick =
+      Math.abs(dx) >= SWIPE_FLICK_MIN_PX && (current.speed ?? 0) >= SWIPE_FLICK_SPEED;
+    let open;
+    if (current.base > 0) {
+      // 展开态：向右甩 / 拖回不足 35% 才收起，其余保持展开
+      open = !(dx > 0 && (offset <= current.trayW * SWIPE_OPEN_RATIO || flick));
+    } else {
+      open = offset >= current.trayW * SWIPE_OPEN_RATIO || flick;
+    }
+    if (open && openRow && openRow !== current.row) closeOpenRow();
+    settleRow(current.row, open);
+
+    // 滑动结束时浏览器可能补一个 click：吃掉它，免得顺手进了会话
+    suppressClickUntil = Date.now() + SUPPRESS_CLICK_MS;
+    suppressClickRow = current.row;
+  }
+
+  function onPointerCancel() {
+    cancelGesture();
+  }
+
+  function onTouchStart(event) {
+    // 多指（双指缩放等）不是滑动手势：立刻放弃
+    if (event.touches && event.touches.length > 1) cancelGesture();
+  }
+
+  /**
+   * 锁定后必须拦掉 touchmove 的默认行为，否则浏览器会同时纵向滚动列表 ——
+   * pointer 事件拦不住滚动，只有非被动的 touchmove + preventDefault 可以。
+   * 这里也顺带补一次判定：部分内核先派发 touch 再派发 pointer。
+   */
+  function onTouchMove(event) {
+    if (!gesture) return;
+    const touches = event.touches;
+    if (!touches || touches.length === 0) return;
+    if (touches.length > 1) {
+      cancelGesture();
+      return;
+    }
+    const touch = touches[0];
+    if (gesture.mode === 'pending') {
+      const next = lockCheck(touch.clientX - gesture.startX, touch.clientY - gesture.startY);
+      if (!next) return;
+      gesture.mode = next;
+      if (next === 'aborted') return;
+      clearSettleTimer(gesture.row);
+      gesture.row.classList.add('is-dragging');
+    }
+    applyDrag(touch.clientX, event.timeStamp);
+    if (gesture?.mode === 'swipe' && event.cancelable) event.preventDefault();
+  }
+
+  /** 滑动结束浏览器补发的 click 一律吃掉（只吃手势所在的那一行、且不含操作按钮） */
+  function onRootClick(event) {
+    if (Date.now() >= suppressClickUntil) return;
+    if (!suppressClickRow || !(event.target instanceof Node)) return;
+    if (!suppressClickRow.contains(event.target)) return;
+    if (event.target instanceof Element && event.target.closest('.session-row__actions')) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  /** 点列表外面（聊天区 / 侧栏其它地方）也要收起操作栏 */
+  function onDocPointerDown(event) {
+    if (!openRow) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (target && openRow.contains(target)) return;
+    closeOpenRow();
+  }
+
+  /**
+   * 行数本来就不多，滚动一下就把操作栏收掉，免得跟着行一起晃。
+   * 用「和上次渲染恢复的位置差了 >4px」判断，避免整列重绘把滚动位置写回去时
+   * 顺手把刚恢复的展开态又收起来。
+   */
+  function onScroll() {
+    if (!openRow) return;
+    if (Math.abs(root.scrollTop - lastScroll) <= 4) return;
+    closeOpenRow();
+  }
+
+  root.addEventListener('pointerdown', onPointerDown);
+  root.addEventListener('pointermove', onPointerMove);
+  root.addEventListener('pointerup', onPointerUp);
+  root.addEventListener('pointercancel', onPointerCancel);
+  root.addEventListener('touchstart', onTouchStart, { passive: true });
+  root.addEventListener('touchmove', onTouchMove, { passive: false });
+  root.addEventListener('click', onRootClick, true);
+  root.addEventListener('scroll', onScroll, { passive: true });
+  document.addEventListener('pointerdown', onDocPointerDown, true);
+
+  const unsubscribe = store.subscribe((topic, detail) => {
+    if (topic === 'messages' && detail?.updated) {
+      // 单条消息状态/进度更新不改变会话排序与预览文本，无需重建整个侧栏列表
+      return;
+    }
+    if (
+      topic === 'peers' ||
+      topic === 'presence' ||
+      topic === 'search' ||
+      topic === 'active' ||
+      topic === 'messages' ||
+      // 公告的未读/已读变化会改变置顶位置与徽标
+      topic === 'announcements'
+    ) {
+      render();
+    }
+  });
+
+  render();
+
+  return {
+    element: root,
+    render,
+    rerenderWithAnimation() {
+      animateNext = true;
+      render();
+    },
+    destroy() {
+      unsubscribe();
+      root.removeEventListener('pointerdown', onPointerDown);
+      root.removeEventListener('pointermove', onPointerMove);
+      root.removeEventListener('pointerup', onPointerUp);
+      root.removeEventListener('pointercancel', onPointerCancel);
+      root.removeEventListener('touchstart', onTouchStart);
+      root.removeEventListener('touchmove', onTouchMove);
+      root.removeEventListener('click', onRootClick, true);
+      root.removeEventListener('scroll', onScroll);
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
+      if (openRow) clearSettleTimer(openRow);
+      openRow = null;
+      gesture = null;
+      root.remove();
+    },
+  };
+}

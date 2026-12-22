@@ -1,0 +1,1140 @@
+/**
+ * 媒体缓存：设置页的一行入口 + 独立的「媒体缓存」页面（/settings/media-cache）。
+ *
+ * 这里管理的是**本机**缓存（IndexedDB 的 mediaMeta / mediaBlobs，见 media.js）：
+ * 图片、语音条、文件第一次被看到之后就落盘，之后再打开同一个会话不再走网络。
+ *
+ * 为什么值得单独做一个页面：
+ *   1) 它会占本机配额，而配额满了浏览器会把整个站点数据一起清掉（聊天记录也没了）；
+ *   2) 它属于「聊天记录」的一部分，用户应该能看见、能按会话挑着删，
+ *      而不是只能用「清空全部」这种核按钮；
+ *   3) v50 之前在设置页里就地展开：几百个文件 + 长文件名（`nowrap`）会把设置页
+ *      的网格列撑到 max-content，窄屏直接横向溢出、右侧内容被裁掉。
+ *      改成独立页面后，文件名按容器宽度换行，设置页只留一行统计。
+ *
+ * 交互：按会话分组 → 每个文件一行（类型 / 名称 / 大小·时间）→ 勾选后「清理选中」；
+ * 也可以整组勾选、单组清空、全部清空。删除只是删本机副本：
+ * 服务端还有（7 天内）就重新拉一次，服务端也没了就显示「已过期」。
+ *
+ * v56 新增（都在这个页面里，属于「看得见才敢删」的同一件事）：
+ *   - 每个会话组内按类型筛选：全部 / 图片 / 音频 / 文件（空类型禁用）；
+ *   - 页面级文件名搜索：只查 kind=file 的名称，命中数写进组头；
+ *   - 点文件名：图片弹层预览、音频弹层播放（都是 blob URL）、文件直接下载。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { store } from '../store.js';
+import { navigate } from '../router.js';
+import { convKeyOfPeer, displayIdOfConv } from '../conversation.js';
+import { toast } from '../toast.js';
+import { humanError } from '../api.js';
+import { openDialog, openConfirmDialog } from './dialog.js';
+import {
+  clearLocalMediaCache,
+  downloadMedia,
+  formatBytes,
+  mediaObjectUrl,
+  peekMediaUrl,
+  removeCachedMedia,
+} from '../media.js';
+import * as db from '../db.js';
+
+/**
+ * 类型键 → 中文标签。
+ * `kind` 沿用 db.js 的三值（image / audio / file）；语音条也是 audio，
+ * 在这里统称「音频」（用户视角里语音条和音频文件是同一类东西）。
+ */
+const KIND_LABEL = { image: '图片', audio: '音频', file: '文件' };
+const KIND_ICON = { image: 'image', audio: 'mic', file: 'file-text' };
+
+/** 类型筛选标签的顺序（「全部」永远可用，其余按缓存里实际有的类型计数） */
+const FILTERS = [
+  { key: 'all', label: '全部' },
+  { key: 'image', label: '图片' },
+  { key: 'audio', label: '音频' },
+  { key: 'file', label: '文件' },
+];
+
+/** 独立页面的路径（设置页那一行的「管理」按钮与深链都用它） */
+export const MEDIA_CACHE_PATH = '/settings/media-cache';
+
+/**
+ * 本地缓存上限（字节）在 kv 里的键（v75）。
+ *
+ * 语义：`0` 或没有这一行 = **不限**（默认）。只有用户主动设了正数，媒体写入路径
+ * （`media.js`，F5 负责）才会在落盘后按「最久未访问」淘汰到上限以内。
+ * 设置页「存储 → 本地缓存上限」写这个键，并立刻调 `db.trimMediaCache(limit)` 生效。
+ * media.js 不能用组件当依赖（会形成循环），所以那边读同一个字面量键，改键名必须两边一起改。
+ */
+export const MEDIA_CACHE_LIMIT_KEY = 'mediaCacheLimitBytes';
+
+const MB = 1024 * 1024;
+/** 自定义上限的合理区间：1MB – 100GB（浏览器配额上限远小于 100GB，留足余量） */
+const LIMIT_CUSTOM_MAX_MB = 102400;
+
+/** 下拉里的预设：`custom` 是「自定义 MB」的哨兵值 */
+const LIMIT_PRESETS = [
+  { value: '0', label: '不限（默认）', bytes: 0 },
+  { value: String(256 * MB), label: '256 MB', bytes: 256 * MB },
+  { value: String(512 * MB), label: '512 MB', bytes: 512 * MB },
+  { value: String(1024 * MB), label: '1 GB', bytes: 1024 * MB },
+  { value: 'custom', label: '自定义 MB', bytes: -1 },
+];
+
+/** 读取已保存的上限；脏值 / 负数一律按「不限」(0) 处理，绝不悄悄设成很小的值。 */
+export async function getMediaCacheLimitBytes() {
+  try {
+    const raw = await db.kvGet(MEDIA_CACHE_LIMIT_KEY, 0);
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** 上限文案：「不限」或「256 MB」（优先用预设名，避免显示成 256.0 MB） */
+export function mediaCacheLimitLabel(bytes) {
+  const value = Number(bytes) || 0;
+  if (value <= 0) return '不限';
+  const preset = LIMIT_PRESETS.find((item) => item.bytes === value && item.bytes >= 0);
+  return preset ? preset.label : formatBytes(value);
+}
+
+/**
+ * 设置页「本地缓存上限」一行（v75）：不限（默认）/ 256MB / 512MB / 1GB / 自定义 MB。
+ *
+ * 默认**不限制**——旧版本固定 256MB 会把老图片悄悄淘汰掉，用户以为「聊天记录丢了」。
+ * 现在只有用户主动设置后才会按最久未访问淘汰；写入路径由 media.js 读同一个 kv 键。
+ * 选中预设立即保存；选「自定义 MB」才出现数字框与「应用」。
+ */
+export function createMediaCacheLimitRow() {
+  let currentBytes = 0;
+  let busy = false;
+  let destroyed = false;
+
+  const status = el('span', {
+    class: 'settings__row-desc',
+    role: 'status',
+    'aria-live': 'polite',
+    text: '读取中…',
+  });
+
+  const select = el('select', {
+    class: 'input settings__limit-select',
+    'aria-label': '本地缓存上限',
+  });
+  for (const preset of LIMIT_PRESETS) {
+    select.append(el('option', { value: preset.value, text: preset.label }));
+  }
+
+  const customInput = el('input', {
+    class: 'input settings__limit-input',
+    type: 'number',
+    min: '1',
+    max: String(LIMIT_CUSTOM_MAX_MB),
+    step: '1',
+    inputmode: 'numeric',
+    placeholder: 'MB',
+    'aria-label': '自定义缓存上限（MB）',
+    disabled: true,
+  });
+
+  const applyBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', hidden: true, onClick: () => void applyCustom() },
+    '应用',
+  );
+
+  const customWrap = el(
+    'div',
+    { class: 'settings__limit-custom', hidden: true },
+    el('span', { class: 'settings__limit-custom-label', text: '自定义' }),
+    customInput,
+    el('span', { class: 'settings__limit-unit', text: 'MB' }),
+  );
+
+  const controls = el('div', { class: 'settings__limit-controls' }, select, customWrap, applyBtn);
+
+  const element = el(
+    'div',
+    { class: 'settings__row' },
+    el(
+      'div',
+      { class: 'settings__row-main' },
+      el('span', { class: 'settings__row-title', text: '本地缓存上限' }),
+      status,
+      el('span', {
+        class: 'settings__row-desc',
+        text: '默认不限制本地缓存总量。只有你主动设置上限后，写入新缓存时才会按「最久未访问」淘汰旧文件；聊天记录本身不受影响。',
+      }),
+    ),
+    controls,
+  );
+
+  function paint() {
+    const preset = LIMIT_PRESETS.find((item) => item.bytes === currentBytes);
+    if (preset) {
+      select.value = preset.value;
+      customWrap.hidden = true;
+      customInput.disabled = true;
+      customInput.value = '';
+    } else {
+      select.value = 'custom';
+      customWrap.hidden = false;
+      customInput.disabled = false;
+      customInput.value = String(Math.max(1, Math.round(currentBytes / MB)));
+    }
+    applyBtn.hidden = select.value !== 'custom';
+    select.disabled = busy;
+    applyBtn.disabled = busy;
+    customInput.disabled = busy || select.value !== 'custom';
+    status.textContent =
+      currentBytes > 0
+        ? `当前上限：${mediaCacheLimitLabel(currentBytes)}（超出后按最久未访问淘汰）`
+        : '当前：不限（默认，不自动淘汰）';
+  }
+
+  /**
+   * 手动切到「自定义 MB」时只展开输入框，**不要**走 paint()：
+   * paint() 会按 currentBytes 反选下拉，若当前正好是 256MB 就会立刻跳回预设，
+   * 「自定义」看起来点了没反应。
+   */
+  function showCustomControls() {
+    select.value = 'custom';
+    customWrap.hidden = false;
+    customInput.disabled = busy;
+    customInput.value = currentBytes > 0 ? String(Math.max(1, Math.round(currentBytes / MB))) : '';
+    applyBtn.hidden = false;
+  }
+
+  async function save(bytes, { custom = false } = {}) {
+    if (busy || destroyed) return;
+    busy = true;
+    paint();
+    try {
+      await db.kvSet(MEDIA_CACHE_LIMIT_KEY, bytes);
+      currentBytes = bytes;
+      if (bytes > 0) {
+        // 立刻按新上限淘汰一次：不能让「刚设了 256MB」等到下次写缓存才生效。
+        // 淘汰失败不回滚上限（键已经写成功了），只记一条警告并如实提示用户。
+        let result = null;
+        try {
+          result = await db.trimMediaCache(bytes);
+        } catch (err) {
+          console.warn('[media-cache] 按新上限淘汰失败', err);
+        }
+        if (result?.removed > 0) {
+          toast(
+            `上限已设为 ${formatBytes(bytes)}，已按最久未访问清理 ${result.removed} 个缓存文件（释放 ${formatBytes(result.bytes)}）`,
+            { tone: 'ok', title: '缓存上限已更新' },
+          );
+        } else if (result) {
+          toast(`上限已设为 ${formatBytes(bytes)}`, { tone: 'ok' });
+        } else {
+          toast(`上限已保存为 ${formatBytes(bytes)}；这次没能立刻清理旧缓存，下次写入时会自动生效`, {
+            tone: 'warn',
+            title: '缓存上限已更新',
+          });
+        }
+      } else {
+        toast('已设为不限：本机缓存不会自动淘汰', { tone: 'ok' });
+      }
+      if (custom) customInput.value = '';
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '保存上限失败' });
+    } finally {
+      busy = false;
+      paint();
+    }
+  }
+
+  function applyCustom() {
+    const mb = Number(customInput.value);
+    if (!Number.isFinite(mb) || mb < 1 || mb > LIMIT_CUSTOM_MAX_MB) {
+      toast(`请填写 1–${LIMIT_CUSTOM_MAX_MB} 之间的整数 MB`, { tone: 'warn' });
+      customInput.focus();
+      return;
+    }
+    void save(Math.round(mb) * MB, { custom: true });
+  }
+
+  select.addEventListener('change', () => {
+    if (select.value === 'custom') {
+      showCustomControls();
+      customInput.focus();
+      return;
+    }
+    const preset = LIMIT_PRESETS.find((item) => item.value === select.value);
+    void save(preset?.bytes ?? 0);
+  });
+
+  async function refresh() {
+    currentBytes = await getMediaCacheLimitBytes();
+    if (!destroyed) paint();
+  }
+
+  paint();
+  void refresh();
+
+  return {
+    element,
+    refresh,
+    destroy() {
+      destroyed = true;
+    },
+  };
+}
+
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+function fmtTime(ts) {
+  const value = Number(ts) || 0;
+  if (!value) return '';
+  const date = new Date(value);
+  return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+/** 会话名：优先本地 peers（含群名），没有就说明这条缓存来自已删除的会话 */
+function peerLabel(peerId, peers) {
+  if (!peerId) return '未知会话';
+  // 动态（个人空间）的图片是单独一组：它跟着 Post 走，不是某个会话的消息
+  if (peerId === 'space') return '动态（个人空间）';
+  const peer = peers.get(peerId);
+  const name = typeof peer?.name === 'string' && peer.name.trim() ? peer.name.trim() : '';
+  if (name) return peer.kind === 'group' ? `${name}（群）` : name;
+  return `已删除的会话 · ${displayIdOfConv(peerId).slice(0, 8)}`;
+}
+
+async function loadCacheData() {
+  const [rows, peerList] = await Promise.all([db.listMediaMeta(), db.listPeers()]);
+  const peers = new Map(
+    peerList
+      .filter((peer) => peer && typeof peer.id === 'string')
+      .map((peer) => [convKeyOfPeer(peer), peer]),
+  );
+  return { rows, peers };
+}
+
+function totalBytes(rows) {
+  return rows.reduce((sum, row) => sum + (Number(row.size) || 0), 0);
+}
+
+/** 配额文案：老浏览器没有 estimate，就不显示这一段 */
+async function quotaSuffix() {
+  try {
+    const estimate = await navigator.storage?.estimate?.();
+    if (estimate?.quota) return ` · 浏览器配额 ${formatBytes(estimate.quota)}`;
+  } catch {
+    /* 隐私模式 / 老浏览器 */
+  }
+  return '';
+}
+
+/** 按会话分组：组内按写入时间倒序；有活跃会话的在前，未知会话垫底 */
+function groupRows(rows, peers) {
+  const groups = new Map();
+  for (const row of rows) {
+    const key = typeof row.peerId === 'string' && row.peerId ? row.peerId : '';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  for (const list of groups.values()) list.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  return [...groups.entries()].sort((a, b) => {
+    if (!a[0]) return 1;
+    if (!b[0]) return -1;
+    return (peers.get(b[0])?.lastAt ?? 0) - (peers.get(a[0])?.lastAt ?? 0);
+  });
+}
+
+/* =============================================================================
+   设置页里的一行：只显示统计与入口，不再就地展开
+   ========================================================================== */
+
+export function createMediaCacheSummaryRow() {
+  let destroyed = false;
+  let timer = 0;
+
+  const summary = el('span', { class: 'settings__row-desc', text: '统计中…' });
+
+  const manageBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--sm',
+      onClick: () => navigate(MEDIA_CACHE_PATH),
+    },
+    icon('hard-drive', { size: 14 }),
+    '管理缓存',
+  );
+
+  const element = el(
+    'div',
+    { class: 'settings__row mcache-panel' },
+    el(
+      'div',
+      { class: 'settings__row-main' },
+      el('span', { class: 'settings__row-title', text: '媒体缓存' }),
+      summary,
+      el('span', {
+        class: 'settings__row-desc',
+        text: '图片、语音条、文件第一次被看到后存在这台设备上，之后再打开直接读本地、不再走网络。默认不限制总量；只有你在「存储 → 本地缓存上限」里主动设置后，才会按最久未访问自动淘汰。删掉只是删本机副本：服务器上还在（7 天内）就会重新下载。',
+      }),
+    ),
+    el('div', { class: 'settings__row-actions' }, manageBtn),
+  );
+
+  async function refresh() {
+    try {
+      const [{ rows }, quota, limit] = await Promise.all([
+        loadCacheData(),
+        quotaSuffix(),
+        getMediaCacheLimitBytes(),
+      ]);
+      if (destroyed) return;
+      const limitSuffix = limit > 0 ? ` · 上限 ${formatBytes(limit)}` : ' · 不限';
+      summary.textContent = rows.length
+        ? `${rows.length} 个文件 · ${formatBytes(totalBytes(rows))}${quota}${limitSuffix}`
+        : `还没有缓存任何媒体${quota}${limitSuffix}`;
+    } catch {
+      if (!destroyed) summary.textContent = '统计失败：本机数据库可能被占用';
+    }
+  }
+
+  void refresh();
+
+  const unsubscribe = store.subscribe((topic) => {
+    if (topic !== 'messages' && topic !== 'peers') return;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void refresh(), 600);
+  });
+
+  return {
+    element,
+    refresh,
+    destroy() {
+      destroyed = true;
+      unsubscribe();
+      window.clearTimeout(timer);
+    },
+  };
+}
+
+/* =============================================================================
+   独立页面：/settings/media-cache
+   ========================================================================== */
+
+export function createMediaCachePage() {
+  let rows = [];
+  let peers = new Map();
+  let loading = true;
+  let busy = false;
+  let destroyed = false;
+  /**
+   * 读取失败的原因（v56）。以前 catch 里把 rows 置空，页面就显示「还没有缓存」——
+   * 明明是 IndexedDB 读不出来，却告诉用户「没有缓存」，等于把故障伪装成空态。
+   * 现在失败时置位，render() 优先渲染错误态 + 「重试」；重试成功即清空恢复正常。
+   */
+  let loadError = '';
+  /** 勾选的媒体 id */
+  const selected = new Set();
+
+  /**
+   * v56：每个会话各自记住类型筛选（peerId → 'all' | 'image' | 'audio' | 'file'）。
+   * 放在闭包里而不是挂在 DOM 上：勾选一次就会整块重渲染，节点一换状态就丢了。
+   */
+  const filters = new Map();
+  /** v56：页面级搜索词（已 trim + 转小写）。非空时覆盖各组的类型筛选。 */
+  let searchQuery = '';
+  let searchTimer = 0;
+  /** 预览弹层的关闭函数（destroy 时先关掉，避免留下一个指着已释放 blob 的弹窗） */
+  let previewClose = null;
+
+  const summary = el('span', { class: 'settings__row-desc', text: '统计中…' });
+
+  const searchInput = el('input', {
+    type: 'search',
+    class: 'input mcache__search-input',
+    placeholder: '搜索文件名（仅文件）',
+    'aria-label': '搜索文件名（仅文件）',
+    autocomplete: 'off',
+    spellcheck: false,
+    disabled: true,
+    onInput: (event) => {
+      const raw = event.currentTarget.value ?? '';
+      window.clearTimeout(searchTimer);
+      // 防抖 200ms：会话多、文件多时每敲一个字符就重建整页清单会明显卡顿
+      searchTimer = window.setTimeout(() => {
+        const next = raw.trim().toLowerCase();
+        if (next === searchQuery) return;
+        searchQuery = next;
+        render();
+      }, 200);
+    },
+  });
+
+  const clearSelectedBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm',
+      disabled: true,
+      onClick: () => void clearSelected(),
+    },
+    icon('minus', { size: 14 }),
+    el('span', { class: 'mcache__btn-text', text: '清理选中' }),
+  );
+
+  const clearAllBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--danger btn--sm',
+      onClick: () => void clearAll(),
+    },
+    icon('trash-2', { size: 14 }),
+    '全部清空',
+  );
+
+  const refreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm',
+      title: '重新统计',
+      'aria-label': '重新统计',
+      onClick: () => void refresh(),
+    },
+    icon('refresh-cw', { size: 14 }),
+    '重新统计',
+  );
+
+  const listBox = el('div', { class: 'mcache' });
+
+  const head = el(
+    'div',
+    { class: 'settings__head mcache-page__head' },
+    el(
+      'div',
+      {},
+      el('h1', { text: '媒体缓存' }),
+      el('p', { text: '本机缓存的图片、语音与文件。按会话挑着删，聊天记录本身不受影响。' }),
+    ),
+    el(
+      'button',
+      { type: 'button', class: 'btn mcache-page__back', onClick: () => navigate('/settings') },
+      icon('chevron-right', { size: 15 }),
+      '返回设置',
+    ),
+  );
+
+  const overview = el(
+    'section',
+    { class: 'settings__section' },
+    el('div', { class: 'settings__label', text: '概览' }),
+    el(
+      'div',
+      { class: 'settings__row' },
+      el(
+        'div',
+        { class: 'settings__row-main' },
+        el('span', { class: 'settings__row-title', text: '本机占用' }),
+        summary,
+        el('span', {
+          class: 'settings__row-desc',
+          text: '图片、语音条、文件第一次被看到后存在这台设备上，之后再打开直接读本地、不再走网络。默认不限制总量；只有你主动设置上限后，才会按最久未访问自动淘汰（设置 → 存储 → 本地缓存上限）。删掉只是删本机副本：服务器上还在（7 天内）就会重新下载。',
+        }),
+      ),
+      el('div', { class: 'settings__row-actions' }, refreshBtn),
+    ),
+    el('div', { class: 'mcache-toolbar' }, clearSelectedBtn, clearAllBtn),
+  );
+
+  // 搜索框只在「有缓存」时可用：没缓存时搜什么都是空的，禁用比让人白等一次更清楚
+  const searchBox = el(
+    'div',
+    { class: 'search mcache-search' },
+    icon('search', { size: 15 }),
+    searchInput,
+  );
+
+  const listSection = el(
+    'section',
+    { class: 'settings__section' },
+    el('div', { class: 'settings__label', text: '缓存文件' }),
+    searchBox,
+    listBox,
+  );
+
+  const element = el(
+    'div',
+    { class: 'settings scroll mcache-page' },
+    el('div', { class: 'settings__inner' }, head, overview, listSection),
+  );
+
+  /* -------------------------------- 数据 -------------------------------- */
+
+  async function refresh() {
+    if (busy) return;
+    loading = true;
+    loadError = '';
+    render();
+    try {
+      const data = await loadCacheData();
+      if (destroyed) return;
+      rows = data.rows;
+      peers = data.peers;
+      // 已经不存在（被别人清掉/会话删了）的 id 不要留在选择集里
+      const alive = new Set(rows.map((row) => row.id));
+      for (const id of [...selected]) if (!alive.has(id)) selected.delete(id);
+      // 整组都没了的会话，它的筛选状态也顺手清掉；还有数据的会话一律保留（用户可能只是刷新）
+      const alivePeers = new Set(rows.map((row) => row.peerId ?? ''));
+      for (const key of [...filters.keys()]) if (!alivePeers.has(key)) filters.delete(key);
+    } catch (err) {
+      // 记录失败原因（不静默）：控制台留一条；页面交给 render() 的 error 分支给中文说明 + 「重试」
+      console.warn('[media-cache] 读取本机媒体缓存失败', err);
+      loadError = humanError(err) || '未知错误';
+      summary.textContent = '读取失败';
+    } finally {
+      loading = false;
+      // 失败时不重算统计（旧数字与错误态并存会自相矛盾），成功路径保持原样
+      if (!loadError) await updateSummary();
+      render();
+    }
+  }
+
+  async function updateSummary() {
+    if (loading || destroyed) return;
+    const quota = await quotaSuffix();
+    summary.textContent = rows.length
+      ? `${rows.length} 个文件 · ${formatBytes(totalBytes(rows))}${quota}`
+      : `还没有缓存任何媒体${quota}`;
+    // 搜索框跟着缓存有无一起启用/禁用
+    searchInput.disabled = rows.length === 0;
+  }
+
+  /* -------------------------------- 渲染 -------------------------------- */
+
+  /** 这个会话当前应该显示哪些行：搜索优先（只留命中的文件），否则按它自己的类型标签 */
+  function visibleRows(peerId, list) {
+    if (searchQuery) {
+      return list.filter(
+        (row) => row.kind === 'file' && String(row.name || '').toLowerCase().includes(searchQuery),
+      );
+    }
+    const filter = filters.get(peerId) ?? 'all';
+    return filter === 'all' ? list : list.filter((row) => row.kind === filter);
+  }
+
+  /** 键盘用方向键切完标签后 DOM 会重建，把焦点放回这一组新的选中标签上 */
+  function focusActiveTab(peerId) {
+    for (const group of listBox.querySelectorAll('.mcache__group')) {
+      if ((group.dataset.peer ?? '') !== peerId) continue;
+      group.querySelector('.mcache__tab[aria-selected="true"]')?.focus();
+      return;
+    }
+  }
+
+  function render() {
+    // 读取失败优先于「读取中 / 还没有缓存」：别把读取故障伪装成空态
+    if (loadError) {
+      searchInput.disabled = true;
+      listBox.replaceChildren(
+        el(
+          'div',
+          { class: 'mcache__empty', dataset: { mcacheError: '1' } },
+          el('div', { text: '读取本机媒体缓存失败，可能是浏览器存储被占用或暂不可用。' }),
+          el(
+            'div',
+            {},
+            el(
+              'button',
+              { type: 'button', class: 'btn btn--sm', onClick: () => void refresh() },
+              icon('refresh-cw', { size: 14 }),
+              '重试',
+            ),
+          ),
+        ),
+      );
+      updateSelectionButtons();
+      // 已经不知道列表里到底有什么：先禁掉批量删除（选择集本身保留，重试成功后原样恢复）
+      clearSelectedBtn.disabled = true;
+      clearAllBtn.disabled = true;
+      return;
+    }
+
+    if (loading) {
+      // rows 为空时（首次读取）当然显示「读取中」；上一次是错误态时也要换成「读取中」，
+      // 否则点「重试」后旧的错误框会一直留在页面上，看不出重试已经发生。
+      if (rows.length === 0 || listBox.querySelector('[data-mcache-error]')) {
+        listBox.replaceChildren(el('div', { class: 'mcache__empty', text: '读取中…' }));
+      }
+      return;
+    }
+
+    listBox.replaceChildren();
+    if (rows.length === 0) {
+      // 缓存被清空后搜索词也一起失效，否则下次有数据时会「莫名其妙只剩几行」
+      searchQuery = '';
+      searchInput.value = '';
+      searchInput.disabled = true;
+      listBox.append(
+        el('div', {
+          class: 'mcache__empty',
+          text: '还没有缓存。打开一次带图片/语音/文件的聊天就会自动存下来。',
+        }),
+      );
+      updateSelectionButtons();
+      return;
+    }
+
+    let visibleTotal = 0;
+    for (const [peerId, list] of groupRows(rows, peers)) {
+      // 各组类型计数（标签上的数字）：与筛选无关，永远是这一组里该类文件的总数
+      const counts = { all: list.length, image: 0, audio: 0, file: 0 };
+      for (const row of list) if (row.kind in counts) counts[row.kind] += 1;
+
+      let filter = filters.get(peerId) ?? 'all';
+      if (filter !== 'all' && counts[filter] === 0) {
+        // 数据变了（那一类被清光了）：回到「全部」，否则会留着一个永远空着的标签
+        filter = 'all';
+        filters.set(peerId, 'all');
+      }
+
+      const visible = visibleRows(peerId, list);
+      // 搜索时没有命中的会话组整组隐藏（组头还显示「匹配 0 个」只会是噪音）
+      if (searchQuery && visible.length === 0) continue;
+      visibleTotal += visible.length;
+
+      const visibleIds = visible.map((row) => row.id);
+      const pickedVisible = visibleIds.filter((id) => selected.has(id)).length;
+
+      const groupCheck = el('input', {
+        type: 'checkbox',
+        class: 'mcache__check mcache__check--group',
+        'aria-label': '选中这个会话当前可见的文件',
+        onChange: (event) => {
+          const on = event.currentTarget.checked;
+          // v56：「全选」只作用于当前可见（筛选/搜索之后）的行 —— 用户看不见的行
+          // 顺手勾上，点「清理选中」就成了误删；要清整组请用「清空本会话」。
+          for (const id of visibleIds) {
+            if (on) selected.add(id);
+            else selected.delete(id);
+          }
+          render();
+        },
+      });
+      groupCheck.checked = visible.length > 0 && pickedVisible === visible.length;
+      groupCheck.indeterminate = pickedVisible > 0 && pickedVisible < visible.length;
+
+      const headRow = el(
+        'div',
+        { class: 'mcache__group-head' },
+        groupCheck,
+        el('span', {
+          class: 'mcache__group-name',
+          text: peerLabel(peerId, peers),
+          title: peerId || '未知会话',
+        }),
+        el('span', {
+          class: 'mcache__group-size',
+          // 组头永远是「这一组的总数 · 总体积」口径；搜索时改报命中数（否则会让人以为过滤没生效）
+          text: searchQuery
+            ? `匹配 ${visible.length} 个 · ${formatBytes(totalBytes(visible))}`
+            : `${list.length} 个 · ${formatBytes(totalBytes(list))}`,
+          title: searchQuery ? '按文件名搜索命中的数量（只搜「文件」）' : '',
+        }),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm',
+            onClick: () => void clearGroup(peerId, list),
+          },
+          '清空本会话',
+        ),
+      );
+
+      /* 类型筛选标签：role=tablist/tab + aria-selected；
+         方向键 / Home / End 在可用标签之间移动并切换，Enter/空格由原生 button 负责。 */
+      const tabs = el('div', {
+        class: 'mcache__tabs',
+        role: 'tablist',
+        'aria-label': `筛选「${peerLabel(peerId, peers)}」的文件类型`,
+      });
+      for (const item of FILTERS) {
+        const active = filter === item.key;
+        const tab = el(
+          'button',
+          {
+            type: 'button',
+            class: 'mcache__tab',
+            role: 'tab',
+            'data-kind': item.key,
+            'aria-selected': active ? 'true' : 'false',
+            tabindex: active ? 0 : -1,
+            // 搜索期间统一禁用类型标签：此时可见性只由搜索词决定，再点标签只会
+            // 出现「点了没反应 / 和搜索打架」的困惑；清空搜索后各组的筛选原样恢复。
+            disabled: Boolean(searchQuery) || (item.key !== 'all' && counts[item.key] === 0),
+            onClick: () => {
+              if (searchQuery) return;
+              if ((filters.get(peerId) ?? 'all') === item.key) return;
+              filters.set(peerId, item.key);
+              render();
+            },
+            onKeydown: (event) => {
+              const isStep = event.key === 'ArrowRight' || event.key === 'ArrowLeft';
+              if (!isStep && event.key !== 'Home' && event.key !== 'End') return;
+              event.preventDefault();
+              const enabled = [...tabs.querySelectorAll('.mcache__tab:not([disabled])')];
+              const index = enabled.indexOf(event.currentTarget);
+              if (index < 0) return;
+              let nextIndex;
+              if (event.key === 'Home') nextIndex = 0;
+              else if (event.key === 'End') nextIndex = enabled.length - 1;
+              else nextIndex = (index + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length;
+              const next = enabled[nextIndex];
+              if (!next || next === event.currentTarget) return;
+              next.focus();
+              next.click();
+              focusActiveTab(peerId);
+            },
+          },
+          item.label,
+          el('span', { class: 'mcache__tab-count', text: String(counts[item.key]) }),
+        );
+        tabs.append(tab);
+      }
+
+      // 独立页面不再折叠：进来就是为了看清单，多一次点击只会让人以为「没有缓存」
+      const files = el('ul', { class: 'mcache__files' });
+      if (visible.length === 0) {
+        // 正常走不到（空类型标签是禁用的），只有数据被外部改掉的瞬间会看到
+        files.append(
+          el('li', {
+            class: 'mcache__empty',
+            text: `这个会话没有${KIND_LABEL[filter] ?? '文件'}`,
+          }),
+        );
+      }
+      for (const row of visible) {
+        const check = el('input', {
+          type: 'checkbox',
+          class: 'mcache__check',
+          'aria-label': `选中 ${row.name || row.id}`,
+          onChange: (event) => {
+            if (event.currentTarget.checked) selected.add(row.id);
+            else selected.delete(row.id);
+            render();
+          },
+        });
+        check.checked = selected.has(row.id);
+
+        const name = row.name || row.id;
+        files.append(
+          el(
+            'li',
+            { class: 'mcache__file', dataset: { kind: row.kind } },
+            check,
+            el(
+              'span',
+              { class: 'mcache__kind' },
+              icon(KIND_ICON[row.kind] ?? 'file-text', { size: 13 }),
+            ),
+            el(
+              'div',
+              { class: 'mcache__file-text' },
+              // 文件名用 <button> 而不是给 span 挂 click：键盘能 Tab 到、回车/空格触发，
+              // 读屏也会念成「按钮」，不会像一段普通文字那样被当成不可交互内容。
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'mcache__name',
+                  title: name,
+                  dataset: { media: row.id },
+                  onClick: () => void openMedia(row),
+                },
+                name,
+              ),
+              el('span', {
+                class: 'mcache__meta',
+                text: `${KIND_LABEL[row.kind] ?? '文件'} · ${formatBytes(row.size)} · ${fmtTime(row.savedAt)}`,
+              }),
+            ),
+          ),
+        );
+      }
+
+      listBox.append(
+        el('div', { class: 'mcache__group', dataset: { peer: peerId } }, headRow, tabs, files),
+      );
+    }
+
+    if (searchQuery && visibleTotal === 0) {
+      listBox.append(el('div', { class: 'mcache__empty', text: '没有匹配的文件' }));
+    }
+
+    updateSelectionButtons();
+  }
+
+  function updateSelectionButtons() {
+    const count = selected.size;
+    const bytes = totalBytes(rows.filter((row) => selected.has(row.id)));
+    clearSelectedBtn.disabled = busy || count === 0;
+    clearAllBtn.disabled = busy || rows.length === 0;
+    const text = clearSelectedBtn.querySelector('.mcache__btn-text');
+    if (text) text.textContent = count > 0 ? `清理选中（${count} · ${formatBytes(bytes)}）` : '清理选中';
+  }
+
+  /* ---------------------------- 预览 / 播放 / 下载 ---------------------------- */
+
+  /** 点文件名：图片弹层预览、音频弹层播放、文件直接下载（不弹空窗） */
+  async function openMedia(row) {
+    if (row.kind !== 'image' && row.kind !== 'audio') {
+      await downloadRow(row);
+      return;
+    }
+
+    const name = row.name || row.id;
+    const status = el('p', { class: 'mcache-preview__hint', text: '正在加载…' });
+    const holder = el('div', { class: 'mcache-preview' }, status);
+    const metaLine = el('p', {
+      class: 'mcache-preview__meta',
+      text: `${KIND_LABEL[row.kind]} · ${formatBytes(row.size)} · ${fmtTime(row.savedAt)}`,
+    });
+
+    let mediaUrl = '';
+    /** 返回的 URL 是否就是 media.js 内存 LRU 里那份（共享 URL 绝不能由这里 revoke） */
+    let sharedUrl = false;
+    let closed = false;
+    let observer = null;
+    let audio = null;
+
+    const { panel, close } = openDialog({
+      title: name,
+      body: [holder, metaLine],
+      cancelText: '关闭',
+      // 没有确认动作：弹窗只负责「看」，关闭即结束（表单提交时会直接 close）
+      onSubmit: null,
+      // Esc / 点遮罩 / 点「关闭」都会走这里
+      onCancel: () => cleanup(),
+    });
+    previewClose = close;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      observer?.disconnect();
+      if (audio) {
+        // 关窗前必须停下：audio 还在放的话，blob URL 被 revoke 后控制台会报解码错误
+        try {
+          audio.pause();
+        } catch {
+          /* 有些浏览器在未开始播放时 pause 会抛 */
+        }
+        audio.removeAttribute('src');
+        try {
+          audio.load();
+        } catch {
+          /* ignore */
+        }
+      }
+      // 共享 URL 属于 media.js 的 LRU（聊天页也在用同一份），这里只能释放自己建的
+      if (mediaUrl && !sharedUrl) {
+        try {
+          URL.revokeObjectURL(mediaUrl);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    // 弹窗的「确定」路径（onSubmit 为 null 时直接 close）没有回调，用「被移出文档」
+    // 兜底触发清理，保证自建的 blob URL 一定会释放。
+    observer = new MutationObserver(() => {
+      if (!panel.isConnected) cleanup();
+    });
+    observer.observe(panel.parentElement?.parentElement ?? document.body, { childList: true });
+
+    const fail = (text) => {
+      status.textContent = text;
+      status.dataset.tone = 'danger';
+    };
+
+    try {
+      mediaUrl = await mediaObjectUrl(row.id, {
+        peerId: row.peerId,
+        messageId: row.messageId,
+        kind: row.kind,
+        name,
+        mime: row.mime,
+      });
+    } catch (err) {
+      if (!closed) fail(humanError(err));
+      return;
+    }
+
+    // 命中内存 LRU / 刚写进 LRU 时，返回的就是 LRU 里那份 URL：属于共享资源，不能 revoke。
+    // 超过 LRU 单条上限的大文件才是这里自建的 URL（peek 查不到）。
+    sharedUrl = peekMediaUrl(row.id) === mediaUrl;
+    if (closed) {
+      // 加载期间用户已经把弹窗关了：自己建的 URL 当场释放
+      if (!sharedUrl) {
+        try {
+          URL.revokeObjectURL(mediaUrl);
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
+
+    if (row.kind === 'image') {
+      const image = el('img', {
+        class: 'mcache-preview__image',
+        src: mediaUrl,
+        alt: name,
+      });
+      image.addEventListener('load', () => status.remove());
+      image.addEventListener('error', () => {
+        image.remove();
+        fail('图片加载失败：可能已过期，或网络中断');
+      });
+      holder.append(image);
+    } else {
+      // autoplay 在部分浏览器/无交互环境下会被拦，这里只负责「打开就开始放」的意图；
+      // 被拦时用户点播放键即可（controls 一直在）。
+      audio = el('audio', {
+        class: 'mcache-preview__audio',
+        controls: true,
+        autoplay: true,
+        src: mediaUrl,
+      });
+      audio.addEventListener('loadedmetadata', () => status.remove());
+      audio.addEventListener('error', () => fail('音频加载失败：可能已过期，或网络中断'));
+      holder.append(audio);
+    }
+  }
+
+  /** 文件类：走 media.js 的下载（扩展名会按真实容器纠正），失败给人话 toast */
+  async function downloadRow(row) {
+    const name = row.name || row.id;
+    try {
+      await downloadMedia(row.id, name, {
+        peerId: row.peerId,
+        messageId: row.messageId,
+        kind: row.kind,
+        mime: row.mime,
+        // v81：≥1MB 走短时签名 URL 直接下载（原生进度/续传）
+        size: row.size,
+      });
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger' });
+    }
+  }
+
+  /* -------------------------------- 动作 -------------------------------- */
+
+  async function runClear(ids, { title, desc }) {
+    if (busy || ids.length === 0) return;
+    const bytes = totalBytes(rows.filter((row) => ids.includes(row.id)));
+    openConfirmDialog({
+      title,
+      desc: `${desc}（${ids.length} 个文件，约 ${formatBytes(bytes)}）`,
+      confirmText: '删除本机副本',
+      onConfirm: async () => {
+        busy = true;
+        updateSelectionButtons();
+        try {
+          await removeCachedMedia(ids);
+          for (const id of ids) selected.delete(id);
+          toast(`已清理 ${ids.length} 个文件，释放 ${formatBytes(bytes)}`, { tone: 'ok' });
+        } catch {
+          toast('清理失败：本地数据库可能已被占用', { tone: 'danger' });
+        } finally {
+          busy = false;
+          await refresh();
+        }
+      },
+    });
+  }
+
+  async function clearSelected() {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    await runClear(ids, {
+      title: '清理选中的媒体',
+      desc: '只删这台设备上的缓存，聊天记录本身不动；之后再看这些图片/语音会重新从服务器加载。',
+    });
+  }
+
+  async function clearGroup(peerId, list) {
+    await runClear(
+      list.map((row) => row.id),
+      {
+        title: `清空「${peerLabel(peerId, peers)}」的媒体缓存`,
+        desc: '只删这台设备上的缓存，聊天记录本身不动。',
+      },
+    );
+  }
+
+  async function clearAll() {
+    if (busy || rows.length === 0) return;
+    const bytes = totalBytes(rows);
+    openConfirmDialog({
+      title: '清空全部媒体缓存',
+      desc: `会删除这台设备上缓存的全部图片/语音/文件（${rows.length} 个，约 ${formatBytes(bytes)}）。聊天记录本身不受影响。`,
+      confirmText: '全部清空',
+      onConfirm: async () => {
+        busy = true;
+        updateSelectionButtons();
+        try {
+          await clearLocalMediaCache();
+          selected.clear();
+          toast('媒体缓存已清空', { tone: 'ok' });
+        } catch {
+          toast('清空失败', { tone: 'danger' });
+        } finally {
+          busy = false;
+          await refresh();
+        }
+      },
+    });
+  }
+
+  /* ------------------------------- 生命周期 ------------------------------ */
+
+  render();
+  void refresh();
+
+  // 有新消息/切换会话时刷新一下（节流：消息事件很密）
+  let timer = 0;
+  const unsubscribe = store.subscribe((topic) => {
+    if (topic !== 'messages' && topic !== 'peers') return;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void refresh(), 600);
+  });
+
+  return {
+    element,
+    refresh,
+    destroy() {
+      destroyed = true;
+      unsubscribe();
+      window.clearTimeout(timer);
+      window.clearTimeout(searchTimer);
+      // 先关弹层：它会自己 pause 音频、按「是否共享」决定 revoke 自建的 blob URL
+      previewClose?.();
+      previewClose = null;
+    },
+  };
+}
+
+/**
+ * 兼容别名（v50）：设置页不再内嵌清单，但 `scripts/ui-cache.mjs` 仍会直接挂载
+ * 这个组件来验证「分组 / 勾选 / 清理」这条链路。名字保留，行为等于独立页面。
+ */
+export const createMediaCachePanel = createMediaCachePage;

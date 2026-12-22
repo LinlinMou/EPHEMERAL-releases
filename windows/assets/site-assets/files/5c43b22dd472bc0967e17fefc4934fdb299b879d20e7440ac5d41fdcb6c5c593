@@ -1,0 +1,289 @@
+/**
+ * 品牌加载：参考视频 s00 的星尘弧线聚合；单 Canvas / 单帧循环，避免逐粒子 DOM 动画。
+ * 首屏立即显示，后续路由等待 600ms；退出不阻塞内容挂载。
+ */
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+
+const LOADING_SHOW_DELAY_MS = 600;
+const EXIT_DURATION_MS = 360;
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+const renderers = new WeakMap();
+let leafPoints;
+let leafPaths;
+
+function seededRandom(seed) {
+  return () => {
+    seed |= 0;
+    seed = (seed + 0x6d2b79f5) | 0;
+    let value = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function sampleLeaf() {
+  if (leafPoints) return leafPoints;
+  const source = icon('leaf');
+  const random = seededRandom(9001);
+  const points = [];
+  leafPaths = [...source.querySelectorAll('path')].map((path) => new Path2D(path.getAttribute('d')));
+  for (const [pathIndex, path] of [...source.querySelectorAll('path')].entries()) {
+    const length = path.getTotalLength();
+    const count = pathIndex === 0 ? 300 : 120;
+    for (let index = 0; index < count; index += 1) {
+      const distance = ((index + random()) / count) * length;
+      const point = path.getPointAtLength(distance);
+      const before = path.getPointAtLength(Math.max(0, distance - 0.04));
+      const after = path.getPointAtLength(Math.min(length, distance + 0.04));
+      const dx = after.x - before.x;
+      const dy = after.y - before.y;
+      const normalLength = Math.hypot(dx, dy) || 1;
+      const spread = (random() - 0.5) * 1.45;
+      points.push({ x: point.x - (dy / normalLength) * spread, y: point.y + (dx / normalLength) * spread });
+    }
+  }
+  leafPoints = points;
+  return points;
+}
+
+const clamp = (value) => Math.max(0, Math.min(1, value));
+
+function createParticleMark(variant) {
+  const mark = el('div', { class: 'page-loading__particle-mark', 'aria-hidden': 'true' });
+  const canvas = el('canvas', { class: 'page-loading__canvas', 'aria-hidden': 'true' });
+  mark.append(canvas);
+  const random = seededRandom(20260401);
+  const particles = sampleLeaf().map((point) => {
+    const angle = random() * Math.PI * 2;
+    const distance = 18 + random() * 16;
+    const ax = Math.cos(angle) * distance;
+    const ay = Math.sin(angle) * distance * 0.78;
+    const bend = (random() - 0.5) * 18;
+    return {
+      tx: point.x - 12, ty: point.y - 12,
+      ax, ay, cx: ax * 0.5 - Math.sin(angle) * bend, cy: ay * 0.5 + Math.cos(angle) * bend,
+      delay: random() * 180, duration: 620 + random() * 180,
+      phase: random() * Math.PI * 2, speed: 0.7 + random(),
+      radius: 0.055 + random() * 0.09, alpha: 0.45 + random() * 0.48,
+      bright: random() > 0.86, dx: Math.cos(angle) * (8 + random() * 12), dy: Math.sin(angle) * (8 + random() * 12),
+      x: 0, y: 0, opacity: 0,
+    };
+  });
+  mark.dataset.particleCount = String(particles.length);
+  mark.dataset.renderer = 'canvas';
+  const motion = window.matchMedia?.(REDUCED_MOTION_QUERY);
+  const started = performance.now();
+  let frame = 0;
+  let stopped = false;
+  let context = null;
+  let scale = 1;
+  let accent = '#b7d47f';
+  let highlight = '#cfe89b';
+  let halo = null;
+  let exitAt = null;
+
+  const dispose = () => {
+    stopped = true;
+    cancelAnimationFrame(frame);
+    frame = 0;
+  };
+
+  const initialize = () => {
+    if (context) return true;
+    context = canvas.getContext('2d');
+    if (!context) {
+      // 无 Canvas 时保留清晰静态品牌，不留下空白加载界面。
+      canvas.replaceWith(icon('leaf', { size: variant === 'boot' ? 144 : 112 }));
+      dispose();
+      return false;
+    }
+    // 固定小画布，限制高 DPI 栅格成本；不在每帧读布局/样式。
+    const size = (variant === 'boot' ? 144 : 112) * 3;
+    const ratio = Math.min(window.devicePixelRatio || 1, 1.5);
+    canvas.width = Math.round(size * ratio);
+    canvas.height = canvas.width;
+    scale = canvas.width / 72;
+    const style = getComputedStyle(mark);
+    accent = style.getPropertyValue('--accent').trim() || accent;
+    highlight = style.getPropertyValue('--text').trim() || highlight;
+    halo = context.createRadialGradient(36, 36, 0, 36, 36, 18);
+    halo.addColorStop(0, accent);
+    halo.addColorStop(1, 'transparent');
+    return true;
+  };
+
+  const draw = (now, staticOnly = false) => {
+    if (!initialize()) return;
+    const age = now - started;
+    const exit = exitAt === null ? 0 : clamp((now - exitAt) / EXIT_DURATION_MS);
+    const spread = 1 - (1 - exit) ** 3;
+    const float = staticOnly ? 0 : Math.sin(age * 0.0018) * 0.4;
+    context.setTransform(scale, 0, 0, scale, 0, 0);
+    context.clearRect(0, 0, 72, 72);
+    context.globalAlpha = 0.055 * (1 - exit);
+    context.fillStyle = halo;
+    context.fillRect(0, 0, 72, 72);
+    for (const p of particles) {
+      if (exitAt === null) {
+        const progress = staticOnly ? 1 : clamp((age - p.delay) / p.duration);
+        const e = 1 - (1 - progress) ** 3;
+        const inv = 1 - e;
+        const sway = staticOnly ? 0 : Math.sin(p.phase + age * 0.001 * p.speed) * 0.12 * e;
+        p.x = p.tx + inv * inv * p.ax + 2 * inv * e * p.cx + sway;
+        p.y = p.ty + inv * inv * p.ay + 2 * inv * e * p.cy + float + sway * 0.7;
+        p.opacity = p.alpha * (0.16 + 0.84 * e) * (staticOnly ? 1 : 0.8 + 0.2 * Math.sin(p.phase + age * 0.0015));
+      }
+      const x = 36 + p.x + p.dx * spread;
+      const y = 36 + p.y + p.dy * spread;
+      context.globalAlpha = p.opacity * (1 - exit);
+      context.fillStyle = p.bright ? highlight : accent;
+      context.beginPath();
+      context.arc(x, y, p.radius, 0, Math.PI * 2);
+      context.fill();
+      // 少量亮点用低透明度大圆做柔光，不使用 shadowBlur / CSS 逐点滤镜。
+      if (p.bright) {
+        context.globalAlpha *= 0.12;
+        context.beginPath();
+        context.arc(x, y, p.radius * 2.5, 0, Math.PI * 2);
+        context.fill();
+      }
+    }
+    const core = staticOnly ? 0.45 : clamp((age - 650) / 700) * 0.45;
+    if (exitAt === null && core > 0) {
+      context.save();
+      context.translate(24, 24 + float);
+      context.globalAlpha = core;
+      context.strokeStyle = accent;
+      context.lineWidth = 0.085;
+      context.lineCap = 'round';
+      context.lineJoin = 'round';
+      for (const path of leafPaths) context.stroke(path);
+      context.restore();
+    }
+    context.globalAlpha = 1;
+  };
+
+  const tick = (now) => {
+    frame = 0;
+    if (stopped || !mark.isConnected) { dispose(); return; }
+    const reduced = Boolean(motion?.matches);
+    draw(now, reduced);
+    if (stopped || reduced || (exitAt !== null && now - exitAt >= EXIT_DURATION_MS)) return;
+    frame = requestAnimationFrame(tick);
+  };
+  frame = requestAnimationFrame(tick);
+
+  return {
+    element: mark,
+    dispose,
+    scatter() {
+      if (stopped) return;
+      // JS 中已有当前粒子位置，退出不再做数百次 getComputedStyle / 创建数百个 WAAPI 动画。
+      draw(performance.now());
+      exitAt = performance.now();
+      if (!frame) frame = requestAnimationFrame(tick);
+    },
+  };
+}
+
+function characters(text, className, startDelay, stepDelay) {
+  return el('span', { class: className }, ...Array.from(text, (character, index) =>
+    el('span', {
+      class: 'page-loading__char', text: character,
+      style: { '--char-delay': `${startDelay + index * stepDelay}ms` },
+    }),
+  ));
+}
+
+/** 图形为装饰，读屏只收到完整加载状态。 */
+export function createPageLoading(label, options = {}) {
+  const variant = options.variant ?? 'plain';
+  const mark = createParticleMark(variant);
+  const loading = el('div', {
+    class: 'page-loading', dataset: { variant, pageLoading: '' },
+    role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true', 'aria-busy': 'false',
+  }, el('div', { class: 'page-loading__brand-stage' }, mark.element,
+    el('div', { class: 'page-loading__brand-names', 'aria-hidden': 'true' },
+      characters('栖鸟', 'page-loading__brand-cn', 60, 40),
+      characters('Ephemeral', 'page-loading__brand-en', 70, 18)),
+    el('div', { class: 'page-loading__hint', text: label }),
+  ));
+  renderers.set(loading, mark);
+  return loading;
+}
+
+/** 首屏传 delayMs: 0；后续路由只有仍在等待且超过门槛才挂载。 */
+export function showPageLoading(target, label, options = {}) {
+  const configuredDelay = Number(options.delayMs ?? LOADING_SHOW_DELAY_MS);
+  const delay = Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : LOADING_SHOW_DELAY_MS;
+  const startedAt = Number.isFinite(options.startedAt) ? options.startedAt : performance.now();
+  const revealAt = startedAt + delay;
+  let element = null;
+  let timer = null;
+  let completion = null;
+  let cancelExit = null;
+
+  const detach = () => {
+    renderers.get(element)?.dispose();
+    element?.remove();
+  };
+  const attach = () => {
+    timer = null;
+    if (completion || !target.isConnected) return;
+    element = createPageLoading(label, options);
+    if (options.replaceTarget) target.replaceChildren();
+    target.append(element);
+  };
+  const playExit = () => {
+    const motion = window.matchMedia?.(REDUCED_MOTION_QUERY);
+    if (!element?.isConnected || motion?.matches || !element.animate) {
+      detach();
+      return Promise.resolve();
+    }
+    renderers.get(element)?.scatter();
+    const layerOpacity = getComputedStyle(element).opacity;
+    element.dataset.state = 'exiting';
+    element.classList.add('is-exiting');
+    element.setAttribute('aria-live', 'off');
+    const animation = element.animate([{ opacity: layerOpacity }, { opacity: 0 }], {
+      duration: EXIT_DURATION_MS, easing: 'ease-out', fill: 'both',
+    });
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      cancelExit = null;
+      detach();
+      animation.cancel();
+      motion?.removeEventListener('change', onMotionChange);
+    };
+    const onMotionChange = (event) => { if (event.matches) finish(); };
+    cancelExit = finish;
+    motion?.addEventListener('change', onMotionChange);
+    return animation.finished.catch(() => {}).then(finish);
+  };
+  const remaining = Math.max(0, revealAt - performance.now());
+  if (remaining === 0) attach();
+  else timer = window.setTimeout(attach, remaining);
+
+  return {
+    get element() { return element; },
+    remove() {
+      if (completion) return completion;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+        // 内容已就绪，即使定时器被主线程延后也不补播动画。
+      }
+      completion = playExit();
+      return completion;
+    },
+    cancel() {
+      if (cancelExit) { cancelExit(); return; }
+      if (timer !== null) { window.clearTimeout(timer); timer = null; }
+      detach();
+      completion ??= Promise.resolve();
+    },
+  };
+}

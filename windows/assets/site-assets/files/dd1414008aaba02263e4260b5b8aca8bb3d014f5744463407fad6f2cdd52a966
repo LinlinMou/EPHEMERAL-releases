@@ -1,0 +1,157 @@
+/**
+ * 单页路由（History API）。
+ *
+ * 不整页刷新：
+ *   - 站内跳转改 pushState，然后只重绘主区域（侧栏与连接保持不动）；
+ *   - 后端为 /chat/xxx、/settings 这类路径回退 index.html，
+ *     所以刷新、前进后退、直接粘贴链接都能落到同一个壳子里。
+ * 对外还提供 softRefresh()（见 actions.js）：先重连再重放数据，不 reload 页面。
+ *
+ * 群聊路径带 /chat/group/ 前缀（v50）：群号与用户 UID 出自同一个十进制号池，
+ * `/chat/<id>` 无法区分「这是一个群」还是「这是一个用户」。加一段静态前缀后，
+ * 链接本身就能说明类型，也避免同一串数字同时是群号和 UID 时跳错会话。
+ * 老链接 `/chat/<群号>` 仍然可用（解析成 peerId，按本地 peers 里的 kind 走）。
+ */
+
+const ROUTES = [
+  { name: 'auth', pattern: /^\/auth\/?$/ },
+  { name: 'chat', pattern: /^\/chat\/?$/ },
+  // 必须在 chatPeer 之前：`/chat/group/<id>` 里的 group 不能被当成 peerId
+  { name: 'chatGroup', pattern: /^\/chat\/group\/([^/]+)\/?$/ },
+  // v75：会话独立设置页（群必须先于用户匹配）
+  { name: 'chatSettingsGroup', pattern: /^\/chat\/group\/([^/]+)\/settings\/?$/ },
+  { name: 'chatSettings', pattern: /^\/chat\/([^/]+)\/settings\/?$/ },
+  { name: 'chatPeer', pattern: /^\/chat\/([^/]+)\/?$/ },
+  { name: 'settings', pattern: /^\/settings\/?$/ },
+  // 媒体缓存从设置页的一行「展开」改成独立页面（v50）：
+  // 展开后的长文件名会把设置页的网格列撑到 max-content，窄屏直接横向溢出。
+  // v75：必须排在 /settings/:section 之前，保持独立页面。
+  { name: 'mediaCache', pattern: /^\/settings\/media-cache\/?$/ },
+  // v75：设置子页（可两级，如 /settings/security/email）
+  { name: 'settingsSection', pattern: /^\/settings\/([^/]+)\/([^/]+)\/?$/ },
+  { name: 'settingsSection', pattern: /^\/settings\/([^/]+)\/?$/ },
+  // v75：独立用户主页（?from=group:<群号> 由 query 解析）
+  { name: 'user', pattern: /^\/user\/([^/]+)\/?$/ },
+  { name: 'bots', pattern: /^\/bots\/?$/ },
+  // Bug 反馈（登录后才有意义：视图本身要 JWT 才能提交 / 看自己的反馈）
+  { name: 'bugs', pattern: /^\/bugs\/?$/ },
+  // 功能建议（v56，同样只对登录用户开放）
+  { name: 'suggestions', pattern: /^\/suggestions\/?$/ },
+  // 平台管理（根管理员 / 管理员可见；普通用户访问会看到无权限提示）
+  { name: 'admin', pattern: /^\/admin\/?$/ },
+];
+
+/** 群聊路径前缀：`/chat/group/<群号>` */
+export const GROUP_PATH_PREFIX = 'group';
+
+let listener = null;
+
+function safeDecode(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function parseRoute(pathname = window.location.pathname) {
+  for (const route of ROUTES) {
+    const match = route.pattern.exec(pathname);
+    if (!match) continue;
+    if (route.name === 'chatGroup') {
+      return {
+        name: 'chat',
+        params: { peerId: safeDecode(match[1]), kind: 'group' },
+        path: pathname,
+      };
+    }
+    if (route.name === 'chatPeer') {
+      return { name: 'chat', params: { peerId: safeDecode(match[1]) }, path: pathname };
+    }
+    if (route.name === 'chatSettingsGroup') {
+      return {
+        name: 'chatSettings',
+        params: { peerId: safeDecode(match[1]), kind: 'group' },
+        path: pathname,
+      };
+    }
+    if (route.name === 'chatSettings') {
+      return { name: 'chatSettings', params: { peerId: safeDecode(match[1]) }, path: pathname };
+    }
+    if (route.name === 'settingsSection') {
+      const section = safeDecode(match[1] ?? '');
+      const sub = match[2] ? safeDecode(match[2]) : '';
+      return {
+        name: 'settings',
+        params: { section: sub ? `${section}/${sub}` : section },
+        path: pathname,
+      };
+    }
+    if (route.name === 'user') {
+      return { name: 'user', params: { userId: safeDecode(match[1]) }, path: pathname };
+    }
+    return { name: route.name, params: {}, path: pathname };
+  }
+  return { name: 'unknown', params: { path: pathname }, path: pathname };
+}
+
+/**
+ * 会话路径。
+ *
+ * @param {string} peerId
+ * @param {'group'|'user'|'bot'} [kind] 群会话必须传 'group'，否则会拼成用户路径
+ */
+export function chatPath(peerId, kind) {
+  if (!peerId) return '/chat';
+  const id = encodeURIComponent(peerId);
+  return kind === 'group' ? `/chat/${GROUP_PATH_PREFIX}/${id}` : `/chat/${id}`;
+}
+
+/**
+ * 会话独立设置页路径（v75）。
+ * 群用 `/chat/group/<群号>/settings`，人/Bot 用 `/chat/<UID>/settings`。
+ */
+export function chatSettingsPath(peerId, kind) {
+  if (!peerId) return '/chat';
+  const id = encodeURIComponent(peerId);
+  return kind === 'group'
+    ? `/chat/${GROUP_PATH_PREFIX}/${id}/settings`
+    : `/chat/${id}/settings`;
+}
+
+/** 独立用户主页路径（v75）；from 传 `group:<群号>` 时带上下文。 */
+export function userPath(userId, { from } = {}) {
+  if (!userId) return '/user';
+  const query = from ? `?from=${encodeURIComponent(from)}` : '';
+  return `/user/${encodeURIComponent(userId)}${query}`;
+}
+
+export function navigate(path, { replace = false, silent = false } = {}) {
+  if (path === `${window.location.pathname}${window.location.search}`) {
+    if (!silent && listener) listener(parseRoute());
+    return;
+  }
+  const method = replace ? 'replaceState' : 'pushState';
+  window.history[method]({ soft: true }, '', path);
+  if (!silent && listener) listener(parseRoute());
+}
+
+export function startRouter(onChange) {
+  listener = onChange;
+
+  window.addEventListener('popstate', () => {
+    listener?.(parseRoute());
+  });
+
+  // 站内 <a data-nav> 走软跳转，避免浏览器整页加载
+  document.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target.closest('a[data-nav]') : null;
+    if (!target) return;
+    const href = target.getAttribute('href');
+    if (!href || href.startsWith('http') || target.target === '_blank') return;
+    event.preventDefault();
+    navigate(href);
+  });
+
+  return listener(parseRoute());
+}

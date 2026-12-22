@@ -1,0 +1,314 @@
+/**
+ * 群聊领域工具（纯函数 + 常量）。
+ *
+ * 这里只放「不依赖 socket / IndexedDB」的判定与格式化，视图与 actions 共用：
+ *   - 角色等级比较（群主 > 管理员 > 成员），与后端 groups/service.ts 的 roleRank 同序；
+ *   - 禁言时长选项与截止时间文案；
+ *   - 「当前会话能不能发言」的唯一判定入口（sendState）。
+ *
+ * 注意：权限判定的权威始终在服务端。这里的判断只用于「少显示几个按钮」，
+ * 任何被绕过的前端判断服务端都会再拒一次（403 / error 帧）。
+ */
+
+import { shortId } from './config.js';
+
+export const GROUP_ROLE_LABEL = { owner: '群主', admin: '管理员', member: '成员' };
+
+/** 群被退出/解散后保留的本地记录状态 */
+export const LEFT_REASON_TEXT = {
+  leave: '你已退出这个群，本地记录仍保留在这台设备上',
+  kick: '你已被移出这个群，本地记录仍保留在这台设备上',
+  kick_me: '你已被移出这个群，本地记录仍保留在这台设备上',
+  disband: '这个群已被解散，本地记录仍保留在这台设备上',
+  gone: '这个群已不在你的群列表中，本地记录仍保留在这台设备上',
+};
+
+export function roleLabel(role) {
+  return GROUP_ROLE_LABEL[role] ?? GROUP_ROLE_LABEL.member;
+}
+
+function roleRank(role) {
+  if (role === 'owner') return 2;
+  if (role === 'admin') return 1;
+  return 0;
+}
+
+export function isAdminRole(role) {
+  return role === 'owner' || role === 'admin';
+}
+
+/** 我能否管到对方（踢人/禁言用；同级与上级都不行） */
+export function outranks(mine, theirs) {
+  return roleRank(mine) > roleRank(theirs);
+}
+
+/** 禁言时长（秒，0 = 解除）与中文文案 */
+export const BAN_OPTIONS = [
+  { seconds: 600, label: '10 分钟' },
+  { seconds: 3600, label: '1 小时' },
+  { seconds: 86400, label: '1 天' },
+  { seconds: 2592000, label: '30 天' },
+  { seconds: 0, label: '解除禁言', release: true },
+];
+
+function pad2(n) {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function startOfDay(ts) {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** 禁言截止时间：当天只显示 HH:mm，明天/更远带上月日 */
+export function fmtMuteUntil(ts) {
+  const at = Number(ts);
+  if (!at) return '';
+  const diffDays = Math.round((startOfDay(at) - startOfDay(Date.now())) / 86400000);
+  const d = new Date(at);
+  const clock = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (diffDays <= 0) return clock;
+  if (diffDays === 1) return `明天 ${clock}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${clock}`;
+}
+
+/** 禁言剩余时长的粗略描述（面板里用，避免长串时间戳） */
+export function fmtMuteRemain(ts, at = Date.now()) {
+  const left = Number(ts) - at;
+  if (!(left > 0)) return '';
+  const minutes = Math.ceil(left / 60000);
+  if (minutes < 60) return `剩余 ${minutes} 分钟`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `剩余 ${hours} 小时`;
+  return `剩余 ${Math.round(hours / 24)} 天`;
+}
+
+export function isMuted(ts, at = Date.now()) {
+  return Number(ts) > at;
+}
+
+/**
+ * 群名片（对应 OneBot 的 set_group_card）。
+ *
+ * 服务端只在**真的有内容**时下发 `card`（空串等于没设置，见 groups/service.ts 的
+ * toPublicMember），但本地缓存/旧数据里可能留着空串或全空白，所以统一在这里 trim 一次：
+ * 调用方拿到的只会是「有内容的群名片」或空串，不用各自判断。
+ */
+export function memberCard(member) {
+  return typeof member?.card === 'string' ? member.card.trim() : '';
+}
+
+/**
+ * 群头衔（v75）。服务端只在有内容时下发 `title`，本地缓存里也可能留着空白串，
+ * 统一在这里 trim 一次：调用方拿到的只会是「有内容的头衔」或空串。
+ */
+export function memberTitle(member) {
+  return typeof member?.title === 'string' ? member.title.trim() : '';
+}
+
+/**
+ * 能否改某位成员的**群名片**（v75，与 groups/service.ts#setCard 同口径）：
+ *   - 本人始终可以改自己（Bot 除外：Bot 没有群名片，展示名就是 Bot 名称）；
+ *   - 群主 / 管理员可以改他人；
+ *   - 管理员**不能**改群主的名片。
+ *
+ * 前端只用它决定「画不画这个入口」；服务端会再判定一次，绕过也不会成功。
+ *
+ * @param {object|null} member 成员视图（需要 user_id / kind / role）
+ * @param {string} myRole 我在本群的角色（owner / admin / member）
+ * @param {string|null} meId 我的账号 UID
+ */
+export function canEditMemberCard(member, myRole, meId) {
+  if (!member || member.kind === 'bot') return false;
+  if (meId && member.user_id === meId) return true;
+  if (!isAdminRole(myRole)) return false;
+  return member.role !== 'owner';
+}
+
+/**
+ * 能否设置某位成员的**头衔**（v75，与 groups/service.ts#setTitle 同口径）：
+ *   - 群主可以设自己的头衔；管理员不能设自己的（服务端只对群主开放）；
+ *   - 群主 / 管理员可以设他人的头衔；
+ *   - 管理员**不能**设群主的头衔（群主自己设自己走上面那条）。
+ *
+ * @param {object|null} member 成员视图（需要 user_id / kind / role）
+ * @param {string} myRole 我在本群的角色（owner / admin / member）
+ * @param {string|null} meId 我的账号 UID
+ */
+export function canEditMemberTitle(member, myRole, meId) {
+  if (!member || member.kind === 'bot') return false;
+  const isSelf = Boolean(meId) && member.user_id === meId;
+  if (isSelf) return myRole === 'owner';
+  if (!isAdminRole(myRole)) return false;
+  return member.role !== 'owner';
+}
+
+/**
+ * 「我」在这个群的成员视图（只有成员列表拉到之后才有，否则 null）。
+ *
+ * 群设置与成员面板都要判断「我」的身份与群名片，以前各写一份 find，
+ * 顺手在这里收口，避免某一处忘了比较 user_id 类型。
+ */
+export function selfMemberOf(peer, selfId) {
+  if (!selfId) return null;
+  return membersOf(peer).find((item) => item?.user_id === selfId) ?? null;
+}
+
+/**
+ * 成员展示名：群名片优先，其次昵称。
+ *
+ * v28（用户报告「群成员名称显示成【用户 uid】」）：
+ *   这个函数以前是 `display_name || nickname || user_id`，一旦服务端两个名字字段都是空串，
+ *   面板上就直接露出一串账号 id —— 看起来像「名字没拉到」，实际是**降级文案没有**。
+ *   现在：
+ *     1) 名片 / display_name / nickname 都先 trim（空串、全空白都算没有）；
+ *     2) 服务端的 `display_name` 已经是「名片 > 昵称」，这里仍按 card > display_name > nickname
+ *        兜一层，兼容旧缓存里字段不全的成员对象；
+ *     3) `member.name` 只作旧缓存与 Bot 名的最后兜底（Bot 没有群名片，展示名就是 Bot 名称）；
+ *     4) 都拿不到时才降级，并且**说清楚这是什么**（「成员 1234」/「Bot 1234」），
+ *        而不是把裸 id 当名字丢到界面上。
+ */
+export function memberName(member) {
+  if (!member) return '';
+  const name = [member.card, member.display_name, member.nickname, member.name]
+    .map((value) => (typeof value === 'string' ? value.trim() : ''))
+    .find((value) => value.length > 0);
+  if (name) return name;
+  const id = typeof member.user_id === 'string' ? member.user_id : '';
+  if (!id) return member.kind === 'bot' ? 'Bot 成员' : '成员';
+  return member.kind === 'bot' ? `Bot ${shortId(id)}` : `成员 ${shortId(id)}`;
+}
+
+export function groupOf(peer) {
+  return peer && peer.kind === 'group' && peer.group ? peer.group : null;
+}
+
+export function membersOf(peer) {
+  return Array.isArray(peer?.members) ? peer.members : [];
+}
+
+/** 群主 → 管理员 → 成员；同级按入群时间 */
+export function sortMembers(members) {
+  return [...members].sort((a, b) => {
+    const diff = roleRank(b.role) - roleRank(a.role);
+    if (diff !== 0) return diff;
+    if (a.kind !== b.kind) return a.kind === 'bot' ? 1 : -1;
+    return (a.joined_at ?? 0) - (b.joined_at ?? 0);
+  });
+}
+
+export function leftText(peer) {
+  return LEFT_REASON_TEXT[peer?.leftReason] ?? '你已不在这个群，本地记录仍保留在这台设备上';
+}
+
+/**
+ * 当前会话的发言状态（输入区禁用 / 提示文案的唯一来源）。
+ * @returns {{ blocked: boolean, reason: string, placeholder: string }}
+ */
+export function sendState(peer, at = Date.now()) {
+  if (!peer) {
+    return { blocked: true, reason: '先选择一个会话', placeholder: '选择一个会话' };
+  }
+  if (peer.kind === 'system') {
+    return {
+      blocked: true,
+      reason: '这是本机的使用说明，不会发送到任何服务器',
+      placeholder: '这是本机使用说明，无法回复',
+    };
+  }
+  if (peer.kind !== 'group') {
+    /**
+     * v13：私聊必须先加好友。
+     *
+     * `peer.friend` 由「云端好友列表同步」（actions.syncFriendsFromCloud）与
+     * friend.updated 帧写成 true；旧的「用 ID 直接新建会话」留下的本地会话没有这个标记，
+     * 于是会被拦成「还不是好友」——这正是本次改造想要的结果：历史记录仍可看，
+     * 但不能再往陌生人那里发消息（服务端也会 403 not_friend）。
+     */
+    if (peer.friend !== true) {
+      return {
+        blocked: true,
+        reason: '你们还不是好友。添加好友并等对方同意后，才能开始聊天。',
+        placeholder: '还不是好友，先添加好友',
+      };
+    }
+    return { blocked: false, reason: '', placeholder: '写点什么…' };
+  }
+  if (peer.left) {
+    return { blocked: true, reason: leftText(peer), placeholder: '已不在这个群，无法发言' };
+  }
+  const group = groupOf(peer);
+  if (group && isMuted(group.my_muted_until, at)) {
+    return {
+      blocked: true,
+      reason: `你已被禁言至 ${fmtMuteUntil(group.my_muted_until)}`,
+      placeholder: '已被禁言，暂时不能发言',
+    };
+  }
+  if (group && group.muted_all && !isAdminRole(group.my_role)) {
+    return {
+      blocked: true,
+      reason: '全员禁言中，只有群主与管理员可以发言',
+      placeholder: '全员禁言中',
+    };
+  }
+  return { blocked: false, reason: '', placeholder: '写点什么…' };
+}
+
+/** 群成员数展示；未拉到成员列表时用群对象里的计数兜底 */
+export function memberCountText(peer) {
+  const group = groupOf(peer);
+  const list = membersOf(peer);
+  const count = list.length || Number(group?.member_count) || 0;
+  const max = Number(group?.max_members) || 0;
+  if (!count) return '成员数未知';
+  return max ? `${count} / ${max} 位成员` : `${count} 位成员`;
+}
+
+/** 服务端撤回窗口（MESSAGE_RECALL_WINDOW_MS 默认值）；本地只用于少显示一个按钮 */
+export const RECALL_WINDOW_MS = 2 * 60 * 1000;
+
+/**
+ * 撤回规则（v69）：
+ *   - 自己发的已投递消息：MESSAGE_RECALL_WINDOW_MS（默认 2 分钟）内；
+ *   - 群主：群内任意消息，**不限时**（自己的消息也不限时）；
+ *   - 群管理员：群内**除群主外**的任意消息（成员 / 其他管理员 / Bot），**不限时**。
+ * 真正的判定在服务端 recall()，这里只决定按钮/菜单是否显示。
+ */
+export function canRecall(message, peer, meId, at = Date.now()) {
+  if (!message || message.recalled) return false;
+  const id = String(message.id ?? '');
+  if (!id || id.startsWith('local:')) return false;
+  if (message.status === 'sending' || message.status === 'uploading' || message.status === 'failed') {
+    return false;
+  }
+  const mine = message.direction === 'out' || (Boolean(meId) && message.from === meId);
+  const group = groupOf(peer);
+  const role = group ? group.my_role : null;
+  if (group && isAdminRole(role)) {
+    // 群主任意；管理员可撤回除群主外的任意消息（自己发的总是可以）
+    if (role === 'owner' || mine) return true;
+    // 旧本地行可能没存 senderRole：仍然显示入口，服务端会给出准确判定
+    return message.senderRole !== 'owner';
+  }
+  if (!mine) return false;
+  return Number(message.createdAt) + RECALL_WINDOW_MS > at;
+}
+
+/** 撤回入口的提示文案：群主/管理员不限时，普通成员仍是 2 分钟 */
+export function recallHint(peer) {
+  const group = groupOf(peer);
+  return group && isAdminRole(group.my_role)
+    ? '撤回这条消息（群主/管理员不限时）'
+    : '撤回这条消息（2 分钟内）';
+}
+
+/** 撤回后的占位文案（保留记录，只换掉气泡内容） */
+export function recalledText(message, meId) {
+  if (message?.recalledBySelf || (message?.from && message.from === meId)) {
+    return message?.direction === 'out' ? '你撤回了一条消息' : '对方撤回了一条消息';
+  }
+  const name = message?.recalledByName || '对方';
+  return `${name} 撤回了一条消息`;
+}

@@ -1,0 +1,1560 @@
+/**
+ * 动态（个人空间）：全屏面板，好友与自己发布的图文流。
+ *
+ * 契约（docs/roadmap-v12.md §2.4 / §5.3）：
+ *   openSpace({ userId })  —— userId 为空 = 动态流；给了 id = 这个人的空间
+ *   closeSpace()           —— 关闭并把焦点还给打开前的元素
+ *   initSpace()            —— 幂等准备（补上 space.css，可重复调用）
+ *
+ * 安全与数据约定：
+ *   · 所有用户内容（正文、昵称、简介、评论）只走 el() 的 text / textContent，
+ *     本文件没有一处 innerHTML；（图标是 icons.js / 本文件内的静态 SVG 常量）
+ *   · 正文保留换行：textContent + CSS white-space: pre-wrap，不做 Markdown 渲染
+ *   · 图片走 media.js 的「带 JWT 的 fetch → blob: URL」，绝不把 token 拼进 <img src>；
+ *     大图等滚进视口才拉（IntersectionObserver），避免一屏十几张图同时发请求
+ *   · 点赞是乐观更新：先改 UI 再发请求，失败回滚并 toast
+ *
+ * 图片上传链路：选图 → compressImage()（≤512KB / 长边 1600，失败则原样）
+ *              → api.uploadMedia(token, file) → 拿到 media id → 发布时带 media_ids。
+ */
+
+import { api, avatarUrl, humanError, readSession } from '../api.js';
+import { el, fmtFull, fmtSessionTime } from '../dom.js';
+import { icon } from '../icons.js';
+import { toast } from '../toast.js';
+import { mediaInlineUrl, mediaObjectUrl, uploadMedia as uploadMediaDirect } from '../media.js';
+import { avatar } from './avatar.js';
+import { isDialogOpen, openConfirmDialog } from './dialog.js';
+import { openLightbox } from './attachment.js';
+
+/* --------------------------------- 常量 ---------------------------------- */
+
+const LIMIT = 20;
+const MAX_BODY = 2000;
+const MAX_COMMENT = 500;
+const MAX_MEDIA = 9;
+/** 上传前压到这个体积以内（与头像的 512KB 上限同源，服务端仍会再校验一次） */
+const MAX_UPLOAD_BYTES = 512 * 1024;
+const MAX_UPLOAD_DIM = 1600;
+/** 用户上次选的可见性（好友设置里的 space_visibility 由 friend-panel 维护，这里只记本机手感） */
+const VIS_KEY = 'eim.space.visibility';
+
+const VISIBILITY = {
+  public: { label: '公开', glyph: 'eye' },
+  friends: { label: '好友', glyph: 'user-check' },
+  private: { label: '仅自己', glyph: 'eye-off' },
+};
+const VISIBILITY_ORDER = ['public', 'friends', 'private'];
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+/** Lucide heart 的几何（icons.js 不在本文件所有权内，所以在这里内联一个常量） */
+const HEART_PATH =
+  'M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l8.84 8.84 8.84-8.84a5.5 5.5 0 0 0 0-7.78z';
+
+/* ------------------------------- 模块级状态 ------------------------------- */
+
+let instance = null;
+let exiting = null;
+let lastFocus = null;
+let styleReady = false;
+let thumbObserver = null;
+
+/* --------------------------------- 工具 ---------------------------------- */
+
+function heartIcon({ size = 15, filled = false } = {}) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', filled ? 'currentColor' : 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.7');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.setAttribute('class', 'ic');
+  // 静态常量路径，无外部输入
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', HEART_PATH);
+  svg.appendChild(path);
+  return svg;
+}
+
+/** 图片压缩模块是主代理并行创建的，动态 import 一次并缓存；缺失时退回原图。 */
+let compressLoader = null;
+function loadCompressImage() {
+  if (!compressLoader) {
+    compressLoader = import('./image-compress.js')
+      .then((mod) => (typeof mod.compressImage === 'function' ? mod.compressImage : null))
+      .catch((err) => {
+        console.warn('[space] image-compress 不可用，上传原图', err);
+        return null;
+      });
+  }
+  return compressLoader;
+}
+
+/**
+ * 新接口由主代理并行补进 api.js；这里做一层存在性检查，
+ * 免得接口还没上线时整个面板直接抛「api.xxx is not a function」。
+ */
+function apiCall(name, ...args) {
+  const fn = api[name];
+  if (typeof fn !== 'function') {
+    const err = new Error(`这个功能还没有就绪（api.${name}）`);
+    err.code = 'unsupported';
+    throw err;
+  }
+  return fn.apply(api, args);
+}
+
+function defaultVisibility() {
+  try {
+    const raw = window.localStorage.getItem(VIS_KEY);
+    if (raw && VISIBILITY[raw]) return raw;
+  } catch {
+    /* 隐私模式读不到就用默认值 */
+  }
+  return 'public';
+}
+
+function rememberVisibility(value) {
+  try {
+    window.localStorage.setItem(VIS_KEY, value);
+  } catch {
+    /* ignore */
+  }
+}
+
+function charCount(text) {
+  return Array.from(String(text ?? '')).length;
+}
+
+function visibilityOf(post) {
+  const raw = post?.visibility;
+  return VISIBILITY[raw] ? raw : 'public';
+}
+
+function visibilityBadge(value) {
+  const key = visibilityOf({ visibility: value });
+  return el(
+    'span',
+    { class: `badge space-vis space-vis--${key}` },
+    icon(VISIBILITY[key].glyph, { size: 10 }),
+    VISIBILITY[key].label,
+  );
+}
+
+function visibilitySelect(value) {
+  const select = el('select', { class: 'space-select', 'aria-label': '可见性' });
+  for (const key of VISIBILITY_ORDER) {
+    select.append(el('option', { value: key, text: VISIBILITY[key].label }));
+  }
+  select.value = VISIBILITY[value] ? value : 'public';
+  return select;
+}
+
+function timeNode(ts) {
+  return el('time', {
+    class: 'space-time',
+    text: ts ? fmtSessionTime(ts) : '',
+    title: ts ? fmtFull(ts) : '',
+    datetime: ts ? new Date(ts).toISOString() : '',
+  });
+}
+
+function authorAvatar(author, size = 'sm') {
+  const id = author?.id ?? '';
+  const src = author?.avatar_updated_at
+    ? avatarUrl('user', id, author.avatar_updated_at)
+    : '';
+  return avatar({ name: author?.name ?? '', seed: id || author?.name, size, ...(src ? { src } : {}) });
+}
+
+/* ------------------------------ 图片懒加载 ------------------------------- */
+
+function observeThumb(node) {
+  if (typeof IntersectionObserver !== 'function') {
+    node.__load?.();
+    return;
+  }
+  if (!thumbObserver) {
+    thumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          thumbObserver.unobserve(entry.target);
+          entry.target.__load?.();
+        }
+      },
+      { rootMargin: '320px 0px' },
+    );
+  }
+  thumbObserver.observe(node);
+}
+
+/* ------------------------------- 对外接口 -------------------------------- */
+
+function ensureStyle() {
+  if (styleReady) return;
+  styleReady = true;
+  if (document.querySelector('link[data-space-style], link[href$="/space.css"]')) return;
+  const link = el('link', { rel: 'stylesheet', href: '/assets/css/space.css' });
+  link.dataset.spaceStyle = 'true';
+  document.head.append(link);
+}
+
+/** 幂等初始化：补样式表（index.html 不在本文件所有权内，所以由模块自己挂）。 */
+export function initSpace() {
+  ensureStyle();
+  return true;
+}
+
+/**
+ * 打开动态面板。
+ * @param {{ userId?: string|null }} [options]
+ *   userId 为空 → 动态流；给了 id → 打开这个人的个人空间
+ */
+export function openSpace({ userId = null } = {}) {
+  ensureStyle();
+
+  const desired =
+    userId === null || userId === undefined || userId === ''
+      ? { kind: 'feed', userId: null }
+      : { kind: 'user', userId: String(userId) };
+
+  // 旧面板的淡出残影先清掉，避免叠两层
+  if (exiting) {
+    exiting.remove();
+    exiting = null;
+  }
+
+  if (instance) {
+    instance.openTarget(desired, { push: false });
+    instance.focus();
+    return;
+  }
+
+  const active = document.activeElement;
+  lastFocus = active instanceof HTMLElement && active !== document.body ? active : null;
+  instance = createSpace({ initial: desired });
+}
+
+/** 关闭面板（移除视图并恢复焦点）。 */
+export function closeSpace() {
+  instance?.destroy();
+}
+
+/* -------------------------------- 视图实现 -------------------------------- */
+
+function createSpace({ initial }) {
+  const session = readSession();
+  const token = session?.token ?? null;
+  const selfId = session?.user?.id ?? null;
+
+  /** 本面板创建的所有 blob: URL，统一在 destroy 时 revoke */
+  const objectUrls = new Set();
+  /** mediaId → 本地预览 URL（刚发布的图片不用等一次回源） */
+  const previews = new Map();
+
+  const feed = {
+    kind: 'feed',
+    userId: null,
+    profile: null,
+    posts: [],
+    cursor: null,
+    hasMore: true,
+    loaded: false,
+    loading: false,
+    error: null,
+  };
+  /** userId → 该用户空间的分页状态（来回切换不用重新拉） */
+  const userStates = new Map();
+  /** 返回栈（只存「从哪儿来的」） */
+  const nav = [];
+
+  let current = feed;
+  let destroyed = false;
+
+  /* -------------------------------- 骨架 -------------------------------- */
+
+  const headerTitle = el('h1', { class: 'space-head-title', text: '动态' });
+  const headerSub = el('p', { class: 'space-head-sub' });
+
+  const backBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon space-back',
+      title: '返回',
+      'aria-label': '返回上一页',
+      hidden: true,
+      onClick: () => goBack(),
+    },
+    icon('chevron-right', { size: 17 }),
+  );
+
+  const refreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '刷新',
+      'aria-label': '刷新动态',
+      onClick: () => {
+        void load({ reset: true });
+      },
+    },
+    icon('refresh-cw', { size: 16 }),
+  );
+
+  const closeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--icon',
+      title: '关闭（Esc）',
+      'aria-label': '关闭动态',
+      onClick: () => destroy(),
+    },
+    icon('x', { size: 17 }),
+  );
+
+  const header = el(
+    'header',
+    { class: 'space-head' },
+    el('div', { class: 'space-head-left' }, backBtn, el('div', { class: 'space-head-text' }, headerTitle, headerSub)),
+    el('div', { class: 'space-head-actions' }, refreshBtn, closeBtn),
+  );
+
+  const listEl = el('div', { class: 'space-list' });
+  const moreEl = el('div', { class: 'space-more', role: 'status' });
+  const scrollEl = el('div', { class: 'space-scroll scroll' }, listEl, moreEl);
+
+  const panel = el(
+    'section',
+    { class: 'space-panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': '动态' },
+    header,
+    scrollEl,
+  );
+
+  const scrim = el('div', { class: 'space-scrim', 'aria-hidden': 'true', onClick: () => destroy() });
+  const root = el('div', { class: 'space' }, scrim, panel);
+
+  /* ------------------------------- 发布框 -------------------------------- */
+
+  const composer = buildComposer();
+
+  function buildComposer() {
+    const textarea = el('textarea', {
+      class: 'space-input space-input--compose',
+      rows: 3,
+      maxlength: String(MAX_BODY),
+      placeholder: '说点什么…（Ctrl + Enter 发布）',
+      'aria-label': '动态正文',
+    });
+    const counter = el('span', { class: 'space-count', text: `0 / ${MAX_BODY}` });
+    const visSelect = visibilitySelect(defaultVisibility());
+    const tilesEl = el('div', { class: 'space-tiles' });
+    const hintEl = el('span', { class: 'space-compose-hint', role: 'status' });
+    const submitBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--primary btn--sm space-submit' },
+      '发布',
+    );
+
+    const fileInput = el('input', {
+      type: 'file',
+      accept: 'image/*',
+      multiple: true,
+      hidden: true,
+      'aria-label': '选择图片',
+    });
+    fileInput.addEventListener('change', () => {
+      addFiles(Array.from(fileInput.files ?? []));
+      fileInput.value = '';
+    });
+
+    const pickBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm space-pick',
+        title: `添加图片（最多 ${MAX_MEDIA} 张）`,
+        onClick: () => fileInput.click(),
+      },
+      icon('image', { size: 14 }),
+      '图片',
+    );
+
+    /** @type {Array<{key:string,file:File,name:string,state:string,ratio:number,url:string,mediaId:string|null,error:string,node:HTMLElement|null}>} */
+    const items = [];
+    let publishing = false;
+
+    function updateCounter() {
+      const used = charCount(textarea.value);
+      counter.textContent = `${used} / ${MAX_BODY}`;
+      counter.dataset.state = used > MAX_BODY * 0.92 ? 'near' : 'ok';
+      syncSubmit();
+    }
+
+    function syncSubmit() {
+      const hasText = textarea.value.trim().length > 0;
+      const ready = items.filter((item) => item.state === 'ready').length;
+      const busy = items.some((item) => item.state === 'uploading');
+      submitBtn.disabled = publishing || busy || (!hasText && ready === 0);
+    }
+
+    function paintHint() {
+      const uploading = items.filter((item) => item.state === 'uploading').length;
+      const failed = items.filter((item) => item.state === 'failed').length;
+      if (uploading > 0) {
+        hintEl.textContent = `正在上传 ${uploading} 张图片…`;
+        hintEl.dataset.tone = 'busy';
+      } else if (failed > 0) {
+        hintEl.textContent = `${failed} 张图片上传失败`;
+        hintEl.dataset.tone = 'danger';
+      } else if (items.length > 0) {
+        hintEl.textContent = `已就绪 ${items.length} 张图片`;
+        hintEl.dataset.tone = 'ok';
+      } else {
+        hintEl.textContent = '';
+        delete hintEl.dataset.tone;
+      }
+    }
+
+    function paintTile(item) {
+      if (!item.node) return;
+      const node = item.node;
+      node.dataset.state = item.state;
+      const bar = node.querySelector('.space-tile-bar');
+      const label = node.querySelector('.space-tile-label');
+      if (bar) bar.style.width = `${Math.round((item.ratio || 0) * 100)}%`;
+      if (label) {
+        label.textContent =
+          item.state === 'uploading'
+            ? `${Math.round((item.ratio || 0) * 100)}%`
+            : item.state === 'failed'
+              ? '失败'
+              : '';
+      }
+      node.title =
+        item.state === 'failed' ? `上传失败：${item.error || '未知原因'}（点一下重试）` : item.name;
+    }
+
+    function buildTile(item) {
+      const img = el('img', {
+        class: 'space-tile-img',
+        alt: '',
+        src: item.url,
+        decoding: 'async',
+        draggable: 'false',
+      });
+      const bar = el('span', { class: 'space-tile-bar' });
+      const progress = el('span', { class: 'space-tile-progress', 'aria-hidden': 'true' }, bar);
+      const label = el('span', { class: 'space-tile-label' });
+      const spin = el('span', { class: 'space-tile-spin', 'aria-hidden': 'true' }, icon('loader-circle', { size: 16 }));
+
+      const removeBtn = el(
+        'button',
+        {
+          type: 'button',
+          class: 'space-tile-remove',
+          title: '移除这张图片',
+          'aria-label': '移除这张图片',
+          onClick: (event) => {
+            event.stopPropagation();
+            removeItem(item);
+          },
+        },
+        icon('x', { size: 12 }),
+      );
+
+      const tile = el(
+        'div',
+        {
+          class: 'space-tile',
+          dataset: { state: item.state },
+          title: item.name,
+          onClick: () => {
+            // 失败的点一下重试；其余交互交给右上角的移除按钮
+            if (item.state === 'failed') void uploadItem(item);
+          },
+        },
+        img,
+        spin,
+        progress,
+        label,
+        removeBtn,
+      );
+      item.node = tile;
+      paintTile(item);
+      return tile;
+    }
+
+    function renderTiles() {
+      tilesEl.replaceChildren(...items.map((item) => (item.node ?? buildTile(item))));
+      // 重新挂回时刷新一次进度显示（重试会重置进度条）
+      for (const item of items) paintTile(item);
+      tilesEl.hidden = items.length === 0;
+      paintHint();
+      syncSubmit();
+    }
+
+    function removeItem(item) {
+      const index = items.indexOf(item);
+      if (index === -1) return;
+      items.splice(index, 1);
+      item.node?.remove();
+      item.node = null;
+      // 预览 URL 交给面板统一回收（已发布的图片还要用它显示）
+      renderTiles();
+    }
+
+    async function compressForUpload(file) {
+      if (!/^image\//i.test(String(file.type || ''))) return file;
+      const compress = await loadCompressImage();
+      if (!compress) return file;
+      try {
+        const out = await compress(file, {
+          maxBytes: MAX_UPLOAD_BYTES,
+          maxDim: MAX_UPLOAD_DIM,
+          mime: 'image/webp',
+        });
+        if (out instanceof Blob && out.size > 0) return out;
+        return file;
+      } catch (err) {
+        console.warn('[space] 图片压缩失败，按原图上传', err);
+        return file;
+      }
+    }
+
+    async function uploadItem(item) {
+      if (item.busy) return;
+      item.busy = true;
+      item.state = 'uploading';
+      item.ratio = 0;
+      item.error = '';
+      renderTiles();
+      try {
+        if (!token) throw new Error('登录状态已失效，请重新登录');
+        const file = await compressForUpload(item.file);
+        const media = await uploadFile(file, (ratio) => {
+          item.ratio = ratio;
+          paintTile(item);
+        });
+        const mediaId = media?.id ?? media?.media?.id ?? null;
+        if (!mediaId) throw new Error('上传返回的数据缺少媒体 id');
+        item.mediaId = String(mediaId);
+        item.state = 'ready';
+        item.ratio = 1;
+        if (item.url) previews.set(item.mediaId, item.url);
+      } catch (err) {
+        item.state = 'failed';
+        item.error = humanError(err);
+        toast(item.error, { tone: 'danger', title: '图片上传失败' });
+      } finally {
+        item.busy = false;
+      }
+      renderTiles();
+    }
+
+    function addFiles(files) {
+      const images = files.filter((file) => /^image\//i.test(String(file.type || '')));
+      const skipped = files.length - images.length;
+      if (skipped > 0) toast('只支持图片文件', { tone: 'warn' });
+
+      const room = MAX_MEDIA - items.length;
+      if (room <= 0) {
+        toast(`最多只能选 ${MAX_MEDIA} 张图片`, { tone: 'warn' });
+        return;
+      }
+      if (images.length > room) {
+        toast(`最多只能选 ${MAX_MEDIA} 张图片，多出来的已忽略`, { tone: 'warn' });
+      }
+
+      const created = [];
+      for (const file of images.slice(0, room)) {
+        const url = URL.createObjectURL(file);
+        objectUrls.add(url);
+        const item = {
+          key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          name: file.name || '图片',
+          state: 'uploading',
+          busy: false,
+          ratio: 0,
+          url,
+          mediaId: null,
+          error: '',
+          node: null,
+        };
+        items.push(item);
+        created.push(item);
+      }
+      renderTiles();
+      // 只发起这一批新选的图；已在传/已成功的不要重复上传
+      for (const item of created) void uploadItem(item);
+    }
+
+    async function publish() {
+      if (publishing) return;
+      const body = textarea.value.trim();
+      if (items.some((item) => item.state === 'uploading')) {
+        toast('还有图片正在上传，稍等一下', { tone: 'warn' });
+        return;
+      }
+      if (items.some((item) => item.state === 'failed')) {
+        toast('有图片上传失败，请移除后重试', { tone: 'warn' });
+        return;
+      }
+      const mediaIds = items
+        .filter((item) => item.state === 'ready' && item.mediaId)
+        .map((item) => item.mediaId)
+        .slice(0, MAX_MEDIA);
+      if (!body && mediaIds.length === 0) {
+        toast('写点什么，或者选一张图片', { tone: 'warn' });
+        return;
+      }
+      if (charCount(body) > MAX_BODY) {
+        toast(`正文最多 ${MAX_BODY} 字`, { tone: 'warn' });
+        return;
+      }
+
+      const visibility = visSelect.value;
+      publishing = true;
+      submitBtn.classList.add('is-busy');
+      submitBtn.disabled = true;
+      try {
+        const data = await apiCall('createSpacePost', token, { body, visibility, mediaIds });
+        const post = data?.post ?? data;
+        if (!post || !post.id) throw new Error('发布返回的数据不完整');
+        rememberVisibility(visibility);
+
+        // 清空草稿（预览 URL 留在 previews 里给新卡片用）
+        textarea.value = '';
+        for (const item of items) item.node?.remove();
+        items.length = 0;
+        updateCounter();
+        renderTiles();
+
+        if (current.kind === 'user' && current.userId !== selfId) {
+          // 别人的空间里没有发布框，这里理论上不会走到
+          renderAll();
+        } else if (current.kind === 'feed') {
+          feed.posts.unshift(post);
+          feed.loaded = true;
+          if (current === feed) renderAll();
+        } else {
+          current.posts.unshift(post);
+          current.loaded = true;
+          renderAll();
+        }
+        toast('已发布', { tone: 'ok' });
+        scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '发布失败' });
+      } finally {
+        publishing = false;
+        submitBtn.classList.remove('is-busy');
+        syncSubmit();
+      }
+    }
+
+    textarea.addEventListener('input', updateCounter);
+    textarea.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        void publish();
+      }
+    });
+    submitBtn.addEventListener('click', () => void publish());
+
+    renderTiles();
+    updateCounter();
+
+    const node = el(
+      'div',
+      { class: 'space-composer' },
+      el(
+        'div',
+        { class: 'space-composer-top' },
+        authorAvatar({ id: selfId, name: session?.user?.name ?? '我' }, 'md'),
+        textarea,
+      ),
+      tilesEl,
+      el(
+        'div',
+        { class: 'space-composer-bar' },
+        pickBtn,
+        visSelect,
+        hintEl,
+        counter,
+        submitBtn,
+      ),
+      fileInput,
+    );
+    node.dataset.role = 'composer';
+    return node;
+  }
+
+  /** 图片上传：优先走主代理新增的 api.uploadMedia(token, file)，缺失时退回 media.js。 */
+  async function uploadFile(file, onProgress) {
+    if (typeof api.uploadMedia === 'function') {
+      return api.uploadMedia(token, file, { onProgress });
+    }
+    return uploadMediaDirect(file, { onProgress });
+  }
+
+  /* -------------------------------- 目标切换 ------------------------------- */
+
+  function stateFor(target) {
+    if (target.kind === 'feed') return feed;
+    const id = target.userId;
+    if (!userStates.has(id)) {
+      userStates.set(id, {
+        kind: 'user',
+        userId: id,
+        profile: null,
+        posts: [],
+        cursor: null,
+        hasMore: true,
+        loaded: false,
+        loading: false,
+        error: null,
+      });
+    }
+    return userStates.get(id);
+  }
+
+  function openTarget(target, { push = true } = {}) {
+    if (destroyed) return;
+    const same = current.kind === target.kind && current.userId === target.userId;
+    if (push && !same) nav.push({ kind: current.kind, userId: current.userId });
+    current = stateFor(target);
+    syncHeader();
+    renderAll();
+    scrollEl.scrollTop = 0;
+    if (!current.loaded && !current.loading) void load({ reset: true });
+  }
+
+  function goBack() {
+    const previous = nav.pop();
+    if (!previous) return;
+    openTarget(previous, { push: false });
+  }
+
+  function composerAllowed() {
+    return current.kind === 'feed' || (current.kind === 'user' && current.userId === selfId);
+  }
+
+  function syncHeader() {
+    backBtn.hidden = nav.length === 0;
+    if (current.kind === 'feed') {
+      headerTitle.textContent = '动态';
+      headerSub.textContent = '好友与公开的最新动态';
+      return;
+    }
+    const profile = current.profile;
+    headerTitle.textContent = profile?.name || current.userId || '个人空间';
+    headerSub.textContent = profile
+      ? `${profile.is_friend ? '好友' : '未加好友'} · 个人空间`
+      : '个人空间';
+  }
+
+  /* -------------------------------- 数据加载 ------------------------------- */
+
+  function nextCursorOf(data, posts) {
+    if (data && Object.prototype.hasOwnProperty.call(data, 'next_before')) {
+      return data.next_before ?? null;
+    }
+    // /space/users/:id 不返回 next_before：按「整页返回」推断还有没有下一页
+    if (posts.length >= LIMIT) return posts[posts.length - 1]?.created_at ?? null;
+    return null;
+  }
+
+  async function load({ reset = false } = {}) {
+    const target = current;
+    if (target.loading || destroyed) return;
+
+    if (!token) {
+      target.loaded = true;
+      target.error = '登录状态已失效，请重新登录';
+      renderAll();
+      return;
+    }
+
+    target.loading = true;
+    target.error = null;
+    if (reset) {
+      target.cursor = null;
+      target.hasMore = true;
+    }
+    if (reset) renderAll();
+    else updateMore();
+
+    const before = reset ? null : target.cursor ?? null;
+    let added = [];
+
+    try {
+      let data;
+      if (target.kind === 'feed') {
+        const params = { limit: LIMIT };
+        if (before) params.before = before;
+        data = await apiCall('spaceFeed', token, params);
+      } else {
+        data = await apiCall('spaceUser', token, target.userId, before ? { before } : {});
+      }
+
+      const posts = (Array.isArray(data?.posts) ? data.posts : []).filter(
+        (post) => post && post.id,
+      );
+      if (target.kind === 'user' && data?.user) target.profile = data.user;
+
+      if (reset) {
+        target.posts = posts;
+        added = posts;
+      } else {
+        const known = new Set(target.posts.map((post) => post.id));
+        added = posts.filter((post) => !known.has(post.id));
+        target.posts = target.posts.concat(added);
+      }
+      target.cursor = nextCursorOf(data, posts);
+      target.hasMore = Boolean(target.cursor) && posts.length > 0;
+      target.loaded = true;
+    } catch (err) {
+      target.error = humanError(err);
+      target.loaded = true;
+      toast(target.error, { tone: 'danger', title: '动态加载失败' });
+    } finally {
+      target.loading = false;
+      if (!destroyed && current === target) {
+        if (reset) {
+          syncHeader();
+          renderAll();
+        } else if (added.length > 0) {
+          const wasEmpty = current.posts.length === added.length;
+          if (wasEmpty) renderAll();
+          else {
+            appendPosts(added);
+            updateMore();
+          }
+        } else {
+          updateMore();
+        }
+      }
+    }
+  }
+
+  /* -------------------------------- 渲染主体 ------------------------------- */
+
+  function skeletonBlock() {
+    const wrap = el('div', { class: 'space-skeleton' });
+    for (let i = 0; i < 3; i += 1) {
+      wrap.append(
+        el(
+          'div',
+          { class: 'space-skeleton-card' },
+          el('div', { class: 'space-skeleton-head' },
+            el('span', { class: 'sk space-skeleton-avatar' }),
+            el('span', { class: 'sk space-skeleton-line space-skeleton-line--name' }),
+          ),
+          el('div', { class: 'sk space-skeleton-line space-skeleton-line--w80' }),
+          el('div', { class: 'sk space-skeleton-line space-skeleton-line--w60' }),
+        ),
+      );
+    }
+    return wrap;
+  }
+
+  function stateBlock({ glyph, title, desc, action }) {
+    return el(
+      'div',
+      { class: 'space-state' },
+      el('span', { class: 'space-state-icon' }, icon(glyph, { size: 24 })),
+      el('h2', { class: 'space-state-title', text: title }),
+      desc ? el('p', { class: 'space-state-desc', text: desc }) : null,
+      action ?? null,
+    );
+  }
+
+  function emptyBlock() {
+    return stateBlock({
+      glyph: 'leaf',
+      title: '还没有动态',
+      desc:
+        current.kind === 'feed'
+          ? '在上面写下第一条动态，好友就能看到。'
+          : '这个人还没有发布任何动态。',
+    });
+  }
+
+  function errorBlock() {
+    return stateBlock({
+      glyph: 'triangle-alert',
+      title: '加载失败',
+      desc: current.error || '网络好像不太顺畅。',
+      action: el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--sm',
+          onClick: () => {
+            void load({ reset: true });
+          },
+        },
+        icon('refresh-cw', { size: 13 }),
+        '重试',
+      ),
+    });
+  }
+
+  function renderAll() {
+    if (destroyed) return;
+    listEl.replaceChildren();
+
+    if (current.kind === 'user' && current.profile) listEl.append(buildProfileCard(current.profile));
+    if (composerAllowed()) listEl.append(composer);
+
+    if (current.posts.length === 0) {
+      if (current.error) listEl.append(errorBlock());
+      else if (current.loading || !current.loaded) listEl.append(skeletonBlock());
+      else listEl.append(emptyBlock());
+    } else {
+      for (const post of current.posts) listEl.append(buildPost(post));
+    }
+    updateMore();
+  }
+
+  function appendPosts(posts) {
+    for (const post of posts) listEl.append(buildPost(post));
+  }
+
+  function updateMore() {
+    moreEl.replaceChildren();
+    if (current.posts.length === 0) return;
+
+    if (current.loading) {
+      moreEl.append(
+        el(
+          'span',
+          { class: 'space-more-busy' },
+          el('span', { class: 'space-spin' }, icon('loader-circle', { size: 14 })),
+          '正在加载…',
+        ),
+      );
+      return;
+    }
+    if (current.error) {
+      moreEl.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--sm',
+            onClick: () => {
+              void load({ reset: false });
+            },
+          },
+          icon('refresh-cw', { size: 13 }),
+          '重试',
+        ),
+      );
+      return;
+    }
+    if (!current.hasMore) {
+      moreEl.append(el('span', { class: 'space-more-end', text: '没有更多了' }));
+      return;
+    }
+    moreEl.append(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--sm space-more-btn',
+          onClick: () => {
+            void load({ reset: false });
+          },
+        },
+        '加载更多',
+      ),
+    );
+  }
+
+  function buildProfileCard(profile) {
+    return el(
+      'div',
+      { class: 'space-profile' },
+      authorAvatar(profile, 'lg'),
+      el(
+        'div',
+        { class: 'space-profile-text' },
+        el(
+          'div',
+          { class: 'space-profile-name' },
+          el('span', { class: 'truncate', text: profile.name || profile.id || '未知用户' }),
+          profile.is_friend
+            ? el('span', { class: 'badge badge--accent' }, icon('user-check', { size: 10 }), '好友')
+            : null,
+        ),
+        el('p', {
+          class: 'space-profile-bio',
+          text: profile.bio || '这个人还没有写简介',
+        }),
+      ),
+    );
+  }
+
+  /* --------------------------------- 单条动态 ------------------------------- */
+
+  function buildPost(post) {
+    const author = post.author ?? {};
+    const mine = post.mine === true || (author.id && author.id === selfId);
+    const edited =
+      Number(post.updated_at) > Number(post.created_at) && Number(post.created_at) > 0;
+
+    const openAuthor = () => {
+      if (!author.id) return;
+      openTarget({ kind: 'user', userId: String(author.id) }, { push: true });
+    };
+
+    const avatarBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'space-post-avatar',
+        title: `打开 ${author.name || author.id || '对方'} 的空间`,
+        'aria-label': `打开 ${author.name || author.id || '对方'} 的空间`,
+        onClick: openAuthor,
+      },
+      authorAvatar(author, 'md'),
+    );
+
+    const nameBtn = el('button', {
+      type: 'button',
+      class: 'space-post-name',
+      title: '打开个人空间',
+      text: author.name || author.id || '未知用户',
+      onClick: openAuthor,
+    });
+
+    const sub = el(
+      'div',
+      { class: 'space-post-sub' },
+      timeNode(post.created_at),
+      visibilityBadge(post.visibility),
+      edited ? el('span', { class: 'space-post-edited', text: '已编辑' }) : null,
+    );
+
+    const tools = el('div', { class: 'space-post-tools' });
+    if (mine) {
+      tools.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'space-tool',
+            title: '编辑',
+            'aria-label': '编辑这条动态',
+            onClick: () => startEdit(post, card),
+          },
+          icon('pencil', { size: 13 }),
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'space-tool space-tool--danger',
+            title: '删除',
+            'aria-label': '删除这条动态',
+            onClick: () => void removePost(post, card),
+          },
+          icon('trash-2', { size: 13 }),
+        ),
+      );
+    }
+
+    const card = el(
+      'article',
+      { class: 'space-post', dataset: { id: String(post.id) } },
+      el(
+        'header',
+        { class: 'space-post-head' },
+        avatarBtn,
+        el('div', { class: 'space-post-id' }, nameBtn, sub),
+        tools,
+      ),
+    );
+
+    const body = String(post.body ?? '');
+    if (body) card.append(el('div', { class: 'space-post-body', text: body }));
+
+    const media = Array.isArray(post.media) ? post.media.filter((item) => item && item.id) : [];
+    if (media.length > 0) card.append(buildMediaGrid(media));
+
+    /* ---- 底部操作：点赞 / 评论 ---- */
+    const likeCount = el('span', { class: 'space-act-n', text: String(post.like_count ?? 0) });
+    const commentCount = el('span', { class: 'space-act-n', text: String(post.comment_count ?? 0) });
+    let likeBusy = false;
+
+    const likeBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'space-act space-act--like',
+        dataset: { liked: post.liked ? 'true' : 'false' },
+        'aria-pressed': post.liked ? 'true' : 'false',
+        'aria-label': post.liked ? '取消点赞' : '点赞',
+        onClick: () => void toggleLike(),
+      },
+      el('span', { class: 'space-act-icon' }, heartIcon({ filled: Boolean(post.liked) })),
+      likeCount,
+    );
+
+    const commentBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'space-act space-act--comment',
+        'aria-expanded': 'false',
+        'aria-label': '评论',
+        onClick: () => toggleComments(),
+      },
+      el('span', { class: 'space-act-icon' }, icon('message-square', { size: 15 })),
+      commentCount,
+    );
+
+    card.append(el('div', { class: 'space-post-foot' }, likeBtn, commentBtn));
+
+    /* ---- 评论区 ---- */
+    const commentsEl = el('section', {
+      class: 'space-comments',
+      hidden: true,
+      'aria-label': '评论',
+    });
+    const commentListEl = el('div', { class: 'space-comments-list' });
+    const moreCommentsBtn = el('button', {
+      type: 'button',
+      class: 'space-comments-more',
+      onClick: () => void loadAllComments(),
+    });
+    const commentInput = el('input', {
+      type: 'text',
+      class: 'space-comment-input',
+      maxlength: String(MAX_COMMENT),
+      placeholder: '写评论…',
+      'aria-label': '写评论',
+      autocomplete: 'off',
+    });
+    const commentSend = el(
+      'button',
+      { type: 'submit', class: 'btn btn--sm space-comment-send' },
+      '发送',
+    );
+    const commentForm = el(
+      'form',
+      { class: 'space-comment-form' },
+      commentInput,
+      commentSend,
+    );
+    commentForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void addComment();
+    });
+
+    commentsEl.append(commentListEl, moreCommentsBtn, commentForm);
+    card.append(commentsEl);
+
+    let expanded = false;
+    let allLoaded = false;
+    let commentsBusy = false;
+
+    function paintComments() {
+      const all = Array.isArray(post.comments) ? post.comments : [];
+      // 没展开全部时只显示最新 3 条（PostView 里自带的就是这个数量），展开后显示全部
+      const list = allLoaded ? all : all.slice(-3);
+      const total = Math.max(Number(post.comment_count ?? all.length) || 0, all.length);
+      commentListEl.replaceChildren();
+      if (list.length === 0) {
+        commentListEl.append(
+          el('p', { class: 'space-comments-empty', text: '还没有评论，来说第一句。' }),
+        );
+      } else {
+        for (const comment of list) commentListEl.append(buildCommentRow(post, comment));
+      }
+      const hiddenCount = Math.max(0, total - list.length);
+      const showMore = hiddenCount > 0 && !allLoaded;
+      moreCommentsBtn.textContent = showMore ? `查看全部 ${total} 条评论` : '';
+      moreCommentsBtn.hidden = !showMore;
+      commentCount.textContent = String(total);
+    }
+
+    function toggleComments() {
+      expanded = !expanded;
+      commentsEl.hidden = !expanded;
+      commentBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      if (expanded) {
+        paintComments();
+        requestAnimationFrame(() => commentInput.focus({ preventScroll: true }));
+      }
+    }
+
+    async function loadAllComments() {
+      if (commentsBusy) return;
+      commentsBusy = true;
+      moreCommentsBtn.disabled = true;
+      try {
+        const data = await apiCall('spaceComments', token, post.id);
+        post.comments = Array.isArray(data?.comments) ? data.comments : [];
+        post.comment_count = post.comments.length;
+        allLoaded = true;
+        paintComments();
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '评论加载失败' });
+      } finally {
+        commentsBusy = false;
+        moreCommentsBtn.disabled = false;
+      }
+    }
+
+    async function addComment() {
+      const text = commentInput.value.trim();
+      if (!text) return;
+      if (commentSend.disabled) return;
+      commentSend.disabled = true;
+      try {
+        const data = await apiCall('addSpaceComment', token, post.id, text);
+        const comment = data?.comment;
+        if (!comment || !comment.id) throw new Error('评论返回的数据不完整');
+        if (!Array.isArray(post.comments)) post.comments = [];
+        post.comments.push(comment);
+        const previousTotal = Number(post.comment_count);
+        const base = Number.isFinite(previousTotal) ? previousTotal : post.comments.length - 1;
+        post.comment_count = base + 1;
+        commentInput.value = '';
+        paintComments();
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '评论失败' });
+      } finally {
+        commentSend.disabled = false;
+        commentInput.focus({ preventScroll: true });
+      }
+    }
+
+    function buildCommentRow(ownerPost, comment) {
+      const commentAuthor = comment.author ?? {};
+      const canDelete =
+        comment.mine === true || ownerPost.mine === true || mine || commentAuthor.id === selfId;
+
+      const row = el('div', { class: 'space-comment' });
+      const head = el(
+        'div',
+        { class: 'space-comment-head' },
+        el('span', { class: 'space-comment-name', text: commentAuthor.name || commentAuthor.id || '未知' }),
+        timeNode(comment.created_at),
+      );
+      if (canDelete) {
+        head.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'space-comment-del',
+              title: '删除评论',
+              'aria-label': '删除评论',
+              onClick: () => void removeComment(comment, row),
+            },
+            icon('x', { size: 11 }),
+          ),
+        );
+      }
+      row.append(authorAvatar(commentAuthor, 'sm'), el('div', { class: 'space-comment-main' }, head, el('div', { class: 'space-comment-body', text: comment.body ?? '' })));
+      return row;
+    }
+
+    async function removeComment(comment, row) {
+      try {
+        await apiCall('deleteSpaceComment', token, comment.id);
+        if (Array.isArray(post.comments)) {
+          post.comments = post.comments.filter((item) => item.id !== comment.id);
+        }
+        post.comment_count = Math.max(0, (Number(post.comment_count) || 1) - 1);
+        row.remove();
+        paintComments();
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '删除评论失败' });
+      }
+    }
+
+    async function toggleLike() {
+      if (likeBusy) return;
+      likeBusy = true;
+      const previous = { liked: Boolean(post.liked), count: Number(post.like_count) || 0 };
+      const next = !previous.liked;
+      // 乐观更新：先动 UI，再发请求
+      post.liked = next;
+      post.like_count = Math.max(0, previous.count + (next ? 1 : -1));
+      paintLike();
+
+      try {
+        const data = await apiCall('likeSpacePost', token, post.id, next);
+        if (data && typeof data.liked === 'boolean') post.liked = data.liked;
+        if (data && typeof data.count === 'number') post.like_count = data.count;
+        paintLike();
+      } catch (err) {
+        post.liked = previous.liked;
+        post.like_count = previous.count;
+        paintLike();
+        toast(humanError(err), { tone: 'danger', title: '点赞失败' });
+      } finally {
+        likeBusy = false;
+      }
+    }
+
+    function paintLike() {
+      const liked = Boolean(post.liked);
+      likeBtn.dataset.liked = liked ? 'true' : 'false';
+      likeBtn.classList.toggle('is-liked', liked);
+      likeBtn.setAttribute('aria-pressed', liked ? 'true' : 'false');
+      likeBtn.setAttribute('aria-label', liked ? '取消点赞' : '点赞');
+      likeCount.textContent = String(post.like_count ?? 0);
+      likeBtn
+        .querySelector('.space-act-icon')
+        ?.replaceChildren(heartIcon({ filled: liked }));
+    }
+
+    return card;
+  }
+
+  function buildMediaGrid(media) {
+    const list = media.slice(0, MAX_MEDIA);
+    const wrap = el('div', { class: 'space-media', dataset: { count: String(list.length) } });
+    for (const item of list) wrap.append(buildThumb(item));
+    return wrap;
+  }
+
+  function buildThumb(media) {
+    const img = el('img', { class: 'space-thumb-img', alt: '', decoding: 'async', draggable: 'false' });
+    const sk = el('span', { class: 'space-thumb-sk', 'aria-hidden': 'true' });
+    const btn = el(
+      'button',
+      { type: 'button', class: 'space-thumb', dataset: { state: 'idle' }, 'aria-label': '查看大图' },
+      sk,
+      img,
+    );
+
+    let url = previews.get(String(media.id)) ?? null;
+    let loading = false;
+
+    const apply = (src) => {
+      img.src = src;
+      btn.dataset.state = 'ready';
+      sk.hidden = true;
+    };
+
+    const loadImage = async () => {
+      if (url || loading) return;
+      loading = true;
+      btn.dataset.state = 'loading';
+      try {
+        // 归到「动态」这一组：设置页的媒体缓存面板据此单独列出、单独清理
+        // （动态图片被 MediaPin 钉住，生命周期和聊天媒体不一样）
+        url = await mediaInlineUrl(media.id, { peerId: 'space', kind: 'image' });
+        apply(url);
+      } catch {
+        btn.dataset.state = 'failed';
+        btn.title = '图片已失效';
+        sk.hidden = true;
+      } finally {
+        loading = false;
+      }
+    };
+
+    if (url) apply(url);
+    else if (!media.id) {
+      btn.dataset.state = 'failed';
+      sk.hidden = true;
+    } else {
+      btn.__load = loadImage;
+      observeThumb(btn);
+    }
+
+    btn.addEventListener('click', () => {
+      if (!url) {
+        void loadImage();
+        return;
+      }
+      openLightbox({ url, name: '动态图片' });
+    });
+
+    return btn;
+  }
+
+  /* -------------------------------- 编辑 / 删除 ----------------------------- */
+
+  function startEdit(post, card) {
+    if (card.dataset.editing === 'true') return;
+    card.dataset.editing = 'true';
+
+    const textarea = el('textarea', {
+      class: 'space-input space-input--edit',
+      rows: 4,
+      maxlength: String(MAX_BODY),
+      'aria-label': '编辑正文',
+    });
+    textarea.value = String(post.body ?? '');
+
+    const select = visibilitySelect(visibilityOf(post));
+    const counter = el('span', { class: 'space-count', text: `${charCount(textarea.value)} / ${MAX_BODY}` });
+    textarea.addEventListener('input', () => {
+      counter.textContent = `${charCount(textarea.value)} / ${MAX_BODY}`;
+    });
+
+    const saveBtn = el('button', { type: 'button', class: 'btn btn--sm btn--primary', text: '保存' });
+    const cancelBtn = el('button', { type: 'button', class: 'btn btn--sm btn--ghost', text: '取消' });
+
+    const editor = el(
+      'div',
+      { class: 'space-edit' },
+      textarea,
+      el('div', { class: 'space-edit-bar' }, select, counter, cancelBtn, saveBtn),
+    );
+
+    // 编辑时隐藏正文，编辑器插在正文原来的位置
+    const bodyNode = card.querySelector('.space-post-body');
+    if (bodyNode) {
+      bodyNode.hidden = true;
+      bodyNode.after(editor);
+    } else {
+      card.querySelector('.space-post-head')?.after(editor);
+    }
+
+    cancelBtn.addEventListener('click', () => {
+      editor.remove();
+      if (bodyNode) bodyNode.hidden = false;
+      delete card.dataset.editing;
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      const body = textarea.value.trim();
+      const visibility = select.value;
+      const hasMedia = Array.isArray(post.media) && post.media.length > 0;
+      if (!body && !hasMedia) {
+        toast('正文不能为空', { tone: 'warn' });
+        return;
+      }
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      try {
+        const data = await apiCall('updateSpacePost', token, post.id, { body, visibility });
+        const updated = data?.post;
+        if (updated && updated.id) Object.assign(post, updated);
+        else {
+          post.body = body;
+          post.visibility = visibility;
+          post.updated_at = Date.now();
+        }
+        card.replaceWith(buildPost(post));
+        toast('已保存', { tone: 'ok' });
+      } catch (err) {
+        toast(humanError(err), { tone: 'danger', title: '保存失败' });
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+      }
+    });
+
+    requestAnimationFrame(() => textarea.focus({ preventScroll: true }));
+  }
+
+  async function removePost(post, card) {
+    openConfirmDialog({
+      title: '删除这条动态？',
+      desc: '删除后不能恢复，点赞与评论也会一起消失。',
+      confirmText: '删除',
+      danger: true,
+      onConfirm: async () => {
+        await apiCall('deleteSpacePost', token, post.id);
+        forgetPost(post.id);
+        card.remove();
+        toast('动态已删除', { tone: 'ok' });
+        if (current.posts.length === 0) renderAll();
+      },
+    });
+  }
+
+  function forgetPost(id) {
+    feed.posts = feed.posts.filter((post) => post.id !== id);
+    for (const state of userStates.values()) {
+      state.posts = state.posts.filter((post) => post.id !== id);
+    }
+  }
+
+  /* -------------------------------- 生命周期 ------------------------------- */
+
+  function onKeydown(event) {
+    if (event.key !== 'Escape' || destroyed) return;
+    // 确认框 / 灯箱叠在上面时，Esc 应该先关它们
+    if (isDialogOpen()) return;
+    if (document.querySelector('.lightbox')) return;
+    event.stopPropagation();
+    event.preventDefault();
+    destroy();
+  }
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    document.removeEventListener('keydown', onKeydown, true);
+    for (const url of objectUrls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        /* ignore */
+      }
+    }
+    objectUrls.clear();
+    previews.clear();
+
+    if (instance === handle) instance = null;
+    // 短暂淡出后移除，避免和下一次打开叠在一起
+    root.dataset.exiting = 'true';
+    exiting = root;
+    window.setTimeout(() => {
+      root.remove();
+      if (exiting === root) exiting = null;
+    }, 180);
+
+    if (lastFocus && lastFocus.isConnected) {
+      try {
+        lastFocus.focus({ preventScroll: true });
+      } catch {
+        lastFocus.focus?.();
+      }
+    }
+    lastFocus = null;
+  }
+
+  function focus() {
+    if (destroyed) return;
+    // 移动端不主动弹软键盘：焦点给关闭按钮；桌面端直接进正文，少一次点击
+    const wantsComposer =
+      composerAllowed() && composer.isConnected && window.innerWidth >= 768;
+    const target = wantsComposer ? composer.querySelector('textarea') : closeBtn;
+    try {
+      target?.focus({ preventScroll: true });
+    } catch {
+      target?.focus?.();
+    }
+  }
+
+  const handle = { element: root, destroy, focus, openTarget };
+
+  document.addEventListener('keydown', onKeydown, true);
+  (document.getElementById('portal') ?? document.body).append(root);
+
+  openTarget(initial, { push: false });
+  requestAnimationFrame(() => focus());
+
+  return handle;
+}

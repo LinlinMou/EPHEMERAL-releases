@@ -1,0 +1,313 @@
+/**
+ * 设置页里的「修改密码」面板（v59）。
+ *
+ * 与 src/auth/routes.ts 的 POST /api/auth/password/change 对应：
+ *   1) 必须知道**当前密码**（证明是本人，而不是一台没锁屏的机器上随手点开的人）；
+ *   2) 必须完成人机验证（PoW）—— 拿到被盗令牌后无法靠本接口无限次撞旧口令；
+ *   3) 成功后服务端推进 password_changed_at：其它设备的令牌立即失效、
+ *      实时连接被 4401 断开；**本机**用响应里的新令牌继续使用，不需要重新登录。
+ *
+ * 这条链路不依赖 SMTP：没配发信通道的部署照样能改密。
+ * 「完全忘了密码」走登录页的「忘记密码」（邮箱验证码），两条路互为补充。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { humanError } from '../api.js';
+import { store } from '../store.js';
+import { toast } from '../toast.js';
+import { solvePow, progressText } from '../pow.js';
+import { changeMyPassword } from '../actions.js';
+import { createPowProgress } from './pow-progress.js';
+
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 128;
+
+/**
+ * 密码输入框 + 「眼睛」按钮（与登录页 views/auth.js#secretInput 同样是纯显示层：
+ * 只切换 input.type，不改变提交内容，也不把明文写进任何状态）。
+ */
+function secretField({ name, label, placeholder, autocomplete }) {
+  const input = el('input', {
+    class: 'input',
+    type: 'password',
+    name,
+    autocomplete,
+    placeholder,
+    maxlength: String(PASSWORD_MAX),
+    'aria-label': label,
+  });
+
+  const toggle = el(
+    'button',
+    {
+      type: 'button',
+      class: 'input-eye',
+      title: '显示密码',
+      'aria-label': '显示密码',
+      'aria-pressed': 'false',
+      onClick: (event) => {
+        // 阻止冒泡：避免 label 的默认行为把焦点跳走再触发一次
+        event.preventDefault();
+        event.stopPropagation();
+        const visible = input.type === 'password';
+        input.type = visible ? 'text' : 'password';
+        toggle.replaceChildren(icon(visible ? 'eye-off' : 'eye', { size: 16 }));
+        toggle.setAttribute('aria-pressed', visible ? 'true' : 'false');
+        toggle.setAttribute('aria-label', visible ? '隐藏密码' : '显示密码');
+        toggle.title = visible ? '隐藏密码' : '显示密码';
+        input.focus({ preventScroll: true });
+        const end = input.value.length;
+        try {
+          input.setSelectionRange(end, end);
+        } catch {
+          /* 某些浏览器在 type 切换瞬间不允许设置选区 */
+        }
+      },
+    },
+    icon('eye', { size: 16 }),
+  );
+
+  const element = el(
+    'label',
+    { class: 'field' },
+    el('span', { class: 'field__label', text: label }),
+    el('div', { class: 'input-affix' }, input, toggle),
+  );
+
+  return { input, toggle, element };
+}
+
+export function createPasswordPanel() {
+  let busy = false;
+  let formOpen = false;
+
+  const username = store.state.session?.user?.username ?? '当前账号';
+
+  const statusLine = el(
+    'div',
+    { class: 'password-panel__status' },
+    el('span', { class: 'badge badge--accent', text: '密码登录' }),
+    el('span', { text: `${username} · 修改后其它设备需要重新登录` }),
+  );
+
+  const hintLine = el('p', {
+    class: 'password-panel__hint',
+    text: `修改密码需要输入当前密码，并完成人机验证；成功后会自动换发一枚新令牌，这台设备保持登录。忘记原密码时，请退出后在登录页用「忘记密码」通过邮箱验证码重置。`,
+  });
+
+  const currentPassword = secretField({
+    name: 'change-current-password',
+    label: '当前密码',
+    placeholder: '现在使用的密码',
+    autocomplete: 'current-password',
+  });
+
+  const newPassword = secretField({
+    name: 'change-new-password',
+    label: '新密码',
+    placeholder: `${PASSWORD_MIN}–${PASSWORD_MAX} 位，不能与原密码相同`,
+    autocomplete: 'new-password',
+  });
+
+  const confirmPassword = secretField({
+    name: 'change-confirm-password',
+    label: '确认新密码',
+    placeholder: '再输入一次新密码',
+    autocomplete: 'new-password',
+  });
+
+  const errorBox = el('div', { class: 'password-panel__error', hidden: true, role: 'alert' });
+
+  const submitBtn = el('button', { type: 'submit', class: 'btn btn--primary btn--sm' }, '确认修改');
+
+  const cancelBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => toggleForm(false) },
+    '取消',
+  );
+
+  /**
+   * 人机验证进度：按钮文字跟着进度走（与注销面板一致的做法）。
+   * 只在百分比真的变了才重写按钮内容，避免 60ms 一次的事件把按钮重建到发抖。
+   */
+  const powProgress = createPowProgress({
+    onEvent: (event) => {
+      if (event.phase !== 'round' && event.phase !== 'round-done') return;
+      submitBtn.disabled = true;
+      const label = `验证 ${progressText(event.total)}`;
+      if (submitBtn.dataset.powLabel === label) return;
+      submitBtn.dataset.powLabel = label;
+      submitBtn.replaceChildren(
+        el('span', { class: 'btn__spin' }, icon('loader-circle', { size: 14 })),
+        el('span', { text: label }),
+      );
+    },
+  });
+
+  const form = el(
+    'form',
+    {
+      class: 'password-panel__form',
+      hidden: true,
+      novalidate: true,
+      onSubmit: (event) => {
+        event.preventDefault();
+        void submit();
+      },
+    },
+    currentPassword.element,
+    newPassword.element,
+    confirmPassword.element,
+    powProgress.element,
+    errorBox,
+    el('div', { class: 'password-panel__actions' }, submitBtn, cancelBtn),
+  );
+
+  const openBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => toggleForm(true) },
+    icon('key-round', { size: 14 }),
+    '修改密码',
+  );
+
+  const root = el(
+    'div',
+    { class: 'password-panel' },
+    statusLine,
+    hintLine,
+    el('div', { class: 'password-panel__actions' }, openBtn),
+    form,
+  );
+
+  /* -------------------------------- 渲染层 -------------------------------- */
+
+  function showError(message, field) {
+    errorBox.hidden = false;
+    errorBox.replaceChildren(icon('triangle-alert', { size: 14 }), el('span', { text: message }));
+    if (field) {
+      field.input.setAttribute('aria-invalid', 'true');
+      field.input.focus();
+    }
+  }
+
+  function clearError() {
+    errorBox.hidden = true;
+    errorBox.replaceChildren();
+    for (const field of [currentPassword, newPassword, confirmPassword]) {
+      field.input.removeAttribute('aria-invalid');
+    }
+  }
+
+  function setBusy(next) {
+    busy = next;
+    for (const field of [currentPassword, newPassword, confirmPassword]) {
+      field.input.disabled = next;
+      field.toggle.disabled = next;
+    }
+    openBtn.disabled = next;
+    cancelBtn.disabled = next;
+    submitBtn.disabled = next;
+    if (!next) {
+      submitBtn.replaceChildren(el('span', { text: '确认修改' }));
+      delete submitBtn.dataset.powLabel;
+    }
+  }
+
+  function toggleForm(open) {
+    formOpen = open;
+    form.hidden = !open;
+    if (open) {
+      currentPassword.input.value = '';
+      newPassword.input.value = '';
+      confirmPassword.input.value = '';
+      powProgress.reset();
+      clearError();
+      currentPassword.input.focus();
+    }
+  }
+
+  /* -------------------------------- 动作层 -------------------------------- */
+
+  /** 本地先挡一层：服务端仍然会完整校验（前端校验只是省一次往返） */
+  function validate() {
+    const current = currentPassword.input.value;
+    const next = newPassword.input.value;
+
+    if (!current) {
+      showError('请先输入当前密码', currentPassword);
+      return null;
+    }
+    if (next.length < PASSWORD_MIN) {
+      showError(`新密码至少 ${PASSWORD_MIN} 位`, newPassword);
+      return null;
+    }
+    if (next.length > PASSWORD_MAX) {
+      showError(`新密码最多 ${PASSWORD_MAX} 位`, newPassword);
+      return null;
+    }
+    if (next === current) {
+      showError('新密码不能和原密码一样', newPassword);
+      return null;
+    }
+    if (next !== confirmPassword.input.value) {
+      showError('两次输入的新密码不一致', confirmPassword);
+      return null;
+    }
+    return { current, next };
+  }
+
+  async function submit() {
+    if (busy) return;
+    clearError();
+    const values = validate();
+    if (!values) return;
+
+    setBusy(true);
+    try {
+      powProgress.reset();
+      const powResult = await solvePow({ onProgress: powProgress.handle });
+      const data = await changeMyPassword({
+        currentPassword: values.current,
+        newPassword: values.next,
+        powProof: powResult.proof,
+      });
+
+      currentPassword.input.value = '';
+      newPassword.input.value = '';
+      confirmPassword.input.value = '';
+      toggleForm(false);
+      toast('密码已修改：其它设备已退出登录，这台设备会继续保持登录。', {
+        tone: 'ok',
+        title: '修改成功',
+      });
+      return data;
+    } catch (err) {
+      const message = humanError(err);
+      if (err?.code === 'invalid_password') {
+        showError('当前密码不正确', currentPassword);
+      } else if (err?.code === 'password_unchanged') {
+        showError('新密码不能和原密码一样', newPassword);
+      } else {
+        showError(message);
+      }
+      toast(message, { tone: 'danger', title: '修改失败' });
+      powProgress.reset();
+      return undefined;
+    } finally {
+      // setBusy(false) 会恢复按钮/输入框；表单保持打开，用户可以改了再试
+      setBusy(false);
+    }
+  }
+
+  return {
+    element: root,
+    /** 供测试/调试读当前状态（不含任何密码明文） */
+    get open() {
+      return formOpen;
+    },
+    destroy() {
+      /* 无定时器 / 外部订阅：PoW 是同步计算后即弃 */
+    },
+  };
+}

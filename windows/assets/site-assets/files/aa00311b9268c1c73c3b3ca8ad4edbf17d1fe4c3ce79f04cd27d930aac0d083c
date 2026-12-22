@@ -1,0 +1,976 @@
+/**
+ * 客户端端到端加密备份（Web Crypto + JSZip）。
+ *
+ * 设计目标：服务端零知识。
+ *   1. 从 IndexedDB 导出聊天记录为 JSON（只包含会话与消息，不含待发队列/设备信息）；
+ *   2. 用 JSZip 压缩成 ZIP（DEFLATE）；
+ *   3. 用户输入密码 -> PBKDF2-SHA256 派生 256-bit 密钥 -> AES-256-GCM 加密 ZIP；
+ *   4. 只在加密完成后把密文 blob 上传到 /api/backups。
+ *
+ * 密文文件布局（所有参数都随文件走，服务端不解析）：
+ *
+ *   0        8        9      10              14          30       42
+ *   +--------+--------+------+---------------+-----------+--------+----------------------+
+ *   | magic  | ver=1  | kdf=1| iterations BE | salt(16B) | iv(12B)| AES-GCM(cipher+tag)  |
+ *   +--------+--------+------+---------------+-----------+--------+----------------------+
+ *   magic = "EIMBAK01"; AAD = 前 42 字节 header（绑定 KDF 参数，防降级/篡改）
+ *
+ * 落盘位置有两种，**格式完全相同**（本地文件就是同一份密文，只是不经过服务端）：
+ *   - 云端 /api/backups：密文存 7 天，服务端只校验归属；
+ *   - 本地文件：由用户自己保存，永不过期，需要密码才能打开。
+ * 另外提供「明文 JSON」导出，方便用户自己用文本工具看历史（代价是明文落盘）。
+ *
+ * 重要限制：
+ *   - Web Crypto 只在「安全上下文」可用（HTTPS 或 localhost）。用局域网 IP + http
+ *     打开时 crypto.subtle 是 undefined，此时会明确报错，绝不退化成明文/弱加密。
+ *     （本地明文导出不需要 Web Crypto，此时仍然可用。）
+ *   - 密码不离开浏览器、不写 localStorage/IndexedDB、不上传；忘记密码 = 无法恢复。
+ *   - 备份里只有消息 JSON + **媒体索引**（v18）：图片/文件/语音的二进制不进备份，
+ *     但每条媒体都记下 id、名字/类型/大小与**服务端绝对地址**。恢复后客户端按地址
+ *     回服务器取字节，所以只要服务端还留着这份媒体，历史里的图/语音/文件照常能打开。
+ *   - 媒体本身仍是 7 天滑动窗口，但「被备份引用」的媒体会被钉住（服务端 MediaPin，
+ *     ref_kind='backup'）：备份到期前它们不会被清理，删备份/备份到期才解钉。
+ *     二进制不进备份的原因：100MB 上限、以及「服务端零知识」之外没必要多传一份。
+ *   - 服务端因此只多知道一件事：**你自己上传的**哪些媒体被某份备份引用了（一串 id，
+ *     不含任何内容）；密文本身仍不被解析。
+ */
+
+import { ApiError, api, getToken, readSession } from './api.js';
+import { apiUrl, APP } from './config.js';
+import * as db from './db.js';
+import { convKeyOfPeer, groupConvKey, isGroupConv } from './conversation.js';
+import { mediaIdFrom } from './media.js';
+import { assertHistoryOwner, historySelection, readHistoryScope } from './history-scope.js';
+
+/* ------------------------------- 格式常量 -------------------------------- */
+
+const MAGIC = 'EIMBAK01';
+const FORMAT_VERSION = 1;
+const KDF_PBKDF2_SHA256 = 1;
+/** OWASP 2023 对 PBKDF2-HMAC-SHA256 的建议是 600k；浏览器里 310k 是安全/耗时的折中 */
+const PBKDF2_ITERATIONS = 310_000;
+const SALT_BYTES = 16;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+const HEADER_BYTES = MAGIC.length + 1 + 1 + 4 + SALT_BYTES + IV_BYTES; // 42
+const MIN_ITERATIONS = 100_000;
+const MAX_ITERATIONS = 2_000_000;
+
+export const MIN_PASSWORD_CHARS = 8;
+export const MAX_PASSWORD_CHARS = 256;
+/** 与后端 BACKUP_MAX_BYTES 默认值保持一致（100MB） */
+export const BACKUP_MAX_BYTES = 100 * 1024 * 1024;
+/** JSON 明文先设一个上限，避免在内存里拼出比服务端上限还大的 blob */
+const MAX_JSON_BYTES = 80 * 1024 * 1024;
+const MAX_RESTORE_MESSAGES = 200_000;
+
+const BACKUP_JSON_NAME = 'ephemeral-backup.json';
+const BACKUP_README_NAME = 'README.txt';
+const BACKUP_README_TEXT = [
+  '栖鸟 · Ephemeral —— 加密聊天记录备份',
+  '',
+  '这个 ZIP 已经被 AES-256-GCM 加密（PBKDF2-SHA256 派生密钥）。',
+  '只有输入正确密码才能解密；密码没有保存在任何地方。',
+  '',
+  '文件头布局（42 字节）：',
+  '  magic "EIMBAK01" | version=1 | kdf=1 | iterations(u32 BE) | salt(16) | iv(12)',
+  'AAD = 前 42 字节；密文 = AES-256-GCM(zip)，tag 16 字节附在密文末尾。',
+  '',
+  '内容：消息 JSON + 媒体索引（媒体 id、名字/类型/大小、服务端地址）。',
+  '图片/语音/文件的二进制不在备份里，恢复后由客户端按索引里的地址回服务器取。',
+  '被这份备份引用的媒体会在服务端被钉住，直到备份被删除或到期（最长 7 天）。',
+].join('\n');
+
+/** 备份里媒体索引的条数上限（与 MAX_JSON_BYTES 配合，防止一份备份被索引撑爆） */
+const MAX_MEDIA_INDEX = 20_000;
+/** 服务端 POST /api/media/pin 一次最多 500 个，这里留余量分批 */
+const PIN_BATCH_SIZE = 400;
+
+const UUIDISH_RE = /^[A-Za-z0-9:_.-]{1,64}$/;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/* --------------------------------- 工具 ---------------------------------- */
+
+function codepointLength(value) {
+  return Array.from(String(value ?? '')).length;
+}
+
+export function isWebCryptoAvailable() {
+  return Boolean(window.crypto?.subtle && window.crypto?.getRandomValues);
+}
+
+function requireWebCrypto() {
+  if (!isWebCryptoAvailable()) {
+    throw new Error(
+      '当前页面无法使用 Web Crypto。浏览器只在 HTTPS 或 localhost 下提供加密 API，' +
+        '请改用 https:// 或 http://localhost 打开后再备份。',
+    );
+  }
+  return window.crypto;
+}
+
+export function validateBackupPassword(password) {
+  if (typeof password !== 'string' || password.length === 0) throw new Error('请输入备份密码');
+  const length = codepointLength(password.normalize('NFKC'));
+  if (length < MIN_PASSWORD_CHARS) throw new Error(`密码至少 ${MIN_PASSWORD_CHARS} 个字符`);
+  if (length > MAX_PASSWORD_CHARS) throw new Error(`密码不能超过 ${MAX_PASSWORD_CHARS} 个字符`);
+  return password.normalize('NFKC');
+}
+
+function encodePassword(password) {
+  // NFKC 归一：避免中文输入法全角/组合字符导致「同一密码在不同设备派生不同密钥」
+  return encoder.encode(password.normalize('NFKC'));
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export { formatBytes };
+
+/* ------------------------------- JSZip 懒加载 ----------------------------- */
+
+let jszipPromise = null;
+
+/**
+ * 只有点「打包备份 / 解密备份」时才加载 98KB 的 JSZip（经典 UMD 脚本）。
+ * 自托管在 /assets/vendor，符合 CSP script-src 'self'，不依赖 CDN。
+ */
+export function loadJSZip() {
+  if (window.JSZip) return Promise.resolve(window.JSZip);
+  if (jszipPromise) return jszipPromise;
+
+  jszipPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = '/assets/vendor/jszip/jszip.min.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.JSZip) resolve(window.JSZip);
+      else reject(new Error('JSZip 已加载但没有暴露全局对象'));
+    };
+    script.onerror = () => {
+      jszipPromise = null;
+      script.remove();
+      reject(new Error('JSZip 加载失败，请检查前端静态资源是否完整'));
+    };
+    document.head.append(script);
+  });
+  return jszipPromise;
+}
+
+/* ------------------------------- 导出 / 压缩 ------------------------------ */
+
+const MEDIA_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 只有这几种消息自带媒体（文本里恰好出现一个 uuid 不算附件） */
+const MEDIA_MESSAGE_TYPES = new Set(['image', 'audio', 'file', 'video']);
+
+/**
+ * 服务端绝对地址。
+ *
+ * 为什么写绝对地址而不只写 id：备份可能被拿到另一个部署/另一个域名下恢复
+ * （内网 IP、穿透域名、换了端口的自建站点）。地址随备份走，人和脚本都能直接看出
+ * 「这份记录里的图原来在哪台服务器上」，不用猜。
+ */
+function absoluteMediaUrl(id) {
+  const relative = apiUrl(`/media/${encodeURIComponent(id)}`);
+  try {
+    return new URL(relative, window.location.origin).href;
+  } catch {
+    return relative;
+  }
+}
+
+/**
+ * 从一条本地消息里取出媒体 id。
+ * body 可能是裸 uuid、`media:<uuid>`、`/api/media/<uuid>`（Bot 常见写法），
+ * 老消息也可能只把 id 放在 meta.mediaId 里。
+ *
+ * 只有 image / audio / file / video 这类消息才算「带媒体」：普通文本里出现的 uuid
+ * 不能进索引，否则会给备份塞进一堆不存在的媒体（还会让「M 个媒体已过期」的提示乱跳）。
+ */
+function mediaRefOf(row) {
+  if (!row || typeof row !== 'object') return '';
+  const metaMediaId =
+    row.meta && typeof row.meta.mediaId === 'string' ? row.meta.mediaId.trim().toLowerCase() : '';
+  const hasMetaId = MEDIA_ID_RE.test(metaMediaId);
+  if (!MEDIA_MESSAGE_TYPES.has(row.type) && !hasMetaId) return '';
+  const fromBody = mediaIdFrom(row.body);
+  return fromBody || (hasMetaId ? metaMediaId : '');
+}
+
+/**
+ * 从 IndexedDB 收集要备份的数据。
+ * 排除：本机「使用说明」会话（local:guide）与待发队列（outbox 不是历史）。
+ *
+ * 媒体：**不带二进制**，只带索引（id + 服务端绝对地址 + 名字/类型/大小）。
+ * 恢复后由客户端按地址回服务器拉取；被索引引用的媒体会在上传完成后钉在备份上，
+ * 所以在备份到期之前它们不会被 7 天清理删掉。
+ */
+export async function collectBackupData({ onStep, conversationKeys, ownerId = db.currentOwner() } = {}) {
+  if (!ownerId) throw new Error('尚未登录，无法打包备份');
+  assertHistoryOwner(ownerId);
+  const selected = historySelection(conversationKeys);
+
+  onStep?.('读取本地会话…');
+  // 指定会话的本地导出从消息表取范围，包含「消息仍在、peer 已隐藏/缺失」的会话。
+  // 云端调用不传 conversationKeys，保留既有全部 peers 的备份语义。
+  const scope = selected ? await readHistoryScope({ conversationKeys: selected, ownerId }) : null;
+  await db.openDB();
+  assertHistoryOwner(ownerId);
+  const peers = scope ? scope.peers : await db.listPeers();
+  assertHistoryOwner(ownerId);
+  const scopedMessages = new Map();
+  for (const row of scope?.messages ?? []) {
+    const list = scopedMessages.get(row.peerId) ?? [];
+    list.push(row);
+    scopedMessages.set(row.peerId, list);
+  }
+  const session = readSession();
+
+  const exportedPeers = [];
+  const exportedMessages = [];
+  /** 媒体索引：id -> 条目（同一个图片被多条消息引用时只记一次） */
+  const mediaIndex = new Map();
+  let mediaOverflow = 0;
+
+  for (const peer of peers) {
+    if (!peer || typeof peer.id !== 'string') continue;
+    if (peer.kind === 'system' || peer.id.startsWith('local:')) continue;
+
+    onStep?.(`读取 ${peer.name || '会话'} 的消息…`);
+    // 会话键（群 = group:<群号>）才是本地 messages 的归属键
+    const ck = convKeyOfPeer(peer);
+    const rows = scope ? scopedMessages.get(ck) ?? [] : await db.listMessages(ck);
+    assertHistoryOwner(ownerId);
+    exportedPeers.push({
+      id: peer.id,
+      name: typeof peer.name === 'string' ? peer.name : '',
+      // 群会话必须如实保留 kind，否则恢复后会被当成私聊（历史消息也会挂错会话）
+      kind: peer.kind === 'bot' ? 'bot' : peer.kind === 'group' ? 'group' : 'user',
+      createdAt: Number(peer.createdAt) || 0,
+      lastAt: Number(peer.lastAt) || 0,
+      lastPreview: typeof peer.lastPreview === 'string' ? peer.lastPreview : '',
+      pinned: peer.pinned === true,
+      // 头像版本号：恢复后即使消息里没带 senderAvatarAt，也能按会话补出头像
+      ...(Number(peer.avatarUpdatedAt) > 0 ? { avatarUpdatedAt: Number(peer.avatarUpdatedAt) } : {}),
+    });
+
+    for (const row of rows) {
+      if (!row || typeof row.id !== 'string') continue;
+      // localPreview 是本次会话的 blob: URL，跨设备/重启即失效，绝不能写进备份
+      const { localPreview: _drop, ...rest } = row;
+      exportedMessages.push(rest);
+
+      const mediaId = mediaRefOf(row);
+      if (!mediaId || mediaIndex.has(mediaId)) continue;
+      if (mediaIndex.size >= MAX_MEDIA_INDEX) {
+        mediaOverflow += 1;
+        continue;
+      }
+      const meta = row.meta && typeof row.meta === 'object' ? row.meta : {};
+      mediaIndex.set(mediaId, {
+        id: mediaId,
+        // 只留「取字节时要用的东西」：id、地址、名字/类型/大小、归属与时间
+        kind: row.type === 'image' || row.type === 'audio' ? row.type : 'file',
+        name: typeof meta.name === 'string' ? Array.from(meta.name).slice(0, 128).join('') : '',
+        mime: typeof meta.mime === 'string' ? meta.mime.slice(0, 128) : '',
+        size: Number(meta.size) || 0,
+        peerId: selected ? ck : peer.id,
+        messageId: row.id,
+        at: Number(row.createdAt) || 0,
+        url: absoluteMediaUrl(mediaId),
+      });
+    }
+  }
+
+  exportedMessages.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+
+  const media = [...mediaIndex.values()];
+
+  const data = {
+    format: 'ephemeral-chat-backup',
+    version: FORMAT_VERSION,
+    exported_at: Date.now(),
+    app: { name: APP.latin, version: APP.version, protocol: APP.protocol },
+    // 记录「这份备份是在哪台服务器上做的」：媒体索引里有绝对地址，这里给个短摘要
+    server: { origin: window.location.origin, api_base: apiUrl('') },
+    owner: {
+      id: ownerId,
+      username: session?.user?.username ?? '',
+    },
+    counts: { peers: exportedPeers.length, messages: exportedMessages.length, media: media.length },
+    peers: exportedPeers,
+    messages: exportedMessages,
+    media,
+  };
+
+  const json = JSON.stringify(data);
+  const jsonBytes = encoder.encode(json).length;
+  if (jsonBytes > MAX_JSON_BYTES) {
+    throw new Error(
+      `备份内容约 ${formatBytes(jsonBytes)}，超过 ${formatBytes(MAX_JSON_BYTES)} 上限；请先清理部分本地记录再试`,
+    );
+  }
+
+  return { data, json, jsonBytes, mediaOverflow };
+}
+
+/** JSON -> ZIP（DEFLATE level 9 = 极限无损压缩）。返回的 blob 仍然是明文 ZIP，下一步必须加密。 */
+export async function compressBackup(data, { onProgress } = {}) {
+  const JSZip = await loadJSZip();
+  const zip = new JSZip();
+  zip.file(BACKUP_JSON_NAME, JSON.stringify(data));
+  zip.file(BACKUP_README_NAME, BACKUP_README_TEXT);
+
+  return zip.generateAsync(
+    {
+      type: 'blob',
+      compression: 'DEFLATE',
+      // 上云前在客户端做的最后一层无损压缩：zlib 最高级别（不丢任何字节，只换 CPU）
+      compressionOptions: { level: 9 },
+    },
+    (metadata) => {
+      onProgress?.(Math.min(1, (Number(metadata?.percent) || 0) / 100));
+    },
+  );
+}
+
+/* ------------------------------- AES-GCM --------------------------------- */
+
+function buildHeader(iterations, salt, iv) {
+  const header = new Uint8Array(HEADER_BYTES);
+  header.set(encoder.encode(MAGIC), 0);
+  header[8] = FORMAT_VERSION;
+  header[9] = KDF_PBKDF2_SHA256;
+  new DataView(header.buffer).setUint32(10, iterations, false);
+  header.set(salt, 14);
+  header.set(iv, 30);
+  return header;
+}
+
+function parseHeader(bytes) {
+  if (bytes.byteLength < HEADER_BYTES + TAG_BYTES) {
+    throw new Error('这不是有效的栖鸟备份文件（体积过小）');
+  }
+  const magic = decoder.decode(bytes.subarray(0, MAGIC.length));
+  if (magic !== MAGIC) throw new Error('这不是有效的栖鸟备份文件（魔数不匹配）');
+
+  const version = bytes[8];
+  if (version !== FORMAT_VERSION) throw new Error(`不支持的备份版本：${version}`);
+
+  const kdf = bytes[9];
+  if (kdf !== KDF_PBKDF2_SHA256) throw new Error('不支持的密钥派生算法');
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const iterations = view.getUint32(10, false);
+  if (!Number.isFinite(iterations) || iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
+    throw new Error('备份文件里的 KDF 参数超出安全范围');
+  }
+
+  return {
+    version,
+    kdf,
+    iterations,
+    salt: bytes.slice(14, 14 + SALT_BYTES),
+    iv: bytes.slice(30, 30 + IV_BYTES),
+    header: bytes.slice(0, HEADER_BYTES),
+    ciphertext: bytes.subarray(HEADER_BYTES),
+  };
+}
+
+async function deriveKey(password, salt, iterations, usage) {
+  const crypto = requireWebCrypto();
+  const material = await crypto.subtle.importKey('raw', encodePassword(password), 'PBKDF2', false, [
+    'deriveKey',
+  ]);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    [usage],
+  );
+}
+
+/**
+ * ZIP -> 加密 blob。
+ * @param {Blob} zipBlob 明文 ZIP
+ * @param {string} password 用户密码（只在本函数内存里存在）
+ * @param {{ onProgress?: (ratio:number)=>void }} [options]
+ */
+export async function encryptBackup(zipBlob, password, { onProgress } = {}) {
+  const crypto = requireWebCrypto();
+  validateBackupPassword(password);
+
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+  const iterations = PBKDF2_ITERATIONS;
+  const header = buildHeader(iterations, salt, iv);
+
+  onProgress?.(0.08);
+  const key = await deriveKey(password, salt, iterations, 'encrypt');
+  onProgress?.(0.45);
+
+  const plaintext = await zipBlob.arrayBuffer();
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: header, tagLength: 128 },
+    key,
+    plaintext,
+  );
+  onProgress?.(0.92);
+
+  if (header.byteLength + ciphertext.byteLength > BACKUP_MAX_BYTES) {
+    throw new Error(`加密后的备份超过 ${formatBytes(BACKUP_MAX_BYTES)} 上限`);
+  }
+
+  return {
+    // 注意：这里必须一次传两个 BufferSource；把数组再包一层会被 Blob 转成
+    // "69,73,77,..." 这样的字符串（曾经踩过：上传后 magic 全错）。
+    blob: new Blob([header, ciphertext], { type: 'application/octet-stream' }),
+    iterations,
+    bytes: header.byteLength + ciphertext.byteLength,
+  };
+}
+
+/**
+ * 加密 blob -> 明文 ZIP blob。
+ * @param {Blob} blob 服务端下载的密文
+ * @param {string} password
+ * @param {{ onProgress?: (ratio:number)=>void }} [options]
+ */
+export async function decryptBackup(blob, password, { onProgress } = {}) {
+  requireWebCrypto();
+  if (typeof password !== 'string' || password.length === 0) throw new Error('请输入备份密码');
+
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const parsed = parseHeader(bytes);
+
+  onProgress?.(0.1);
+  const key = await deriveKey(password, parsed.salt, parsed.iterations, 'decrypt');
+  onProgress?.(0.55);
+
+  let plaintext;
+  try {
+    plaintext = await window.crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: parsed.iv,
+        additionalData: parsed.header,
+        tagLength: 128,
+      },
+      key,
+      parsed.ciphertext,
+    );
+  } catch {
+    // OperationError 不区分「密码错」与「密文被改」，对用户合并成一句
+    throw new Error('密码不正确，或备份文件已损坏');
+  }
+  onProgress?.(1);
+  return new Blob([plaintext], { type: 'application/zip' });
+}
+
+/* ------------------------------- 解包 / 校验 ------------------------------ */
+
+function validateBackupPayload(data) {
+  if (!data || typeof data !== 'object') throw new Error('备份 JSON 结构无效');
+  if (data.format !== 'ephemeral-chat-backup') throw new Error('不是栖鸟的聊天记录备份');
+  if (data.version !== FORMAT_VERSION) throw new Error(`不支持的备份数据版本：${data.version}`);
+  if (!Array.isArray(data.peers) || !Array.isArray(data.messages)) {
+    throw new Error('备份 JSON 缺少 peers / messages');
+  }
+  if (!Number.isFinite(Number(data.exported_at))) {
+    throw new Error('备份 JSON 缺少有效的导出时间');
+  }
+  if (data.messages.length > MAX_RESTORE_MESSAGES) {
+    throw new Error(`备份消息数量超过 ${MAX_RESTORE_MESSAGES} 条上限`);
+  }
+
+  /**
+   * 媒体索引（v18 新增，可选）：
+   * 老备份没有这个字段 —— 那时媒体 id 只藏在消息 body/meta 里，恢复后照样能按当前
+   * 服务器取（id 是 uuid，地址是现推的），所以**没有也不算错**。
+   * 有的话只做收敛：id 必须像 media id，条目数服从同一个上限，未知字段一律丢掉。
+   */
+  const rawMedia = Array.isArray(data.media) ? data.media : [];
+  data.media = rawMedia
+    .slice(0, MAX_MEDIA_INDEX)
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const id = typeof entry.id === 'string' ? entry.id.trim().toLowerCase() : '';
+      if (!MEDIA_ID_RE.test(id)) return null;
+      const name = typeof entry.name === 'string' ? Array.from(entry.name).slice(0, 128).join('') : '';
+      const mime = typeof entry.mime === 'string' ? entry.mime.slice(0, 128) : '';
+      const url = typeof entry.url === 'string' ? entry.url.slice(0, 512) : '';
+      return {
+        id,
+        kind: entry.kind === 'image' || entry.kind === 'audio' ? entry.kind : 'file',
+        name,
+        mime,
+        size: Number(entry.size) > 0 ? Number(entry.size) : 0,
+        ...(typeof entry.peerId === 'string' ? { peerId: entry.peerId.slice(0, 64) } : {}),
+        ...(typeof entry.messageId === 'string' ? { messageId: entry.messageId.slice(0, 128) } : {}),
+        at: Number(entry.at) || 0,
+        ...(url ? { url } : {}),
+      };
+    })
+    .filter(Boolean);
+
+  return data;
+}
+
+/**
+ * 备份数据里要被服务端钉住的媒体 id（去重、只留格式合法的）。
+ * 老备份（没有 media 索引）从消息体里现推一遍：body 里的媒体 id 依然是权威来源。
+ */
+export function mediaIdsFromPayload(data) {
+  const ids = new Set();
+  for (const entry of Array.isArray(data?.media) ? data.media : []) {
+    const id = typeof entry?.id === 'string' ? entry.id.trim().toLowerCase() : '';
+    if (MEDIA_ID_RE.test(id)) ids.add(id);
+  }
+  if (ids.size === 0 && Array.isArray(data?.messages)) {
+    for (const row of data.messages) {
+      const id = mediaRefOf(row ?? {});
+      if (id) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+/** 明文 ZIP -> 校验后的备份 JSON */
+export async function readBackupZip(zipBlob) {
+  const JSZip = await loadJSZip();
+  let zip;
+  try {
+    zip = await JSZip.loadAsync(zipBlob);
+  } catch {
+    throw new Error('解密成功，但内容不是有效的 ZIP（文件可能已损坏）');
+  }
+
+  const file = zip.file(BACKUP_JSON_NAME);
+  if (!file) throw new Error(`备份 ZIP 里缺少 ${BACKUP_JSON_NAME}`);
+
+  let data;
+  try {
+    data = JSON.parse(await file.async('string'));
+  } catch {
+    throw new Error('备份 JSON 解析失败');
+  }
+  return validateBackupPayload(data);
+}
+
+/* --------------------------------- 恢复 ---------------------------------- */
+
+function normalizePeer(raw) {
+  if (!raw || typeof raw.id !== 'string' || !UUIDISH_RE.test(raw.id)) return null;
+  if (raw.id.startsWith('local:')) return null;
+  const name = typeof raw.name === 'string' ? Array.from(raw.name).slice(0, 32).join('') : '';
+  const kind = raw.kind === 'bot' || raw.kind === 'group' ? raw.kind : 'user';
+  return {
+    id: raw.id,
+    // 本地主键：群号带 group: 前缀（备份文件里仍是裸号码 + kind，兼容老备份）
+    ck: kind === 'group' ? groupConvKey(raw.id) : raw.id,
+    name: name || `用户 ${raw.id.slice(0, 6)}`,
+    kind,
+    createdAt: Number(raw.createdAt) || Date.now(),
+    lastAt: Number(raw.lastAt) || 0,
+    lastPreview: typeof raw.lastPreview === 'string' ? raw.lastPreview.slice(0, 160) : '',
+    unread: 0,
+    ...(raw.pinned === true ? { pinned: true } : {}),
+    // 头像版本号是「会话级」的展示信息：不带上它，恢复出来的历史消息只能画首字母
+    ...(Number(raw.avatarUpdatedAt) > 0 ? { avatarUpdatedAt: Number(raw.avatarUpdatedAt) } : {}),
+  };
+}
+
+function normalizeMessage(raw) {
+  if (!raw || typeof raw.id !== 'string' || raw.id.length > 128) return null;
+  if (typeof raw.peerId !== 'string' || !UUIDISH_RE.test(raw.peerId)) return null;
+  // 本机「使用说明」等虚构会话不参与恢复，避免备份里混入 local:* 伪会话
+  if (raw.peerId.startsWith('local:')) return null;
+  const createdAt = Number(raw.createdAt);
+  if (!Number.isFinite(createdAt) || createdAt <= 0) return null;
+  if (typeof raw.body === 'string' && raw.body.length > 200_000) return null;
+
+  // 无损保留扩展字段（senderAvatarAt / senderName / fromKind / groupId / 撤回标记 …）：
+  // 只覆盖索引与渲染必需的字段，避免「恢复后头像变首字母、群消息掉回私聊」。
+  const { localPreview: _drop, ...rest } = raw;
+  return {
+    ...rest,
+    id: raw.id,
+    peerId: raw.peerId,
+    direction: raw.direction === 'out' ? 'out' : 'in',
+    from: typeof raw.from === 'string' ? raw.from : null,
+    to: typeof raw.to === 'string' ? raw.to : null,
+    type: typeof raw.type === 'string' ? raw.type : 'text',
+    body: typeof raw.body === 'string' ? raw.body : '',
+    meta: raw.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta) ? raw.meta : null,
+    clientMsgId: typeof raw.clientMsgId === 'string' ? raw.clientMsgId : null,
+    createdAt,
+    status: typeof raw.status === 'string' ? raw.status : 'received',
+  };
+}
+
+/**
+ * 把备份合并进当前账号的 IndexedDB。
+ *
+ * 规则：
+ *   - 只允许导入同一个账号的备份（owner.id 必须一致），避免把别人的历史混进来；
+ *   - 已存在同 id 的消息跳过（不覆盖当前状态/未读/失败标记）；
+ *   - 会话只补缺失的，已有会话保留本机名称与未读数，仅推进 lastAt/lastPreview。
+ */
+export async function restoreBackup(data, { onProgress } = {}) {
+  validateBackupPayload(data);
+  const ownerId = db.currentOwner();
+  if (!ownerId) throw new Error('尚未登录，无法恢复备份');
+  if (data.owner && typeof data.owner.id === 'string' && data.owner.id && data.owner.id !== ownerId) {
+    throw new Error('这份备份属于另一个账号，不能导入当前账号的本地记录');
+  }
+
+  const peers = new Map();
+  for (const raw of data.peers) {
+    const peer = normalizePeer(raw);
+    if (peer) peers.set(convKeyOfPeer(peer), peer);
+  }
+
+  // 备份里的消息可能是会话键（v58 起）也可能是裸号码（更早的备份）：
+  // 用 peers 的 kind / 消息自带的 groupId 归一成会话键，保证落库键只有一个形态。
+  const rawToConv = new Map();
+  for (const peer of peers.values()) {
+    // 裸 UID 永远优先；只有文件里不存在同号私聊时才兼容老的裸群号。
+    if (peer.kind !== 'group' || !rawToConv.has(peer.id)) rawToConv.set(peer.id, convKeyOfPeer(peer));
+  }
+  const canonicalPeerId = (rawPeerId, groupId) => {
+    const key = String(rawPeerId ?? '');
+    if (!key || isGroupConv(key)) return key;
+    if (typeof groupId === 'string' && groupId === key) return groupConvKey(key);
+    return rawToConv.get(key) ?? key;
+  };
+
+  const messagesByPeer = new Map();
+  for (const raw of data.messages) {
+    const message = normalizeMessage(raw);
+    if (!message) continue;
+    message.peerId = canonicalPeerId(message.peerId, message.groupId);
+    if (!peers.has(message.peerId)) {
+      const isGroup = isGroupConv(message.peerId);
+      const id = isGroup ? message.peerId.slice('group:'.length) : message.peerId;
+      peers.set(message.peerId, {
+        id,
+        ck: message.peerId,
+        name: isGroup ? `群 ${id.slice(0, 6)}` : `用户 ${id.slice(0, 6)}`,
+        kind: isGroup ? 'group' : 'user',
+        createdAt: message.createdAt,
+        lastAt: 0,
+        lastPreview: '',
+        unread: 0,
+      });
+    }
+    const list = messagesByPeer.get(message.peerId) ?? [];
+    list.push(message);
+    messagesByPeer.set(message.peerId, list);
+  }
+
+  let importedPeers = 0;
+  let importedMessages = 0;
+  let skippedMessages = 0;
+
+  const peerList = [...peers.values()];
+  for (let index = 0; index < peerList.length; index += 1) {
+    const peer = peerList[index];
+    const existing = await db.getPeer(peer.ck ?? convKeyOfPeer(peer));
+    if (!existing) {
+      await db.putPeer(peer);
+      importedPeers += 1;
+    } else if ((peer.lastAt ?? 0) > (existing.lastAt ?? 0)) {
+      await db.putPeer({
+        ...existing,
+        // 已有会话保留本机昵称/未读，只推进最后一条与头像版本
+        ...(peer.avatarUpdatedAt && !existing.avatarUpdatedAt
+          ? { avatarUpdatedAt: peer.avatarUpdatedAt }
+          : {}),
+        lastAt: peer.lastAt,
+        lastPreview: peer.lastPreview || existing.lastPreview,
+        unread: existing.unread ?? 0,
+      });
+    } else if (peer.avatarUpdatedAt && !existing.avatarUpdatedAt) {
+      await db.putPeer({ ...existing, avatarUpdatedAt: peer.avatarUpdatedAt });
+    }
+    onProgress?.(peerList.length ? (index + 1) / peerList.length * 0.3 : 0.3);
+  }
+
+  let done = 0;
+  for (const [peerId, list] of messagesByPeer) {
+    const existing = await db.listMessages(peerId);
+    const seen = new Set(existing.map((row) => row.id));
+    const pending = list.filter((row) => !seen.has(row.id));
+    skippedMessages += list.length - pending.length;
+    if (pending.length > 0) {
+      await db.putMessagesBatch(pending);
+      importedMessages += pending.length;
+    }
+    done += 1;
+    onProgress?.(0.3 + (done / Math.max(1, messagesByPeer.size)) * 0.7);
+  }
+
+  return { importedPeers, importedMessages, skippedMessages };
+}
+
+/* -------------------------------- 上传 / 下载 ----------------------------- */
+
+function normaliseBackup(payload) {
+  return {
+    id: String(payload.id),
+    name: typeof payload.name === 'string' ? payload.name : 'ephemeral-backup.eim',
+    size: Number(payload.size) || 0,
+    created_at: Number(payload.created_at) || 0,
+    expires_at: Number(payload.expires_at) || 0,
+    url: typeof payload.url === 'string' ? payload.url : `/api/backups/${payload.id}`,
+  };
+}
+
+/**
+ * 上传密文（XHR 以拿到上传进度）。
+ * @param {Blob} blob
+ * @param {{ onProgress?: (ratio:number)=>void }} [options]
+ */
+export function uploadBackup(blob, { onProgress } = {}) {
+  return new Promise((resolve, reject) => {
+    const token = getToken();
+    if (!token) {
+      reject(new ApiError({ code: 'unauthorized', message: '登录已过期，请重新登录' }));
+      return;
+    }
+    if (!blob || blob.size === 0) {
+      reject(new ApiError({ code: 'invalid_request', message: '没有可上传的备份' }));
+      return;
+    }
+    if (blob.size > BACKUP_MAX_BYTES) {
+      reject(new ApiError({ code: 'payload_too_large', message: '备份超过 100 MB 上限' }));
+      return;
+    }
+
+    const form = new FormData();
+    form.append('file', blob, 'ephemeral-backup.eim');
+
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const succeed = (backup) => {
+      if (settled) return;
+      settled = true;
+      onProgress?.(1);
+      resolve(backup);
+    };
+
+    xhr.open('POST', apiUrl('/backups'), true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.timeout = 15 * 60 * 1000;
+    xhr.responseType = 'text';
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable || event.total <= 0) return;
+      onProgress?.(Math.min(1, event.loaded / event.total));
+    };
+    xhr.onload = () => {
+      let data = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        data = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.backup?.id) {
+        succeed(normaliseBackup(data.backup));
+        return;
+      }
+      fail(
+        new ApiError({
+          status: xhr.status,
+          code: data?.error ?? 'http_error',
+          message: data?.message ?? `上传失败 (${xhr.status})`,
+        }),
+      );
+    };
+    xhr.onerror = () => fail(new ApiError({ code: 'network', message: '备份上传失败：网络中断' }));
+    xhr.ontimeout = () => fail(new ApiError({ code: 'network', message: '备份上传超时' }));
+    xhr.onabort = () => fail(new ApiError({ code: 'aborted', message: '已取消上传' }));
+
+    onProgress?.(0);
+    xhr.send(form);
+  });
+}
+
+/**
+ * 上传成功后：把这份备份引用到的媒体**钉在备份上**（v18）。
+ *
+ * 备份里只有媒体索引，二进制仍在 /api/media；钉住之后这些文件即使过了 7 天窗口
+ * 也不会被清理，直到这份备份被删除或到期 —— 「备份还在，附件就打不开」不该发生。
+ *
+ * 不抛异常：备份本身已经传成功了，钉住失败只影响保留期，不影响这次备份。
+ * @returns {Promise<{ pinned: number, skipped: number, batches: number, failed: boolean }>}
+ */
+export async function pinBackupMedia(data, backupId, { onProgress } = {}) {
+  const ids = mediaIdsFromPayload(data);
+  if (ids.length === 0) return { pinned: 0, skipped: 0, batches: 0, failed: false };
+
+  const token = getToken();
+  if (!token) return { pinned: 0, skipped: 0, batches: 0, failed: true };
+
+  let pinned = 0;
+  let skipped = 0;
+  let batches = 0;
+  let failed = false;
+
+  for (let offset = 0; offset < ids.length; offset += PIN_BATCH_SIZE) {
+    const slice = ids.slice(offset, offset + PIN_BATCH_SIZE);
+    try {
+      const result = await api.pinBackupMedia(token, backupId, slice);
+      pinned += Number(result?.pinned) || 0;
+      skipped += Number(result?.skipped) || 0;
+    } catch {
+      // 单批失败就继续下一批：能够上的尽量钉上
+      failed = true;
+    }
+    batches += 1;
+    onProgress?.(Math.min(1, (offset + slice.length) / ids.length));
+  }
+
+  return { pinned, skipped, batches, failed };
+}
+
+/** 下载密文 blob（必须带 JWT；服务端只校验归属，不解析内容） */
+export async function downloadBackupBlob(id) {
+  const token = getToken();
+  if (!token) throw new ApiError({ code: 'unauthorized', message: '登录已过期，请重新登录' });
+
+  let response;
+  try {
+    response = await fetch(apiUrl(`/backups/${encodeURIComponent(id)}`), {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch {
+    throw new ApiError({ code: 'network', message: '网络中断，无法下载备份' });
+  }
+
+  if (!response.ok) {
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    throw new ApiError({
+      status: response.status,
+      code: data?.error ?? 'http_error',
+      message:
+        response.status === 404
+          ? '备份不存在或已过期（服务端只保留 7 天）'
+          : data?.message ?? `下载失败 (${response.status})`,
+    });
+  }
+  return response.blob();
+}
+
+/* ------------------------------ 本地文件导出 ------------------------------ */
+
+const LOCAL_ENCRYPTED_EXT = 'eim';
+const LOCAL_PLAIN_EXT = 'json';
+
+function stamp(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return (
+    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}` +
+    `-${pad(date.getHours())}${pad(date.getMinutes())}`
+  );
+}
+
+/** 建议的本地文件名（目录由浏览器下载设置决定） */
+export function localBackupName(encrypted, date = new Date()) {
+  return `ephemeral-backup-${stamp(date)}.${encrypted ? LOCAL_ENCRYPTED_EXT : LOCAL_PLAIN_EXT}`;
+}
+
+/**
+ * 生成要落盘的备份文件。
+ *
+ * @param {{ encrypted: boolean, password?: string, onStep?: (text: string) => void, onProgress?: (ratio: number) => void }} options
+ * @returns {Promise<{ blob: Blob, name: string, counts: { peers: number, messages: number } }>}
+ */
+export async function buildLocalBackup({ encrypted, password, onStep, onProgress, conversationKeys, ownerId = db.currentOwner() }) {
+  const { data } = await collectBackupData({ onStep, conversationKeys, ownerId });
+  if (data.counts.messages === 0) throw new Error('本机还没有可备份的聊天记录');
+
+  if (!encrypted) {
+    // 明文 JSON 直接落盘：用户可以用文本编辑器/脚本读，代价是谁拿到文件谁能看
+    const blob = plainBackupBlob(data);
+    assertHistoryOwner(ownerId);
+    return { blob, name: localBackupName(false), counts: data.counts };
+  }
+
+  onStep?.('压缩成 ZIP…');
+  const zip = await compressBackup(data, { onProgress });
+
+  onStep?.('派生密钥并加密…');
+  const result = await encryptBackup(zip, password, {
+    onProgress: (ratio) => onProgress?.(ratio),
+  });
+  assertHistoryOwner(ownerId);
+  return { blob: result.blob, name: localBackupName(true), counts: data.counts };
+}
+
+function plainBackupBlob(data) {
+  return new Blob([JSON.stringify(data)], { type: 'application/json' });
+}
+
+/**
+ * 按文件头判定用户选的文件是密文、明文还是认不出来的东西。
+ * 前缀固定是 "EIMBAK01"，不靠扩展名（用户改过扩展名也能认）。
+ */
+export async function detectBackupFile(file) {
+  if (!file || typeof file.slice !== 'function') throw new Error('请选择一个备份文件');
+  if (file.size === 0) throw new Error('这个文件是空的');
+
+  const head = await file.slice(0, 16).text();
+  if (head.startsWith(MAGIC)) return 'encrypted';
+  if (head.replace(/^\uFEFF/, '').trimStart().startsWith('{')) return 'plain';
+  return 'unknown';
+}
+
+/** 明文 JSON 文件 -> 已校验的备份数据 */
+export async function readPlainBackupFile(file) {
+  let data;
+  try {
+    data = JSON.parse(await file.text());
+  } catch {
+    throw new Error('备份 JSON 解析失败（文件可能已损坏）');
+  }
+  return validateBackupPayload(data);
+}
+
+/** 密文文件 -> 已校验的备份数据（密码错 / 文件被改都会在这里抛） */
+export async function readEncryptedBackupFile(file, password, { onProgress } = {}) {
+  const zip = await decryptBackup(file, password, { onProgress });
+  return readBackupZip(zip);
+}
+
+/** 触发浏览器下载（blob URL 用完即释放） */
+export function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = String(name || 'ephemeral-backup.eim').replace(/[\\/:*?"<>|]/g, '_').slice(0, 128);
+  anchor.rel = 'noopener';
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}

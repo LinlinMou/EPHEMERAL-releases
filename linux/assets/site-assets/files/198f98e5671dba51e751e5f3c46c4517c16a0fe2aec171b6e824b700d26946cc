@@ -1,0 +1,1552 @@
+/**
+ * HTTP API 封装。
+ *
+ * 只走同源 /api（后端 JWT Bearer）。Token 存 localStorage：
+ * 服务端没有 HttpOnly Cookie 的登录态设计，若改 Cookie 需要配套 CSRF 防护，
+ * 当前阶段用 Bearer + 严格 CSP（script-src 'self'，无内联脚本）把 XSS 面压到最小。
+ */
+
+import { STORAGE_KEYS, apiUrl } from './config.js';
+import { compressImage } from './components/image-compress.js';
+import { DEVICE_HEADER, deviceHeaderValue } from './device.js';
+
+/**
+ * 同源 API 前缀（`/api`）。
+ *
+ * 本来只在 config.js 里；memory-api.js 这类「薄封装模块」也要拼地址，从本模块转出
+ * 可以少一层对 config.js 内部布局的依赖（两者指向同一个实现，不是第二份常量）。
+ */
+export { apiUrl };
+
+export class ApiError extends Error {
+  constructor({ status = 0, code = 'error', message = '请求失败', field = '', details = null } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.field = field;
+    /** 服务端附加的安全信息（如封禁理由、出错的字段名） */
+    this.details = details;
+  }
+}
+
+/** 把后端错误码翻译成用户能读懂的中文（服务端文案是英文且面向通用客户端） */
+const ERROR_TEXT = {
+  // v27：用户名只是可重名的昵称，登录标识只剩「邮箱」与「5–20 位账号 UID」
+  invalid_credentials: '邮箱/账号 UID 或密码不正确',
+  invalid_password: '当前密码不正确',
+  // v59：改密时新口令与原口令相同（服务端 400 password_unchanged）
+  password_unchanged: '新密码不能和原密码一样',
+  // 历史错误码：旧服务端注册时用户名唯一；v27 起允许重名，新服务端不再返回（留作兼容旧部署）
+  username_taken: '这个用户名已被占用',
+  terms_not_accepted: '需要先同意服务条款',
+  invalid_request: '输入不符合要求，请检查后重试',
+  rate_limited: '操作太频繁，请稍后再试',
+  unauthorized: '登录已过期，请重新登录',
+  recipient_not_found: '对方账号不存在',
+  payload_too_large: '消息太长了',
+  // v57：媒体配额 / 磁盘余量不足（上传接口 413）
+  quota_exceeded: '存储空间不够了：请清理一些媒体，或稍后再试',
+  queue_full: '对方信箱已满，请稍后再发',
+  bot_offline: 'Bot 当前不在线',
+  bot_unconfigured: '这个官方 Bot 还没有配置关键词或 API 回复',
+  bot_api_unavailable: '官方 Bot 的模型接口暂时不可用',
+  bot_limit_reached: 'Bot 数量已达上限（每人最多 10 个）',
+  id_taken: '这个账号 ID 已经被占用，换一个试试',
+  id_reserved: '这个账号 ID 是保留号段（官方/系统使用），换一个试试',
+  backup_limit_reached: '备份份数已达上限，请先删除旧备份',
+  conflict: '操作状态已变化，请刷新后重试',
+  not_found: '目标不存在或已被删除',
+  unsupported_media_type: '不支持的文件类型',
+  internal_error: '服务器出错了，请稍后重试',
+  network: '无法连接服务器，请检查网络或服务是否已启动',
+  /* ---- 群 ---- */
+  forbidden: '没有权限执行这个操作',
+  group_not_found: '群不存在，或你已不在这个群里',
+  not_group_member: '你不在这个群里',
+  group_full: '群成员已满，无法再加入',
+  group_limit_reached: '你创建的群数量已达上限',
+  muted: '你已被禁言，暂时不能发言',
+  recall_expired: '这条消息已不在服务端临时索引（本人超过 2 分钟，或服务重启过）',
+  recall_not_allowed: '没有撤回这条消息的权限（群管理员不能撤回群主）',
+  unsupported: '服务端不支持这个操作',
+  /* ---- 好友 / 私聊门禁（v13） ---- */
+  not_friend: '你们还不是好友：先加好友，对方同意后才能私聊',
+  friend_requests_closed: '对方关掉了好友申请',
+  cannot_add_bot: '这个 Bot 只接受主人的添加',
+  already_friends: '你们已经是好友了',
+  blocked: '对方已经把你拉黑（或你拉黑了对方）',
+  /* ---- 账号治理 / 人机验证 / 邮箱 ---- */
+  account_banned: '账号已被封禁',
+  pow_required: '需要先完成人机验证',
+  pow_invalid: '人机验证已失效，请重新验证',
+  email_taken: '这个邮箱已绑定其他账号',
+  disposable_email: '不支持一次性/临时邮箱，请换一个常用邮箱',
+  email_code_required: '请先获取并填写邮箱验证码',
+  email_code_invalid: '邮箱验证码错误或已过期',
+  smtp_not_configured: '平台还没有配置发信邮箱，暂时无法发送验证码',
+  smtp_send_failed: '验证邮件发送失败，请稍后再试或联系管理员',
+  /* ---- v15 账号找回 / 注销 ---- */
+  password_reset: '密码重置失败，请重试',
+  account_deletion: '注销申请失败，请重试',
+};
+
+export function humanError(err) {
+  if (err instanceof ApiError) {
+    if (err.code === 'account_banned') {
+      const reason = err.details && typeof err.details.reason === 'string' ? err.details.reason : '';
+      return reason ? `账号已被封禁：${reason}` : '账号已被封禁，请联系管理员';
+    }
+    return ERROR_TEXT[err.code] ?? err.message;
+  }
+  /**
+   * 各视图自己的 fetch 封装（如 suggestions.js 的 sugRequest）抛的是**普通 Error**，
+   * 只把服务端错误码挂在 `err.code` 上。以前这里直接回退 err.message，于是 429/400
+   * 会把服务端的英文 message（"too many suggestions..."）原样摊给用户。
+   * 只要 code 命中翻译表就翻成中文；不在表里的 code 仍走 message（本地抛的中文 Error 不受影响）。
+   */
+  if (err instanceof Error) {
+    const code = typeof err.code === 'string' ? err.code : '';
+    if (code && Object.prototype.hasOwnProperty.call(ERROR_TEXT, code)) return ERROR_TEXT[code];
+    return err.message;
+  }
+  return '未知错误';
+}
+
+/* -------------------------------- 会话存储 ------------------------------- */
+
+let nativeSessionFingerprint = '';
+
+export function readSession() {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.session);
+    if (!raw) {
+      clearNativeSession();
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.token !== 'string' || !parsed.token) {
+      clearNativeSession();
+      return null;
+    }
+    if (parsed.expiresAt && parsed.expiresAt <= Date.now()) {
+      window.localStorage.removeItem(STORAGE_KEYS.session);
+      clearNativeSession();
+      return null;
+    }
+    handoffSessionToNative(parsed);
+    return parsed;
+  } catch {
+    clearNativeSession();
+    return null;
+  }
+}
+
+function clearNativeSession() {
+  nativeSessionFingerprint = '';
+  try {
+    window.QiNiaoNative?.clearSession?.();
+  } catch {
+    /* Native background sync is optional. */
+  }
+}
+
+function handoffSessionToNative(session) {
+  try {
+    const bridge = window.QiNiaoNative;
+    if (!bridge) return;
+    const user = session?.user ?? {};
+    const sessionId = user.id ?? user.user_id ?? user.uid;
+    if (
+      typeof bridge.setSession !== 'function' ||
+      typeof session?.token !== 'string' ||
+      !session.token ||
+      sessionId === undefined ||
+      sessionId === null ||
+      String(sessionId).length === 0
+    ) {
+      clearNativeSession();
+      return;
+    }
+    const expiresAt = Number(session.expiresAt) || 0;
+    const fingerprint = `${session.token}\u0000${expiresAt}\u0000${String(sessionId)}`;
+    if (fingerprint === nativeSessionFingerprint) return;
+    bridge.setSession(session.token, expiresAt, String(sessionId));
+    nativeSessionFingerprint = fingerprint;
+  } catch {
+    nativeSessionFingerprint = '';
+    // Native background sync is optional; page authentication remains authoritative.
+  }
+}
+
+export function writeSession(session) {
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.session, JSON.stringify(session));
+  } catch {
+    /* 隐私模式下写不进去，退化为仅本次会话有效 */
+  }
+  handoffSessionToNative(session);
+  window.dispatchEvent(
+    new CustomEvent('ephemeral:session', {
+      detail: {
+        token: session?.token ?? null,
+        expiresAt: session?.expiresAt ?? null,
+        sessionId: session?.user?.id ?? session?.user?.user_id ?? session?.user?.uid ?? null,
+      },
+    }),
+  );
+}
+
+export function clearSession() {
+  try {
+    window.localStorage.removeItem(STORAGE_KEYS.session);
+  } catch {
+    /* ignore */
+  }
+  clearNativeSession();
+  window.dispatchEvent(new CustomEvent('ephemeral:session', { detail: { cleared: true } }));
+}
+
+export function getToken() {
+  return readSession()?.token ?? null;
+}
+
+function toSession(payload) {
+  const session = {
+    token: payload.access_token,
+    user: payload.user,
+    expiresAt: payload.expires_at ?? null,
+    // v15：冷静期内登录会取消注销，登录页据此给一次明确反馈
+    ...(payload.deletion_canceled === true ? { deletionCanceled: true } : {}),
+  };
+  writeSession(session);
+  return session;
+}
+
+/* --------------------------------- 请求 ---------------------------------- */
+
+/**
+ * 服务端滑动续期（v51）。
+ *
+ * 令牌签发超过 `ACCESS_TOKEN_REFRESH_MS` 后，任意一次带令牌的请求都会在响应头里
+ * 回一份新令牌（`X-Session-Token` + `X-Session-Expires-At`）。这里把它写回本地
+ * 会话，并广播 `ephemeral:session` —— actions.js 收到后同步内存里的 session，
+ * 避免后续 `writeSession(session)` 把旧令牌写回去。
+ *
+ * 只在「本地存的还是这次请求用的那枚令牌」时才覆盖：并行请求、已经采纳过更新
+ * 令牌、或者用户刚退出登录（本地会话已清空）这些情况下，晚到的响应不能回滚。
+ */
+function adoptRefreshedSession(response, usedToken) {
+  if (!usedToken) return;
+  const next = response.headers.get('X-Session-Token');
+  if (!next || next === usedToken) return;
+  const current = readSession();
+  if (!current || current.token !== usedToken) return;
+  const expiresAt = Number(response.headers.get('X-Session-Expires-At')) || current.expiresAt || null;
+  const session = { ...current, token: next, expiresAt };
+  writeSession(session);
+}
+
+async function request(path, { method = 'GET', body, token, timeout = 15000 } = {}) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  // v14/v37：设备指纹是限流主桶；服务端另有 IP 后备桶（仅认证入口，不存 IP）
+  const device = deviceHeaderValue();
+  if (device) headers[DEVICE_HEADER] = device;
+
+  let response;
+  let text;
+  try {
+    response = await fetch(apiUrl(path), {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+    // v51：先收下可能换发的新令牌（即使这次请求本身失败了，令牌本身仍是有效的）
+    adoptRefreshedSession(response, token);
+    // fetch resolves when headers arrive, so keep the timeout active through body consumption.
+    text = await response.text();
+  } catch (err) {
+    throw new ApiError({
+      code: 'network',
+      message: err instanceof Error && err.name === 'AbortError' ? '请求超时' : ERROR_TEXT.network,
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    throw new ApiError({
+      status: response.status,
+      code: data?.error ?? 'http_error',
+      message: data?.message ?? `请求失败 (${response.status})`,
+      field: data?.details?.field ?? '',
+      details: data?.details ?? null,
+    });
+  }
+  return data;
+}
+
+/* ------------------------------ 头像上传 ------------------------------ */
+
+const AVATAR_MAX_BYTES = 512 * 1024;
+const AVATAR_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/**
+ * 头像 URL。
+ * kind: 'user' | 'group' | 'bot' —— Bot 在 v10 起也是独立用户，有自己的头像。
+ */
+export function avatarUrl(kind, id, version) {
+  if (!id) return '';
+  const suffix = version ? `?v=${encodeURIComponent(String(version))}` : '';
+  const scope = kind === 'group' || kind === 'bot' ? kind : 'user';
+  return `/api/avatars/${scope}/${encodeURIComponent(id)}${suffix}`;
+}
+
+/**
+ * 资料卡背景图 URL（v75）。
+ * kind: 'user' | 'bot'；没有设置时接口 404，前端回退到渐变背景。
+ */
+export function profileCardUrl(kind, id, version) {
+  if (!id) return '';
+  const scope = kind === 'bot' ? 'bot' : 'user';
+  const suffix = version ? `?v=${encodeURIComponent(String(version))}` : '';
+  return `/api/profile-cards/${scope}/${encodeURIComponent(id)}${suffix}`;
+}
+
+/** 联系人偏好的本地主键：与 db.js#contactCk 同一口径 */
+export function contactCk(kind, id) {
+  return `${kind === 'group' ? 'group' : 'user'}:${id}`;
+}
+
+/**
+ * 直接 PUT 原始图片字节（不是 multipart）。
+ * 前端先按大小/类型拦一道，真正的类型判定仍然在服务端按 magic bytes 做。
+ */
+async function putImage(path, { token, file }) {
+  if (!file) throw new ApiError({ code: 'invalid_request', message: '请选择一张图片' });
+  if (!AVATAR_TYPES.has(file.type)) {
+    throw new ApiError({ code: 'unsupported_media_type', message: '头像只支持 PNG / JPEG / WebP / GIF' });
+  }
+
+  // v12：过大的头像先压缩，而不是直接拒绝（GIF 可能是动图，压缩器会原样返回）
+  let upload = file;
+  if (file.size > AVATAR_MAX_BYTES) {
+    try {
+      upload = await compressImage(file, { maxBytes: AVATAR_MAX_BYTES, maxDim: 1024, mime: 'image/webp' });
+    } catch {
+      upload = file;
+    }
+  }
+  if (upload.size > AVATAR_MAX_BYTES) {
+    throw new ApiError({
+      code: 'payload_too_large',
+      message: '头像不能超过 512KB（自动压缩后仍然过大，请换一张更小的图片）',
+    });
+  }
+
+  let response;
+  const device = deviceHeaderValue();
+  try {
+    response = await fetch(apiUrl(path), {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': upload.type || 'application/octet-stream',
+        ...(device ? { [DEVICE_HEADER]: device } : {}),
+      },
+      body: upload,
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+  } catch {
+    throw new ApiError({ code: 'network', message: ERROR_TEXT.network });
+  }
+
+  // v51：头像上传同样是鉴权请求，令牌够旧时也会带回新令牌
+  adoptRefreshedSession(response, token);
+
+  const text = await response.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    throw new ApiError({
+      status: response.status,
+      code: data?.error ?? 'http_error',
+      message: data?.message ?? `请求失败 (${response.status})`,
+      field: data?.details?.field ?? '',
+      details: data?.details ?? null,
+    });
+  }
+  return data;
+}
+
+export const api = {
+  /* ------------------------------ 认证 / 人机验证 ----------------------------- */
+
+  /** 平台认证能力自述：PoW 轮数与邮箱验证要求（登录页首屏会调） */
+  async authConfig() {
+    return request('/auth/config', { timeout: 8000 });
+  },
+
+  /** 领取 PoW 挑战（rounds 轮，每轮一个种子） */
+  async powChallenge() {
+    return request('/auth/pow/challenge', { method: 'POST', body: {}, timeout: 20000 });
+  },
+
+  /** 提交全部轮次的解，换一次性 proof */
+  async powVerify(id, nonces) {
+    return request('/auth/pow/verify', {
+      method: 'POST',
+      body: { id, nonces },
+      timeout: 20000,
+    });
+  },
+
+  /** 发送邮箱验证码（注册 / 验证码登录），必须带 pow_proof */
+  async sendEmailCode({ email, purpose, powProof }) {
+    return request('/auth/email/code', {
+      method: 'POST',
+      body: { email, purpose, pow_proof: powProof },
+      timeout: 30000,
+    });
+  },
+
+  async register({ username, password, email, emailCode, agreedToTerms, powProof }) {
+    const data = await request('/auth/register', {
+      method: 'POST',
+      body: {
+        username,
+        password,
+        email,
+        ...(emailCode ? { email_code: emailCode } : {}),
+        agreed_to_terms: agreedToTerms === true,
+        pow_proof: powProof,
+      },
+      timeout: 30000,
+    });
+    return toSession(data);
+  },
+
+  /**
+   * 密码登录：identifier 只能是**邮箱**或 **5–20 位账号 UID**。
+   *
+   * 用户名允许重名、可在设置页随时修改，因此不再作为登录标识
+   * （服务端 src/auth/store.ts#findByIdentifier：含 @ 当邮箱，纯数字当 UID）。
+   */
+  async login({ identifier, password, powProof }) {
+    const data = await request('/auth/login', {
+      method: 'POST',
+      body: { identifier, password, pow_proof: powProof },
+      timeout: 30000,
+    });
+    return toSession(data);
+  },
+
+  /** 邮箱验证码登录 */
+  async loginWithEmailCode({ email, code, powProof }) {
+    const data = await request('/auth/login', {
+      method: 'POST',
+      body: { mode: 'email_code', email, code, pow_proof: powProof },
+      timeout: 30000,
+    });
+    return toSession(data);
+  },
+
+  async me(token) {
+    const data = await request('/auth/me', { token });
+    return data.user;
+  },
+
+  /** v37：服务端登出（吊销当前 token；失败不阻塞本地退出） */
+  async logout(token) {
+    return request('/auth/logout', { method: 'POST', token, timeout: 10000 });
+  },
+
+  /* --------------------------- v15 忘记密码找回 --------------------------- */
+
+  /**
+   * 第一步：确认邮箱有没有账号（必须带 PoW proof）。
+   * 服务端只回 { exists, masked_email }，不回用户名 / ID。
+   */
+  async checkPasswordAccount({ email, powProof }) {
+    return request('/auth/password/exists', {
+      method: 'POST',
+      body: { email, pow_proof: powProof },
+      timeout: 30000,
+    });
+  },
+
+  /** 给已存在的账号发送重置密码验证码（必须带 PoW proof） */
+  async sendPasswordResetCode({ email, powProof }) {
+    return request('/auth/password/code', {
+      method: 'POST',
+      body: { email, pow_proof: powProof },
+      timeout: 30000,
+    });
+  },
+
+  /** 校验验证码并写入新密码（成功会让所有旧会话失效） */
+  async resetPassword({ email, code, newPassword, powProof }) {
+    return request('/auth/password/reset', {
+      method: 'POST',
+      body: { email, code, new_password: newPassword, pow_proof: powProof },
+      timeout: 30000,
+    });
+  },
+
+  /* ---------------------------- v59 修改密码 ---------------------------- */
+
+  /**
+   * 已登录改密（JWT + 当前口令 + PoW）。
+   *
+   * 成功时服务端会推进 password_changed_at（所有旧令牌失效）并回一枚**新令牌**，
+   * 由 actions.js#changeMyPassword 负责换进本地会话 + 重连实时通道。
+   */
+  async changePassword(token, { currentPassword, newPassword, powProof }) {
+    return request('/auth/password/change', {
+      method: 'POST',
+      token,
+      body: {
+        current_password: currentPassword,
+        new_password: newPassword,
+        pow_proof: powProof,
+      },
+      timeout: 30000,
+    });
+  },
+
+  /* ---------------------------- v63 修改昵称 ---------------------------- */
+
+  /**
+   * 改自己的昵称（= 用户名，PATCH /api/auth/profile，JWT）。
+   *
+   * v27 起用户名允许重名、也不再是登录标识（登录用邮箱或 5–20 位账号 UID），
+   * 所以这是纯资料接口：不需要唯一性检查，也不会换发令牌。
+   * 成功 200 回 `{ user }`（含 id/username/role 等）；校验失败 400 invalid_request + field=username。
+   */
+  async updateProfile(token, { username } = {}) {
+    return request('/auth/profile', { method: 'PATCH', token, body: { username } });
+  },
+
+  /* ---------------------------- v15 主动注销 ----------------------------- */
+
+  /** 给当前账号的绑定邮箱发送注销确认码（必须带 PoW proof） */
+  async sendDeletionCode(token, powProof) {
+    return request('/auth/account/deletion/code', {
+      method: 'POST',
+      token,
+      body: { pow_proof: powProof },
+      timeout: 30000,
+    });
+  },
+
+  /** 密码 + 邮箱验证码提交注销申请；24 小时内登录可取消 */
+  async requestAccountDeletion(token, { password, code, powProof }) {
+    return request('/auth/account/deletion/request', {
+      method: 'POST',
+      token,
+      body: { password, code, pow_proof: powProof },
+      timeout: 30000,
+    });
+  },
+
+  /** 显式取消注销申请（仍持有有效令牌时可用；重新登录也会取消） */
+  async cancelAccountDeletion(token) {
+    return request('/auth/account/deletion/cancel', { method: 'POST', token, body: {} });
+  },
+
+  /**
+   * 首次进入确认 / 自定义账号 ID（5–20 位十进制）。
+   * 不传 id = 保留系统分配的随机 ID，并标记为已确认。
+   */
+  async setIdentity(token, id) {
+    return request('/auth/identity', {
+      method: 'POST',
+      token,
+      body: id ? { id } : {},
+      timeout: 20000,
+    });
+  },
+
+  async uploadAvatar(token, file) {
+    return putImage('/avatars/user/me', { token, file });
+  },
+
+  async deleteAvatar(token) {
+    return request('/avatars/user/me', { method: 'DELETE', token });
+  },
+
+  async uploadGroupAvatar(token, groupId, file) {
+    return putImage(`/avatars/group/${encodeURIComponent(groupId)}`, { token, file });
+  },
+
+  async deleteGroupAvatar(token, groupId) {
+    return request(`/avatars/group/${encodeURIComponent(groupId)}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
+  /** Bot 头像（只有 Bot 主人能写） */
+  async uploadBotAvatar(token, botId, file) {
+    return putImage(`/avatars/bot/${encodeURIComponent(botId)}`, { token, file });
+  },
+
+  async deleteBotAvatar(token, botId) {
+    return request(`/avatars/bot/${encodeURIComponent(botId)}`, { method: 'DELETE', token });
+  },
+
+  /* -------------------------------- 邮箱绑定 -------------------------------- */
+
+  async getEmail(token) {
+    return request('/email', { token });
+  },
+
+  /** 发送绑定/换绑验证码（必须带 current password 二次确认） */
+  async sendBindCode(token, { email, password, powProof }) {
+    return request('/email/code', {
+      method: 'POST',
+      token,
+      body: { email, password, pow_proof: powProof },
+      timeout: 30000,
+    });
+  },
+
+  async bindEmail(token, { email, code, password }) {
+    return request('/email/bind', {
+      method: 'POST',
+      token,
+      body: { email, code, password },
+      timeout: 20000,
+    });
+  },
+
+  /* ------------------------- 备注 / 免打扰（v75） ------------------------- */
+
+  /** 拉取本人的云端偏好（备注 7 天副本；置顶 / 免打扰是账号级长期行） */
+  async getContactPrefs(token) {
+    return request('/contacts/prefs', { token, timeout: 10000 });
+  },
+
+  /**
+   * 写入一条联系人偏好。`patch` 认 note / muted / pinned（PATCH 语义，未出现的字段保持原值）：
+   * 置顶 / 免打扰是账号级长期设置（服务端约 10 年 TTL），备注副本仍是 7 天。
+   * kind = 'user' | 'group'
+   */
+  async putContactPref(token, kind, id, patch) {
+    return request(`/contacts/prefs/${kind === 'group' ? 'group' : 'user'}/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      token,
+      body: patch,
+    });
+  },
+
+  async deleteContactPref(token, kind, id) {
+    return request(`/contacts/prefs/${kind === 'group' ? 'group' : 'user'}/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
+  /* ---------------------------- 用户主页（v75） --------------------------- */
+
+  /** GET /api/users/:id?from=group:<gid> */
+  async getUserProfile(token, id, { from } = {}) {
+    const query = from ? `?from=${encodeURIComponent(from)}` : '';
+    return request(`/users/${encodeURIComponent(id)}${query}`, { token });
+  },
+
+  /**
+   * POST /api/users/identities —— 批量取公开身份（会话列表自愈）。
+   * 只用于刷新昵称 / 头像版本，不返回关系与私密设置。
+   */
+  async userIdentities(token, ids) {
+    return request('/users/identities', {
+      method: 'POST',
+      token,
+      body: { ids: Array.isArray(ids) ? ids : [] },
+      timeout: 10000,
+    });
+  },
+
+  /** 某个用户对当前 viewer 可见的动态 */
+  async getUserPosts(token, id, { limit = 20, before = 0 } = {}) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (before > 0) params.set('before', String(before));
+    return request(`/space/user/${encodeURIComponent(id)}?${params}`, { token });
+  },
+
+  /* --------------------------- 资料卡背景图（v75） ------------------------ */
+
+  async putProfileCard(token, { kind = 'user', id, file } = {}) {
+    const path =
+      kind === 'bot'
+        ? `/profile-cards/bot/${encodeURIComponent(id)}`
+        : '/profile-cards/user/me';
+    if (!file) throw new ApiError({ code: 'invalid_request', message: '请选择一张图片' });
+    const device = deviceHeaderValue();
+    let response;
+    try {
+      response = await fetch(apiUrl(path), {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': file.type || 'application/octet-stream',
+          ...(device ? { [DEVICE_HEADER]: device } : {}),
+        },
+        body: file,
+        cache: 'no-store',
+        credentials: 'omit',
+      });
+    } catch {
+      throw new ApiError({ code: 'network', message: ERROR_TEXT.network });
+    }
+    adoptRefreshedSession(response, token);
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!response.ok) {
+      throw new ApiError({
+        status: response.status,
+        code: data?.error ?? 'http_error',
+        message: data?.message ?? `请求失败 (${response.status})`,
+      });
+    }
+    return data;
+  },
+
+  async deleteProfileCard(token, { kind = 'user', id } = {}) {
+    const path =
+      kind === 'bot'
+        ? `/profile-cards/bot/${encodeURIComponent(id)}`
+        : '/profile-cards/user/me';
+    return request(path, { method: 'DELETE', token });
+  },
+
+  /** 清一条内容缓存映射（发送失败后重试前调用；服务端只清自己的） */
+  async clearMediaCacheKey(token, key) {
+    return request('/media/cache', { method: 'DELETE', token, body: { key } });
+  },
+
+  /* ---------------------------------- 管理 --------------------------------- */
+
+  async adminOverview(token) {
+    return request('/admin/overview', { token });
+  },
+
+  async adminSetPow(token, rounds) {
+    return request('/admin/pow', { method: 'POST', token, body: { rounds } });
+  },
+
+  async adminSaveSmtp(token, config) {
+    return request('/admin/smtp', { method: 'PUT', token, body: config, timeout: 20000 });
+  },
+
+  async adminClearSmtp(token) {
+    return request('/admin/smtp', { method: 'DELETE', token });
+  },
+
+  async adminTestSmtp(token, to) {
+    return request('/admin/smtp/test', { method: 'POST', token, body: { to }, timeout: 30000 });
+  },
+
+  async adminGrantAdmin(token, user) {
+    return request('/admin/admins', { method: 'POST', token, body: { user } });
+  },
+
+  async adminRevokeAdmin(token, id) {
+    return request(`/admin/admins/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  async adminUsers(token, query = '') {
+    const suffix = query ? `?q=${encodeURIComponent(query)}` : '';
+    return request(`/admin/users${suffix}`, { token });
+  },
+
+  async adminBanUser(token, id, reason) {
+    return request(`/admin/users/${encodeURIComponent(id)}/ban`, {
+      method: 'POST',
+      token,
+      body: { reason },
+    });
+  },
+
+  async adminUnbanUser(token, id) {
+    return request(`/admin/users/${encodeURIComponent(id)}/ban`, { method: 'DELETE', token });
+  },
+
+  async adminAudit(token) {
+    return request('/admin/audit', { token });
+  },
+
+  /* ------------------------ 站点下载链接（仅根管理员） ------------------------ */
+
+  /**
+   * 读「客户端下载链接」配置（含 platforms 枚举与最后修改人/时间）。
+   * 公开读取走 `/api/site/download`（站点 SPA 的下载页视图 `site/views/download.js`
+   * 直接 fetch，不进 api.js：官网首屏不能把整个聊天栈拉进来）。
+   */
+  async adminSiteDownload(token) {
+    return request('/admin/site/download', { token });
+  },
+
+  /**
+   * 保存下载链接：**整份替换**语义（与 src/site/store.ts 一致）。
+   * `links: []` = 全部隐藏（/download 于是显示「当前并没有任何客户端」）；
+   * 单个平台把 url 传空串 = 删掉这个平台。
+   */
+  async saveAdminSiteDownload(token, links) {
+    return request('/admin/site/download', { method: 'PUT', token, body: { links } });
+  },
+
+  /* ---------------------- 桥客户端下载链接（仅根管理员） ---------------------- */
+
+  /**
+   * 读「桥客户端下载链接」（docs/bridge-client.md §5）。
+   * 与客户端下载同一套整份替换语义，只是 key 换成 `site.bridge`；
+   * 公开读取走 `/api/site/bridge`（桥页面自己 fetch，不必进 api.js）。
+   */
+  async adminSiteBridge(token) {
+    return request('/admin/site/bridge', { token });
+  },
+
+  async saveAdminSiteBridge(token, links) {
+    return request('/admin/site/bridge', { method: 'PUT', token, body: { links } });
+  },
+
+  /* --------------------------- 站点统一 LLM（根管理员） --------------------------- */
+
+  /** 读当前站点 LLM 配置：永不含 Key 明文，只回 has_api_key + 末四位提示 */
+  async adminLlm(token) {
+    return request('/admin/llm', { token });
+  },
+
+  /**
+   * 保存站点 LLM 配置。
+   * api_key 省略 = 保持原 Key；传空串/null = 清空（与其它凭据字段同语义）。
+   */
+  async adminSaveLlm(token, config) {
+    return request('/admin/llm', { method: 'PUT', token, body: config, timeout: 20000 });
+  },
+
+  /** 清空站点 LLM 配置（客服 Bot 立刻变成「未配置」，不会继续瞎答） */
+  async adminClearLlm(token) {
+    return request('/admin/llm', { method: 'DELETE', token });
+  },
+
+  /** 拉模型列表：允许带草稿参数（先填 baseurl/key 再拉，不必先保存半成品） */
+  async adminLlmModels(token, draft = {}) {
+    return request('/admin/llm/models', { method: 'POST', token, body: draft, timeout: 30000 });
+  },
+
+  /** 测试连接：真的发一条最短请求，能回话才算通 */
+  async adminLlmTest(token, draft = {}) {
+    return request('/admin/llm/test', { method: 'POST', token, body: draft, timeout: 60000 });
+  },
+
+  /* -------------------- v24：Token 红包 / 站点 LLM 用户额度 -------------------- */
+
+  /**
+   * 我已领取的 Token 红包授权。
+   * Bot 设置里「模型来源 = Token 红包」用这份列表让主人挑一个绑上去。
+   * 后端在并行实现：失败时调用方要能优雅退化成手填授权 id。
+   */
+  async redpacketGrants(token) {
+    return request('/redpackets/grants', { token, timeout: 10000 });
+  },
+
+  /** 根管理员：用户额度列表 + 新用户默认限额（0 = 不限） */
+  async adminLlmQuota(token, { query = '', limit = 100, offset = 0 } = {}) {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (query) params.set('query', query);
+    return request(`/admin/llm/quota?${params.toString()}`, { token });
+  },
+
+  /** 根管理员：修改「新用户默认限额」 */
+  async saveAdminLlmQuotaDefault(token, { tokenLimit = 0, callLimit = 0 } = {}) {
+    return request('/admin/llm/quota', {
+      method: 'PUT',
+      token,
+      body: { token_limit: tokenLimit, call_limit: callLimit },
+      timeout: 20000,
+    });
+  },
+
+  /** 根管理员：给单个用户设限额（0 = 不限） */
+  async saveAdminLlmQuota(token, userId, { tokenLimit = 0, callLimit = 0 } = {}) {
+    return request(`/admin/llm/quota/${encodeURIComponent(userId)}`, {
+      method: 'PUT',
+      token,
+      body: { token_limit: tokenLimit, call_limit: callLimit },
+      timeout: 20000,
+    });
+  },
+
+  /** 根管理员：清除单用户覆盖，让它重新跟随默认限额（用量保留） */
+  async clearAdminLlmQuota(token, userId) {
+    return request(`/admin/llm/quota/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      token,
+      timeout: 20000,
+    });
+  },
+
+  /** 根管理员：把单用户「本月」用量清零（限额不动） */
+  async resetAdminLlmQuota(token, userId) {
+    return request(`/admin/llm/quota/${encodeURIComponent(userId)}/reset`, {
+      method: 'POST',
+      token,
+      body: {},
+      timeout: 20000,
+    });
+  },
+
+  async listBots(token) {
+    return request('/bots', { token });
+  },
+
+  async createBot(token, { name, kind, systemPrompt }) {
+    const body = { name, kind };
+    if (systemPrompt !== undefined) body.system_prompt = systemPrompt;
+    return request('/bots', { method: 'POST', token, body });
+  },
+
+  async updateBot(
+    token,
+    id,
+    { name, bio, showBadge, uid, systemPrompt, replyMode, apiBaseUrl, apiModel, apiKey } = {},
+  ) {
+    const body = {};
+    if (name !== undefined) body.name = name;
+    if (bio !== undefined) body.bio = bio;
+    if (showBadge !== undefined) body.show_badge = showBadge;
+    // `id` 是一次性自定义 UID（服务端只允许改一次，改完旧接入地址失效）
+    if (uid !== undefined) body.id = uid;
+    if (systemPrompt !== undefined) body.system_prompt = systemPrompt;
+    if (replyMode !== undefined) body.reply_mode = replyMode;
+    if (apiBaseUrl !== undefined) body.api_base_url = apiBaseUrl;
+    if (apiModel !== undefined) body.api_model = apiModel;
+    if (apiKey !== undefined) body.api_key = apiKey;
+    return request(`/bots/${encodeURIComponent(id)}`, { method: 'PATCH', token, body });
+  },
+
+  async deleteBot(token, id) {
+    return request(`/bots/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  /* ------------------- Bot 作为一等用户的可配置项（v13） ------------------- */
+
+  /**
+   * 读 Bot 的可配置项：可被搜索 / 好友申请策略 / 在线状况 / 被戳文案。
+   * 服务端只允许 Bot 主人访问，跨账号 404。
+   */
+  async botSettings(token, id) {
+    return request(`/bots/${encodeURIComponent(id)}/settings`, { token });
+  },
+
+  /**
+   * 读取 Bot 的公开指令配置；服务端会检查主人、好友或共同群聊权限。
+   */
+  async botCommands(token, id) {
+    return request(`/bots/${encodeURIComponent(id)}/commands`, { token });
+  },
+
+  /**
+   * 改 Bot 的可配置项。
+   * @param {{ discoverable?: boolean, friendPolicy?: string, pokeEnabled?: boolean,
+   *           typingEnabled?: boolean, commands?: { prefix: string, items: Array<{text: string, description?: string}>, require_mention: boolean },
+   *           presence?: { mode?: string, state?: string, text?: string|null, emoji?: string|null },
+   *           pokePrefix?: string|null, pokeText?: string|null,
+   *           onebotFriendRequests?: boolean }} patch
+   */
+  async updateBotSettings(token, id, patch = {}) {
+    const body = {};
+    if (patch.discoverable !== undefined) body.discoverable = patch.discoverable;
+    if (patch.friendPolicy !== undefined) body.friend_policy = patch.friendPolicy;
+    if (patch.pokePrefix !== undefined) body.poke_prefix = patch.pokePrefix;
+    if (patch.pokeText !== undefined) body.poke_text = patch.pokeText;
+    if (patch.pokeEnabled !== undefined) body.poke_enabled = patch.pokeEnabled;
+    if (patch.typingEnabled !== undefined) body.typing_enabled = patch.typingEnabled;
+    if (patch.commands !== undefined) body.commands = patch.commands;
+    // v31：是否允许 OneBot 接入方处理好友申请（只对 onebot 类型有意义）
+    if (patch.onebotFriendRequests !== undefined) {
+      body.onebot_friend_requests = patch.onebotFriendRequests;
+    }
+    if (patch.presence !== undefined) {
+      const presence = {};
+      if (patch.presence.mode !== undefined) presence.mode = patch.presence.mode;
+      if (patch.presence.state !== undefined) presence.state = patch.presence.state;
+      if (patch.presence.text !== undefined) presence.text = patch.presence.text;
+      if (patch.presence.emoji !== undefined) presence.emoji = patch.presence.emoji;
+      body.presence = presence;
+    }
+    // AI 配置（只有 compressPercent 可由主人改；site_llm 是平台给客服 Bot 的标记）
+    if (patch.ai !== undefined) body.ai = patch.ai;
+    return request(`/bots/${encodeURIComponent(id)}/settings`, {
+      method: 'PATCH',
+      token,
+      body,
+    });
+  },
+
+  /* --------------------------- 官方 Bot 关键词规则 --------------------------- */
+
+  async listBotRules(token, id) {
+    return request(`/bots/${encodeURIComponent(id)}/rules`, { token });
+  },
+
+  async createBotRule(token, id, rule) {
+    return request(`/bots/${encodeURIComponent(id)}/rules`, { method: 'POST', token, body: rule });
+  },
+
+  async updateBotRule(token, id, ruleId, rule) {
+    return request(`/bots/${encodeURIComponent(id)}/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'PATCH',
+      token,
+      body: rule,
+    });
+  },
+
+  async deleteBotRule(token, id, ruleId) {
+    return request(`/bots/${encodeURIComponent(id)}/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
+  /** 无状态显式对话：messages 只允许 user/assistant，system 只能来自 Bot 配置 */
+  async chatWithBot(token, id, messages) {
+    return request(`/bots/${encodeURIComponent(id)}/chat`, {
+      method: 'POST',
+      token,
+      body: { messages },
+      timeout: 60000,
+    });
+  },
+
+  async listBackups(token) {
+    return request('/backups', { token });
+  },
+
+  async deleteBackup(token, id) {
+    return request(`/backups/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  /**
+   * 把「这份备份引用到的媒体」钉在备份上（v18）。
+   *
+   * 备份里只有媒体 id + 服务端地址，二进制仍由 /api/media/:id 提供；钉住期间这些媒体
+   * 过期也不删，直到备份被删除或到期。ids 只包含**自己上传过**的媒体，不含内容。
+   * 服务端一次最多 500 个，调用方（backup.js）负责分批。
+   */
+  async pinBackupMedia(token, backupId, ids) {
+    return request('/media/pin', { method: 'POST', token, body: { backup_id: backupId, ids } });
+  },
+
+  /* --------------------------------- 群 ---------------------------------- */
+  /* 群相关接口的完整语义见 src/groups/routes.ts；这里只做一一对应的薄封装。 */
+
+  async createGroup(token, { name, members } = {}) {
+    const body = { name };
+    if (Array.isArray(members) && members.length > 0) body.members = members;
+    return request('/groups', { method: 'POST', token, body });
+  },
+
+  async listGroups(token) {
+    return request('/groups', { token });
+  },
+
+  async getGroup(token, id) {
+    return request(`/groups/${encodeURIComponent(id)}`, { token });
+  },
+
+  async listGroupMembers(token, id) {
+    return request(`/groups/${encodeURIComponent(id)}/members`, { token });
+  },
+
+  async updateGroup(token, id, { name, announcement, mutedAll, searchable } = {}) {
+    const body = {};
+    if (name !== undefined) body.name = name;
+    if (announcement !== undefined) body.announcement = announcement;
+    if (mutedAll !== undefined) body.muted_all = mutedAll;
+    if (searchable !== undefined) body.searchable = searchable;
+    return request(`/groups/${encodeURIComponent(id)}`, { method: 'PATCH', token, body });
+  },
+
+  async disbandGroup(token, id) {
+    return request(`/groups/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  async addGroupMember(token, id, userId, message = '') {
+    const body = { user_id: userId };
+    if (message) body.message = message;
+    return request(`/groups/${encodeURIComponent(id)}/members`, {
+      method: 'POST',
+      token,
+      body,
+    });
+  },
+
+  async updateGroupMember(token, id, userId, { card, title } = {}) {
+    const body = {};
+    if (card !== undefined) body.card = card;
+    if (title !== undefined) body.title = title;
+    return request(`/groups/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      token,
+      body,
+    });
+  },
+
+  async removeGroupMember(token, id, userId) {
+    return request(`/groups/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
+  async leaveGroup(token, id) {
+    return request(`/groups/${encodeURIComponent(id)}/leave`, { method: 'POST', token, body: {} });
+  },
+
+  async banGroupMember(token, id, { userId, duration }) {
+    return request(`/groups/${encodeURIComponent(id)}/ban`, {
+      method: 'POST',
+      token,
+      body: { user_id: userId, duration },
+    });
+  },
+
+  async setGroupWholeBan(token, id, enable) {
+    return request(`/groups/${encodeURIComponent(id)}/whole-ban`, {
+      method: 'POST',
+      token,
+      body: { enable },
+    });
+  },
+
+  async setGroupAdmin(token, id, { userId, enable }) {
+    return request(`/groups/${encodeURIComponent(id)}/admins`, {
+      method: 'POST',
+      token,
+      body: { user_id: userId, enable },
+    });
+  },
+
+  async addGroupBot(token, id, botId) {
+    return request(`/groups/${encodeURIComponent(id)}/bots`, {
+      method: 'POST',
+      token,
+      body: { bot_id: botId },
+    });
+  },
+
+  async removeGroupBot(token, id, botId) {
+    return request(`/groups/${encodeURIComponent(id)}/bots/${encodeURIComponent(botId)}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
+  async recallMessage(token, id) {
+    return request('/messages/recall', { method: 'POST', token, body: { id } });
+  },
+
+  /**
+   * v87：按会话拉取「总包」（单会话一次 HTTP，不分页）。
+   *
+   * 用 GET 而不是 POST 是硬要求：服务端 `src/http/compress.ts` 只对 **GET 的 JSON**
+   * 开 brotli/gzip，一个会话最多 4000 行、响应可能几 MB，POST 会把压缩白白丢掉。
+   * 超时显式给到 45s —— request() 默认 15s 在慢网下会把「包大」误判成超时。
+   * 失败由 actions.js#startConversationSync 中止整轮同步，同一轮不自动重试。
+   *
+   * @param {string} token
+   * @param {'dm'|'group'} kind
+   * @param {string} id 裸号码：私聊对端 UID / 群号（会话键的 group: 前缀由调用方去掉）
+   */
+  async syncConversation(token, kind, id) {
+    const type = kind === 'group' ? 'group' : 'dm';
+    return request(
+      `/messages/sync?kind=${encodeURIComponent(type)}&id=${encodeURIComponent(String(id ?? ''))}`,
+      { token, timeout: 45000 },
+    );
+  },
+
+  /**
+   * v88：一次批量「增量判定」（`GET /api/messages/sync/delta`）。
+   *
+   * 客户端把**所有**会话连同「该会话本机最后一条消息的时间戳」一次交上去，服务端逐会话
+   * 决定 `mode: 'direct'`（增量不大，行已经内联在响应里；**没有新行时也是 direct + 空
+   * items**，客户端不会为它白拉总包）还是 `mode: 'bundle'`（量大 / 落后超过 7 天 / 本机
+   * 不知道进度，再去 `syncConversation()` 拉那个会话的总包）。
+   *
+   * 为什么是 GET：与 `syncConversation` 同一个理由 —— 服务端只压 GET 的 JSON，
+   * 一次响应可能内联好几个会话的增量。URL 里只有会话 id 与时间戳，没有任何消息内容；
+   * 服务端限制一次最多 120 个会话，调用方按这个上限分批（见 actions.js#runConversationSync）。
+   *
+   * @param {string} token
+   * @param {Array<{kind: 'dm'|'group', id: string, since: number}>} conversations
+   * @param {number} [limit] 单会话直发上限（缺省用服务端 `SYNC_DIRECT_MAX_ROWS`）
+   * @returns {Promise<{now: number, ttl_ms: number, conversations: object[]}>}
+   */
+  async syncDelta(token, conversations, limit) {
+    const list = Array.isArray(conversations) ? conversations : [];
+    if (list.length === 0) return { now: 0, ttl_ms: 0, conversations: [] };
+    const encoded = list
+      .map((conv) => {
+        const kind = conv?.kind === 'group' ? 'group' : 'dm';
+        const id = String(conv?.id ?? '');
+        const since = Math.max(0, Math.floor(Number(conv?.since) || 0));
+        return `${kind}:${id}:${since}`;
+      })
+      .join(',');
+    const suffix = Number(limit) > 0 ? `&limit=${Math.floor(Number(limit))}` : '';
+    return request(`/messages/sync/delta?c=${encodeURIComponent(encoded)}${suffix}`, {
+      token,
+      timeout: 45000,
+    });
+  },
+
+  /* ------------------------------ 聚合搜索 ------------------------------ */
+
+  /**
+   * 聚合搜索：用户 / Bot / 群并列返回。
+   * scope: 'all' | 'users' | 'groups'；q 不足 2 字符时服务端返回空结果。
+   */
+  async search(token, q, scope = 'all') {
+    const query = encodeURIComponent(String(q ?? '').trim());
+    const kind = scope === 'users' || scope === 'groups' ? scope : 'all';
+    return request(`/search?q=${query}&scope=${kind}`, { token });
+  },
+
+  /** 用户 / Bot 资料卡（不含邮箱、角色、封禁字段） */
+  async userProfile(token, id) {
+    return request(`/users/${encodeURIComponent(id)}`, { token });
+  },
+
+  /* -------------------------- 好友 / 拉黑 / 设置 -------------------------- */
+
+  async friendOverview(token) {
+    return request('/friends', { token });
+  },
+
+  async sendFriendRequest(token, { userId, email, qrToken, message } = {}) {
+    const body = {};
+    if (userId !== undefined) body.user_id = userId;
+    if (email !== undefined) body.email = email;
+    if (qrToken !== undefined) body.qr_token = qrToken;
+    if (message !== undefined) body.message = message;
+    return request('/friends/requests', { method: 'POST', token, body });
+  },
+
+  /** action: 'accept' | 'reject' | 'block' */
+  async decideFriendRequest(token, id, action) {
+    if (!['accept', 'reject', 'block'].includes(action)) {
+      throw new ApiError({ code: 'invalid_request', message: '未知的好友申请操作' });
+    }
+    return request(`/friends/requests/${encodeURIComponent(id)}/${action}`, {
+      method: 'POST',
+      token,
+      body: {},
+    });
+  },
+
+  async cancelFriendRequest(token, id) {
+    return request(`/friends/requests/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  async removeFriend(token, id) {
+    return request(`/friends/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  async blockUser(token, id) {
+    return request('/blocks', { method: 'POST', token, body: { user_id: id } });
+  },
+
+  async unblockUser(token, id) {
+    return request(`/blocks/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  async friendSettings(token) {
+    return request('/friends/settings', { token });
+  },
+
+  async updateFriendSettings(token, patch) {
+    return request('/friends/settings', { method: 'PATCH', token, body: patch });
+  },
+
+  async createFriendQr(token) {
+    return request('/friends/qr', { method: 'POST', token, body: {} });
+  },
+
+  /* --------------------------- 群邀请 / 审核 / 拉黑 --------------------------- */
+
+  async groupInvites(token) {
+    return request('/groups/invites', { token });
+  },
+
+  async acceptGroupInvite(token, id) {
+    return request(`/groups/invites/${encodeURIComponent(id)}/accept`, {
+      method: 'POST',
+      token,
+      body: {},
+    });
+  },
+
+  async declineGroupInvite(token, id) {
+    return request(`/groups/invites/${encodeURIComponent(id)}/decline`, {
+      method: 'POST',
+      token,
+      body: {},
+    });
+  },
+
+  async requestJoinGroup(token, id, reason) {
+    return request(`/groups/${encodeURIComponent(id)}/join-requests`, {
+      method: 'POST',
+      token,
+      body: { reason },
+    });
+  },
+
+  async groupAccessRequests(token, id) {
+    return request(`/groups/${encodeURIComponent(id)}/access-requests`, { token });
+  },
+
+  async approveGroupAccess(token, id, note) {
+    return request(`/groups/access/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      token,
+      body: note ? { note } : {},
+    });
+  },
+
+  async rejectGroupAccess(token, id, note) {
+    return request(`/groups/access/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+      token,
+      body: note ? { note } : {},
+    });
+  },
+
+  async groupJoinRule(token, id) {
+    return request(`/groups/${encodeURIComponent(id)}/join-rule`, { token });
+  },
+
+  async updateGroupJoinRule(token, id, rule) {
+    return request(`/groups/${encodeURIComponent(id)}/join-rule`, {
+      method: 'PATCH',
+      token,
+      body: rule,
+    });
+  },
+
+  async groupBlocks(token, id) {
+    return request(`/groups/${encodeURIComponent(id)}/blocks`, { token });
+  },
+
+  async blockGroupUser(token, id, userId) {
+    return request(`/groups/${encodeURIComponent(id)}/blocks`, {
+      method: 'POST',
+      token,
+      body: { user_id: userId },
+    });
+  },
+
+  async unblockGroupUser(token, id, userId) {
+    return request(`/groups/${encodeURIComponent(id)}/blocks/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
+  /* ------------------------- 富媒体内容缓存（v17） ------------------------- */
+
+  /**
+   * 「上传/压缩前先问服务器有没有」。
+   *
+   * 键的格式见 public/assets/js/hash.js（与服务端 src/media/cache.ts 一致）：
+   *   `<pipeline>|sha256|sha512|字节数`
+   * 命中的媒体有效期会被服务端推到 now + 7 天。
+   *
+   * @param {string} token
+   * @param {string[]} keys 1–32 个内容键
+   * @returns {Promise<{ checked: number, hits: Array<{ key: string, media: object }> }>}
+   */
+  async mediaCacheLookup(token, keys) {
+    return request('/media/cache', {
+      method: 'POST',
+      token,
+      body: { keys: Array.isArray(keys) ? keys : [keys] },
+      // 探测必须够快：慢到超过用户耐心就不如直接上传
+      timeout: 8000,
+    });
+  },
+
+  /**
+   * 查一次后台语音转码任务（v53，见 media/voiceJobs.ts）。
+   * 返回 `{ status: 'pending'|'done'|'failed', elapsed_ms, media?, reason? }`；
+   * 任务丢了（进程重启 / 过期 / 不是自己的）是 404，调用方按「压不了」降级。
+   */
+  async voiceJob(token, id) {
+    return request(`/media/voice-jobs/${encodeURIComponent(id)}`, { token, timeout: 10000 });
+  },
+
+  /**
+   * 取一条「短时签名下载链接」（v81）。
+   *
+   * 返回 `{ url, expires_at, name, size, mime }`：url 是 `/api/media/:id?exp=…&sig=…&dl=1`，
+   * 只对这一个媒体有效、默认 3–5 分钟过期、强制 attachment。前端把它交给 `<a download>`
+   * 或地址栏，由浏览器原生下载器负责进度与断点续传（不必先读成 blob）。
+   */
+  async mediaDownloadUrl(token, id) {
+    return request(`/media/${encodeURIComponent(id)}/download-url`, {
+      method: 'POST',
+      body: {},
+      token,
+      timeout: 10000,
+    });
+  },
+
+  /** 取一条短时签名的内联媒体 URL，让 img/audio 原生流式接收。 */
+  async mediaViewUrl(token, id) {
+    return request(`/media/${encodeURIComponent(id)}/view-url`, {
+      method: 'POST',
+      body: {},
+      token,
+      timeout: 10000,
+    });
+  },
+
+  /* -------------------------------- 动态（空间） ------------------------------- */
+
+  async spaceFeed(token, { before, limit = 20 } = {}) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (before) params.set('before', String(before));
+    return request(`/space/feed?${params.toString()}`, { token });
+  },
+
+  async spaceUser(token, id, { before } = {}) {
+    const suffix = before ? `?before=${encodeURIComponent(String(before))}` : '';
+    return request(`/space/users/${encodeURIComponent(id)}${suffix}`, { token });
+  },
+
+  async createSpacePost(token, { body, visibility, mediaIds } = {}) {
+    const payload = { body: body ?? '', visibility: visibility ?? 'friends' };
+    if (Array.isArray(mediaIds)) payload.media_ids = mediaIds;
+    return request('/space/posts', { method: 'POST', token, body: payload, timeout: 20000 });
+  },
+
+  async updateSpacePost(token, id, { body, visibility, mediaIds } = {}) {
+    const payload = {};
+    if (body !== undefined) payload.body = body;
+    if (visibility !== undefined) payload.visibility = visibility;
+    if (Array.isArray(mediaIds)) payload.media_ids = mediaIds;
+    return request(`/space/posts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      token,
+      body: payload,
+    });
+  },
+
+  async deleteSpacePost(token, id) {
+    return request(`/space/posts/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  async likeSpacePost(token, id, liked = true) {
+    return request(`/space/posts/${encodeURIComponent(id)}/like`, {
+      method: liked ? 'POST' : 'DELETE',
+      token,
+      body: liked ? {} : undefined,
+    });
+  },
+
+  async spaceComments(token, id) {
+    return request(`/space/posts/${encodeURIComponent(id)}/comments`, { token });
+  },
+
+  async addSpaceComment(token, id, body) {
+    return request(`/space/posts/${encodeURIComponent(id)}/comments`, {
+      method: 'POST',
+      token,
+      body: { body },
+    });
+  },
+
+  async deleteSpaceComment(token, id) {
+    return request(`/space/comments/${encodeURIComponent(id)}`, { method: 'DELETE', token });
+  },
+
+  /**
+   * 动态图片上传：与 media.js 的 uploadMedia 同一端点，额外支持进度回调。
+   * 用 XHR 是因为只有它能拿到上传进度。
+   */
+  uploadMedia(token, file, { onProgress } = {}) {
+    return new Promise((resolve, reject) => {
+      if (!file || typeof file.size !== 'number' || file.size === 0) {
+        reject(new ApiError({ code: 'invalid_request', message: '没有可上传的文件' }));
+        return;
+      }
+      const form = new FormData();
+      form.append('file', file, file.name || 'image');
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', apiUrl('/media/upload'), true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('Accept', 'application/json');
+      const device = deviceHeaderValue();
+      if (device) xhr.setRequestHeader(DEVICE_HEADER, device);
+      xhr.timeout = 15 * 60 * 1000;
+      xhr.responseType = 'text';
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable || event.total <= 0) return;
+        onProgress?.(Math.min(1, event.loaded / event.total));
+      };
+      xhr.onload = () => {
+        let data = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data?.media?.id) {
+          onProgress?.(1);
+          resolve(data.media);
+          return;
+        }
+        reject(
+          new ApiError({
+            status: xhr.status,
+            code: data?.error ?? 'http_error',
+            message: data?.message ?? `上传失败 (${xhr.status})`,
+          }),
+        );
+      };
+      xhr.onerror = () => reject(new ApiError({ code: 'network', message: '上传失败：网络中断' }));
+      xhr.ontimeout = () => reject(new ApiError({ code: 'network', message: '上传超时' }));
+      xhr.send(form);
+    });
+  },
+};

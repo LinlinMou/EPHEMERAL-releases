@@ -1,0 +1,13 @@
+tools/
+node_modules/
+.env
+*.apk
+*.exe
+*.deb
+*.tar.gz
+dist/
+
+run/
+run-*/
+dist-*/
+

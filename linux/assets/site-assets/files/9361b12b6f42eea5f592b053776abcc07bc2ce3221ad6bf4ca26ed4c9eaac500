@@ -1,0 +1,277 @@
+/**
+ * 聊天记录（合并转发）的展示层：消息流里的卡片 + 点开的详情弹窗。
+ *
+ * 两条硬约束：
+ *   1) **文本一律 textContent**（el 的 `text` 属性），节点正文来自别人机器上的快照，
+ *      把它当 HTML 插进 DOM 等于把 XSS 的入口开在转发路径上；
+ *   2) **媒体只走 attachment.js**（imageBubble / voiceBubble / fileBubble）——
+ *      它们内部用带 JWT 的 fetch 换成 blob: URL，这里再写一套 <img src> 就会绕开鉴权。
+ *
+ * 详情弹窗直接复用 components/dialog.js：Esc / 点击遮罩 / 焦点陷阱 / 退出登录时
+ * 统一关闭（main.js 的 closeAllOverlays）这些行为都不必重写一遍。
+ */
+
+import { el, fmtClock, fmtFull } from '../dom.js';
+import { avatarUrl } from '../api.js';
+import { icon } from '../icons.js';
+import { avatar } from './avatar.js';
+import { openDialog } from './dialog.js';
+import { fileBubble, imageBubble, voiceBubble } from './attachment.js';
+import { forwardItemPreview, forwardMediaLabel, forwardMetaOf } from '../forward.js';
+
+/** 卡片里最多预览几条（再多就只是把气泡撑高，用户反正要点开看全部） */
+const CARD_PREVIEW_ROWS = 3;
+
+/** 节点正文的单行摘要（卡片用；媒体节点退回占位文案） */
+function itemLineOf(item) {
+  const text = typeof item.text === 'string' ? item.text.trim() : '';
+  if (text) return text;
+  const media = Array.isArray(item.media) ? item.media : [];
+  return media.map(forwardMediaLabel).filter(Boolean).join(' ') || '（空内容）';
+}
+
+/* -------------------------------- 消息流卡片 ------------------------------- */
+
+/**
+ * 气泡里的「聊天记录」卡片。点击卡片打开详情（openForwardView）。
+ *
+ * @param {object} message forward 消息（store 数组里的同一引用）
+ * @returns {HTMLElement}
+ */
+export function renderForwardCard(message) {
+  const meta = forwardMetaOf(message);
+  const root = el('div', {
+    class: 'fwd-card',
+    tabindex: '0',
+    role: 'button',
+    'aria-label': `${meta.title}，共 ${meta.count} 条，点击查看`,
+  });
+
+  root.append(
+    el(
+      'div',
+      { class: 'fwd-card__head' },
+      el('span', { class: 'fwd-card__mark' }, icon('message-square', { size: 14 })),
+      el('span', { class: 'fwd-card__title', text: meta.title }),
+      el('span', { class: 'fwd-card__count', text: `${meta.count} 条` }),
+    ),
+  );
+
+  if (meta.source) {
+    root.append(el('p', { class: 'fwd-card__source', text: `来自 ${meta.source}` }));
+  }
+
+  const list = el('ul', { class: 'fwd-card__list' });
+  if (meta.items.length === 0) {
+    // 卡片不能因为「内容读不出来」就变成一张空白框：说清楚发生了什么
+    list.append(
+      el('li', { class: 'fwd-card__row fwd-card__row--empty', text: '（内容不可用，可能来自旧版本客户端）' }),
+    );
+  } else {
+    for (const item of meta.items.slice(0, CARD_PREVIEW_ROWS)) {
+      list.append(
+        el(
+          'li',
+          { class: 'fwd-card__row' },
+          el('span', { class: 'fwd-card__name', text: item.name }),
+          el('span', { class: 'fwd-card__text', text: itemLineOf(item) }),
+        ),
+      );
+    }
+  }
+  root.append(list);
+
+  if (meta.items.length > CARD_PREVIEW_ROWS) {
+    root.append(
+      el('p', { class: 'fwd-card__more', text: `还有 ${meta.items.length - CARD_PREVIEW_ROWS} 条…` }),
+    );
+  }
+  root.append(
+    el('div', { class: 'fwd-card__foot' }, icon('chevron-right', { size: 12 }), '查看全部'),
+  );
+
+  root.addEventListener('click', () => openForwardView(message));
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    openForwardView(message);
+  });
+  return root;
+}
+
+/* --------------------------------- 详情弹窗 -------------------------------- */
+
+/**
+ * 媒体节点 -> 附件 DOM。
+ *
+ * attachment.js 只认「平台媒体 id」（body 里的 uuid）。节点里的媒体引用有两种形态：
+ *   - media_id：平台媒体（可以走带鉴权的 blob 通道）；
+ *   - url：第三方/OneBot 外链（不能走 blob 通道，只能给一个安全的外链卡片）。
+ * 两种都要能看，所以这里分流，而不是硬塞进 imageBubble 得到一个永远转圈的图片框。
+ */
+function mediaNodeOf(ref, item, owner) {
+  const mediaId = typeof ref.media_id === 'string' ? ref.media_id : '';
+  if (!mediaId) return externalMediaNodeOf(ref);
+
+  /**
+   * 合成一条「像消息」的对象交给附件组件：
+   * body 必须是媒体 id、meta 字段名沿用消息契约（name/size/mime/durationMs）。
+   * peerId 传原会话：本机媒体缓存按会话归档，清理缓存页才解释得清这些文件属于谁。
+   */
+  const pseudo = {
+    id: `${String(owner?.id ?? 'forward')}:${item.time}:${mediaId}`,
+    peerId: typeof owner?.peerId === 'string' ? owner.peerId : '',
+    type: ref.type,
+    body: mediaId,
+    meta: {
+      name: typeof ref.name === 'string' ? ref.name : '',
+      size: Number(ref.size) || 0,
+      mime: typeof ref.mime === 'string' ? ref.mime : '',
+      durationMs: Number(ref.duration_ms) || 0,
+    },
+  };
+
+  if (ref.type === 'image') return el('div', { class: 'fwd-view__media' }, imageBubble(pseudo));
+  if (ref.type === 'audio') return el('div', { class: 'fwd-view__media fwd-view__media--voice' }, voiceBubble(pseudo));
+  return el('div', { class: 'fwd-view__media fwd-view__media--file' }, fileBubble(pseudo));
+}
+
+/** 外链媒体：不可用时给出降级占位，可用时给一个安全的新窗口链接 */
+function externalMediaNodeOf(ref) {
+  const label = forwardMediaLabel(ref);
+  const url = typeof ref.url === 'string' ? ref.url : '';
+  if (!/^https?:\/\//i.test(url)) {
+    return el('p', { class: 'fwd-view__text fwd-view__text--muted', text: `${label}（附件不可用）` });
+  }
+  return el(
+    'a',
+    {
+      class: 'fwd-view__link',
+      href: url,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      title: url,
+    },
+    icon('link', { size: 12 }),
+    label,
+  );
+}
+
+/** 单个节点（头像 + 名字 + 时间 + 正文/媒体） */
+function forwardItemNodeOf(item, owner) {
+  const kind = item.kind === 'bot' ? 'bot' : item.kind === 'system' ? 'system' : 'user';
+  const row = el('div', { class: 'fwd-view__item', dataset: { kind: item.kind } });
+
+  /**
+   * 头像（v77）：**按节点里客户端给的 UID 直接尝试拉取**，不要求这个 UID 是本机好友、
+   * 甚至不要求它真实存在。
+   *
+   * 原先这里不传 src，理由是「快照里没有 avatar_updated_at，请求只会 404」——
+   * 但平台头像接口是 `GET /api/avatars/<kind>/<id>`（不带版本号也能取到最新图，见
+   * src/avatars/routes.ts）。合并转发的节点里 `from` 就是发送者 UID（服务端只做长度截断，
+   * 不校验真伪），第三方客户端/OneBot 侧传来的也可能是假的；真实存在就显示头像，
+   * 不存在就 404 —— components/avatar.js 会自动把 `<img>` 摘掉、露出渐变回退，
+   * 不会出现破图，也不该因为「可能是假的」就提前放弃。
+   * system 节点没有账号身份，不请求。
+   */
+  const fromId = typeof item.from === 'string' ? item.from.trim() : '';
+  const avatarSrc =
+    kind === 'system' || !fromId ? '' : avatarUrl(kind === 'bot' ? 'bot' : 'user', fromId);
+
+  row.append(
+    avatar({
+      name: item.name,
+      // 用 from 当色相种子：同一个人在这份记录里的每一行都是同一个颜色
+      seed: fromId || item.name,
+      kind,
+      size: 'sm',
+      ...(avatarSrc ? { src: avatarSrc } : {}),
+      showBadge: kind === 'bot',
+    }),
+  );
+
+  const main = el('div', { class: 'fwd-view__main' });
+  main.append(
+    el(
+      'div',
+      { class: 'fwd-view__meta' },
+      el('span', { class: 'fwd-view__name', text: item.name }),
+      el('time', { class: 'fwd-view__time', text: fmtClock(item.time), title: fmtFull(item.time) }),
+    ),
+  );
+
+  const content = el('div', { class: 'fwd-view__content' });
+  const media = Array.isArray(item.media) ? item.media : [];
+  const text = typeof item.text === 'string' ? item.text : '';
+  if (text) {
+    content.append(
+      el('p', {
+        class: `fwd-view__text${item.type === 'markdown' ? ' fwd-view__text--md' : ''}`,
+        text,
+      }),
+    );
+  }
+  for (const ref of media) content.append(mediaNodeOf(ref, item, owner));
+  if (!text && media.length === 0) {
+    content.append(el('p', { class: 'fwd-view__text fwd-view__text--muted', text: '（空内容）' }));
+  }
+  if (item.caption) content.append(el('p', { class: 'fwd-view__caption', text: item.caption }));
+  main.append(content);
+  row.append(main);
+  return row;
+}
+
+/**
+ * 打开完整聊天记录。
+ *
+ * @param {object} message forward 消息（也接受只有 type/body/meta 的信封形态）
+ * @returns {{ close: () => void, panel: HTMLElement } | null}
+ */
+export function openForwardView(message) {
+  if (!message || message.type !== 'forward') return null;
+  const meta = forwardMetaOf(message);
+
+  const head = el(
+    'div',
+    { class: 'fwd-view__head' },
+    el('span', { class: 'fwd-view__facts', text: `${meta.count} 条消息` }),
+    meta.source ? el('span', { class: 'fwd-view__source', text: `来自 ${meta.source}` }) : null,
+  );
+
+  const list = el('div', { class: 'fwd-view__list scroll' });
+  if (meta.items.length === 0) {
+    list.append(
+      el('p', {
+        class: 'fwd-view__empty',
+        text: '这份聊天记录没有可展示的内容。可能来自旧版本客户端，或内容在传输中被服务端裁剪掉了。',
+      }),
+    );
+  } else {
+    for (const item of meta.items) list.append(forwardItemNodeOf(item, message));
+  }
+
+  const dialog = openDialog({
+    title: meta.title,
+    body: [head, list],
+    confirmText: '关闭',
+  });
+  /**
+   * 详情是只读的：openDialog 默认还会给一个「取消」，两个按钮做同一件事只会让人犹豫。
+   * panel 是 openDialog 返回的真实节点，这里把那个幽灵按钮摘掉（保留 Esc / 点遮罩 / 「关闭」三条路）。
+   */
+  dialog.panel.querySelector('.dialog__foot > .btn--ghost')?.remove();
+  // 长列表：打开时从头看，不要把用户丢在中间
+  list.scrollTop = 0;
+  return dialog;
+}
+
+/**
+ * 给外部（例如引用预览、搜索跳转）用的一行摘要。
+ * 保持只读：这里不产出任何 DOM。
+ */
+export function forwardSummaryOf(message) {
+  const meta = forwardMetaOf(message);
+  if (meta.count === 0) return '[聊天记录]（空）';
+  const first = meta.items[0];
+  return first ? forwardItemPreview(first) : meta.preview;
+}

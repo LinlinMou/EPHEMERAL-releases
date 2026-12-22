@@ -1,0 +1,211 @@
+/* =============================================================================
+   统一错误页（404 / 403 / 500 / 503 …）
+   -----------------------------------------------------------------------------
+   与主站共用 tokens.css 的「苔绿 × 墨色」令牌，因此深/浅两套主题自动跟随；
+   页面本身是极简卡片：状态码 + 一句话解释 + 下一步出口。
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html {
+  height: auto;
+  min-height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-text-size-adjust: 100%;
+}
+
+body.errpage {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: var(--sp-6) var(--sp-4);
+  font-family: var(--font-ui);
+  font-size: var(--text-md);
+  line-height: 1.6;
+  color: var(--text);
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(58% 44% at 12% -6%, var(--glow-a), transparent 68%),
+    radial-gradient(46% 38% at 92% 8%, var(--glow-b), transparent 70%);
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+}
+
+.errpage__card {
+  display: grid;
+  gap: var(--sp-4);
+  width: min(520px, 100%);
+  padding: var(--sp-7) var(--sp-6);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+}
+
+.errpage__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.errpage__mark {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  flex: none;
+  border-radius: var(--r-md);
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+
+.errpage__mark svg {
+  width: 22px;
+  height: 22px;
+}
+
+.errpage__brand {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.errpage__brand-name {
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  letter-spacing: 0.01em;
+}
+
+.errpage__brand-sub {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.1em;
+  color: var(--text-mute);
+  text-transform: uppercase;
+}
+
+.errpage__theme {
+  margin-left: auto;
+  width: 34px;
+  height: 34px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: border-color var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out),
+    background-color var(--dur-2) var(--ease-out);
+}
+
+.errpage__theme:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.errpage__code {
+  font-family: var(--font-mono);
+  font-size: var(--text-4xl);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+}
+
+.errpage__title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.errpage__desc {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-md);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.errpage__path {
+  margin: 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px dashed var(--line);
+  color: var(--text-mute);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.errpage__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding-top: var(--sp-1);
+}
+
+.errpage__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color var(--dur-2) var(--ease-out), border-color var(--dur-2) var(--ease-out),
+    color var(--dur-2) var(--ease-out);
+}
+
+.errpage__btn:hover {
+  background: var(--surface-3);
+  border-color: var(--line-strong);
+}
+
+.errpage__btn--primary {
+  background: var(--accent);
+  border-color: color-mix(in oklab, var(--accent) 80%, black);
+  color: var(--accent-ink);
+}
+
+.errpage__btn--primary:hover {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--accent-ink);
+}
+
+.errpage__foot {
+  margin: 0;
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+@media (max-width: 480px) {
+  .errpage__card {
+    padding: var(--sp-6) var(--sp-5);
+  }
+
+  .errpage__code {
+    font-size: var(--text-3xl);
+  }
+}

@@ -1,0 +1,2313 @@
+/**
+ * Bot 管理面板。
+ *
+ * 两类 Bot 共用「每人 10 个」额度：
+ *   - OneBot：创建时生成一次性 access_token，页面只展示一次；
+ *     Token 绝不写入 localStorage / IndexedDB，也绝不进入聊天消息。
+ *   - 官方 Bot：配置 system_prompt（无状态推理的 system 消息），
+ *     服务端只保存这段配置，不保存任何对话历史。
+ *
+ * 列表永远不返回 token 明文，只返回 token_hint（前 10 个字符）。
+ */
+
+import { api, avatarUrl, getToken, humanError } from '../api.js';
+import { addPeer } from '../actions.js';
+import { avatar } from '../components/avatar.js';
+import { openMemoryPanel } from '../components/bot-memory-panel.js';
+import { openConfirmDialog, openDialog } from '../components/dialog.js';
+import { copyText, el, fmtFull, truncate } from '../dom.js';
+import { icon } from '../icons.js';
+import { LIMITS } from '../config.js';
+import { EMOJI_PICKS, SELF_STATES, presenceDot, stateLabel } from '../presence.js';
+import { toast } from '../toast.js';
+
+const DEFAULT_ONEBOT_PATH = '/onebot/v11/ws';
+/** 与 botStore.validateBotBio / 库里 CHECK 保持一致 */
+const MAX_BIO_CHARS = 100;
+
+const REPLY_MODE_LABEL = {
+  keyword: '关键词',
+  api: 'API',
+  hybrid: '关键词 + API',
+};
+
+/** 好友申请策略（Bot 是独立用户，这套语义与人类一致） */
+const FRIEND_POLICY_LABEL = {
+  approve: '主人批准',
+  auto: '自动通过',
+  closed: '不接受申请',
+};
+
+/** 在线状况来源 */
+const PRESENCE_MODE_LABEL = {
+  auto: '跟随接入状态',
+  manual: '主人固定',
+};
+
+/**
+ * 上下文压缩百分比（Bot 主人可改，10–100，默认 80）。
+ *
+ * 阈值 = 站点 LLM 的上下文长度 × 这个百分比：达到就把较早的对话压成摘要，
+ * 然后只发 [摘要, 最近 8 条]。窗口大小属于模型（平台管理员配），
+ * 「多早开始压」属于成本取舍（主人配）。
+ * 「官方客服」Bot 例外：它跟着站点的默认值走，主人（= 根管理员）改不了，
+ * 面板上只显示一句说明，不给假开关。
+ */
+const COMPRESS_PERCENT_DEFAULT = 80;
+const COMPRESS_PERCENT_MIN = 10;
+const COMPRESS_PERCENT_MAX = 100;
+
+/**
+ * 官方 Bot 的「模型来源」（v24）。
+ *
+ *   own       主人自己填接口地址 + Key（费用主人自己承担）
+ *   site      站点统一 LLM（管理员出的 Key；受**单用户额度**限制，列表里带 ai_quota）
+ *   redpacket 用户领取的 Token 红包 Grant（额度在红包里扣）
+ *
+ * 旧后端只有 `site_llm` 布尔：true 等价于 site。客服 Bot 一定是站点来源，
+ * 但它不在「我的 Bot」列表里，这里只是兜底。
+ */
+const LLM_SOURCE_LABEL = {
+  own: '自有 API',
+  site: '站点统一 LLM',
+  redpacket: 'Token 红包',
+};
+
+const LLM_SOURCE_HINT = {
+  own: '用你填写的 OpenAI 兼容接口与 Key，费用你自己承担',
+  site: '由管理员统一出 Key，无需自己配置；受单用户额度限制',
+  redpacket: '用你领取的 Token 红包额度出话，用完为止',
+};
+
+function llmSourceOf(bot) {
+  const ai = bot?.settings?.ai ?? {};
+  if (ai.llm_source === 'own' || ai.llm_source === 'site' || ai.llm_source === 'redpacket') {
+    return ai.llm_source;
+  }
+  if (ai.site_llm === true || bot?.is_support_bot === true) return 'site';
+  return 'own';
+}
+
+/** 压缩阈值范围以服务端为准（ai.min/max_compress_percent），旧后端退化成 10–100 */
+function compressBoundsOf(bot) {
+  const ai = bot?.settings?.ai ?? {};
+  const min = Number(ai.min_compress_percent);
+  const max = Number(ai.max_compress_percent);
+  return {
+    min: Number.isFinite(min) ? Math.trunc(min) : COMPRESS_PERCENT_MIN,
+    max: Number.isFinite(max) ? Math.trunc(max) : COMPRESS_PERCENT_MAX,
+  };
+}
+
+function compressPercentOf(bot) {
+  const { min, max } = compressBoundsOf(bot);
+  const raw = bot?.settings?.ai?.compress_percent;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return Math.min(max, Math.max(min, COMPRESS_PERCENT_DEFAULT));
+  return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
+/** 额度数字要一眼看出量级：1,234,567 而不是 1234567 */
+function fmtCount(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  return Math.trunc(num).toLocaleString('en-US');
+}
+
+function quotaRemaining(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * 站点额度的摘要行。
+ * @returns {string|null} null = 没有 ai_quota（旧后端 / 非站点来源）
+ */
+function quotaSummary(bot) {
+  const quota = bot?.ai_quota;
+  if (!quota || typeof quota !== 'object') return null;
+  const tokenLimit = Number(quota.token_limit) || 0;
+  const callLimit = Number(quota.call_limit) || 0;
+  const remainingTokens = quotaRemaining(quota.remaining_tokens);
+  const remainingCalls = quotaRemaining(quota.remaining_calls);
+  const parts = [
+    `本月 tokens ${fmtCount(quota.tokens)}${tokenLimit > 0 ? ` / ${fmtCount(tokenLimit)}` : '（不限）'}`,
+    `调用 ${fmtCount(quota.calls)}${callLimit > 0 ? ` / ${fmtCount(callLimit)}` : '（不限）'}`,
+  ];
+  if (tokenLimit > 0 && remainingTokens !== null) parts.push(`剩余 tokens ${fmtCount(remainingTokens)}`);
+  if (callLimit > 0 && remainingCalls !== null) parts.push(`剩余调用 ${fmtCount(remainingCalls)}`);
+  if (quota.period) parts.push(`周期 ${quota.period}`);
+  return parts.join(' · ');
+}
+
+/** 额度已经用尽（只对真的设了上限的方向成立） */
+function quotaExhausted(bot) {
+  const quota = bot?.ai_quota;
+  if (!quota || typeof quota !== 'object') return false;
+  const remainingTokens = quotaRemaining(quota.remaining_tokens);
+  const remainingCalls = quotaRemaining(quota.remaining_calls);
+  return (remainingTokens !== null && remainingTokens <= 0) || (remainingCalls !== null && remainingCalls <= 0);
+}
+
+/** 红包 Grant id 的短展示：授权 id 可能很长，卡片上只露头尾 */
+function shortGrantId(value) {
+  const id = typeof value === 'string' ? value : '';
+  if (!id) return '';
+  return id.length <= 12 ? id : `${id.slice(0, 6)}…${id.slice(-4)}`;
+}
+
+function wsUrlFor(path) {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const normalized = String(path || '').startsWith('/') ? path : `/${path}`;
+  return `${proto}//${window.location.host}${normalized}`;
+}
+
+function botPresenceBadge(bot) {
+  const presence = bot.presence ?? { state: 'offline' };
+  const text = [stateLabel(presence.state), presence.custom_text ?? ''].filter(Boolean).join(' · ');
+  return el(
+    'span',
+    {
+      class: 'badge',
+      dataset: { botPresence: 'true' },
+      title: `对外显示：${text}（${bot.settings?.presence?.mode === 'manual' ? '主人固定' : '跟随接入状态'}）`,
+    },
+    presenceDot(presence.state),
+    text,
+  );
+}
+
+function onebotTransportBadge(bot) {
+  return el(
+    'span',
+    {
+      class: `badge ${bot.connected ? 'badge--accent' : ''}`.trim(),
+      title: bot.connected ? '反向 WS 当前已连接' : '反向 WS 当前未连接',
+      dataset: { onebotTransport: 'true' },
+    },
+    el('span', {
+      class: 'dot',
+      dataset: { state: bot.connected ? 'online' : 'offline' },
+    }),
+    bot.connected ? '已接入' : '未连接',
+  );
+}
+
+function implementationStatusBlock(bot) {
+  if (bot.connected !== true) {
+    return el(
+      'div',
+      { class: 'bot-card__config bot-card__config--wide', dataset: { implementationStatus: 'true' } },
+      el('span', { class: 'bot-card__hint', text: '实现端状态' }),
+      el('span', { class: 'bot-card__value', text: '未连接 · 没有当前心跳上报' }),
+    );
+  }
+
+  const status = bot.implementation_status;
+  if (!status || typeof status !== 'object') {
+    return el(
+      'div',
+      { class: 'bot-card__config bot-card__config--wide', dataset: { implementationStatus: 'true' } },
+      el('span', { class: 'bot-card__hint', text: '实现端状态' }),
+      el('span', {
+        class: 'bot-card__value',
+        text: '已连接 · 尚未收到 heartbeat（实现端可能关闭了心跳）',
+      }),
+    );
+  }
+
+  const onlineText = status.online === true ? '账号在线' : status.online === false ? '账号离线' : '账号状态未知';
+  const goodText = status.good === true ? 'good=true（实现端自报）' : status.good === false ? 'good=false（实现端自报）' : 'good 未知';
+  const intervalMs = Number(status.interval_ms);
+  const receivedAt = Number(status.reported_at);
+  const staleAfterMs = Number.isFinite(intervalMs) && intervalMs > 0 ? Math.max(30_000, intervalMs * 3) : Infinity;
+  const stale = status.stale === true || (Number.isFinite(receivedAt) && Date.now() - receivedAt > staleAfterMs);
+  const intervalText = Number.isFinite(intervalMs) && intervalMs > 0 ? `周期 ${Math.round(intervalMs / 1000)} 秒` : '';
+  const receivedText = Number.isFinite(receivedAt) ? `最近上报 ${fmtFull(receivedAt)}` : '';
+  const value = [onlineText, goodText, stale ? '上报超时' : '上报正常'].join(' · ');
+  const detail = [intervalText, receivedText].filter(Boolean).join(' · ');
+  return el(
+    'div',
+    { class: 'bot-card__config bot-card__config--wide', dataset: { implementationStatus: 'true' } },
+    el('span', { class: 'bot-card__hint', text: '实现端状态' }),
+    el('span', {
+      class: `bot-card__value${stale ? ' bot-card__value--danger' : ''}`,
+      text: detail ? `${value} · ${detail}` : value,
+      title: '账号在线与 heartbeat.good 均来自 OneBot 实现端自报；部分实现会固定上报 good=true。反向 WebSocket 是否连通另见上方「已接入」。',
+    }),
+  );
+}
+
+function kindLabel(kind) {
+  return kind === 'onebot' ? 'OneBot' : '官方';
+}
+
+function kindBadge(kind) {
+  return el('span', {
+    class: `kind-badge ${kind === 'onebot' ? 'kind-badge--onebot' : 'kind-badge--official'}`,
+    text: kindLabel(kind),
+  });
+}
+
+function fieldRow(label, control) {
+  return el('label', { class: 'field' }, el('span', { class: 'field__label', text: label }), control);
+}
+
+function secretBox(label, value, { secret = false } = {}) {
+  const code = el('code', { class: secret ? 'secret-box__value is-secret' : 'secret-box__value' });
+  code.textContent = value;
+
+  const copyBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm',
+      onClick: async () => {
+        const ok = await copyText(value);
+        toast(ok ? `${label}已复制` : '复制失败，请手动选择文本', { tone: ok ? 'ok' : 'danger' });
+      },
+    },
+    icon('copy', { size: 13 }),
+    '复制',
+  );
+
+  return el(
+    'div',
+    { class: 'secret-box' },
+    el('span', { class: 'secret-box__label', text: label }),
+    el('div', { class: 'secret-box__row' }, code, copyBtn),
+  );
+}
+
+export function createBotsView() {
+  let bots = [];
+  let limit = LIMITS.botMax;
+  let loading = true;
+  let error = '';
+  let onebotPath = DEFAULT_ONEBOT_PATH;
+  let refreshing = false;
+  let loadRequestId = 0;
+
+  const countText = el('span', { class: 'bots__count', text: '— / 10' });
+  const meterFill = el('span', { class: 'bots__meter-fill' });
+  const meter = el('div', { class: 'bots__meter', 'aria-hidden': 'true' }, meterFill);
+  const groups = el('div', { class: 'bots__groups' });
+
+  const refreshBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm',
+      title: '刷新 Bot 列表',
+      'aria-label': '刷新 Bot 列表',
+      onClick: () => void load(),
+    },
+    icon('refresh-cw', { size: 14 }),
+    '刷新',
+  );
+
+  const createBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary', onClick: () => openCreateDialog() },
+    icon('plus', { size: 15 }),
+    '创建 Bot',
+  );
+
+  /* --------------------------------- 数据 ---------------------------------- */
+
+  async function load({ silent = false } = {}) {
+    const requestId = ++loadRequestId;
+    const token = getToken();
+    if (!token) {
+      loading = false;
+      error = '登录后才能管理 Bot';
+      render();
+      return;
+    }
+    if (!silent) {
+      loading = true;
+      error = '';
+      render();
+    }
+    try {
+      const data = await api.listBots(token);
+      if (requestId !== loadRequestId) return;
+      bots = Array.isArray(data.bots) ? data.bots : [];
+      limit = Number(data.limit) || LIMITS.botMax;
+      onebotPath = typeof data.onebot_path === 'string' ? data.onebot_path : DEFAULT_ONEBOT_PATH;
+    } catch (err) {
+      if (requestId === loadRequestId && !silent) {
+        error = humanError(err);
+        bots = [];
+      }
+    } finally {
+      if (requestId === loadRequestId) {
+        if (!silent) {
+          loading = false;
+          render();
+        } else {
+          syncLiveStatus();
+        }
+      }
+    }
+  }
+
+  function syncLiveStatus() {
+    const cards = [...groups.querySelectorAll('.bot-card')];
+    for (const bot of bots) {
+      if (bot.kind !== 'onebot') continue;
+      const card = cards.find((item) => item.dataset.botId === String(bot.id));
+      if (!card) continue;
+      card.querySelector('[data-implementation-status]')?.replaceWith(implementationStatusBlock(bot));
+      card.querySelector('[data-onebot-transport]')?.replaceWith(onebotTransportBadge(bot));
+      card.querySelector('[data-bot-presence]')?.replaceWith(botPresenceBadge(bot));
+    }
+  }
+
+  /* -------------------------------- 列表渲染 ------------------------------- */
+
+  function botCard(bot) {
+    const isOneBot = bot.kind === 'onebot';
+    const wsPath = `${onebotPath}/${bot.id}`;
+    const wsUrl = wsUrlFor(wsPath);
+    const settings = bot.settings ?? {};
+    const aiSettings = settings.ai ?? {};
+    /** 官方 Bot 的模型来源；OneBot 没有这个概念（回复由对端框架生成） */
+    const llmSource = isOneBot ? null : llmSourceOf(bot);
+    // 在线状况对用户可见（会话列表里也画这个点），主人面板里如实显示
+    const presenceBadge = botPresenceBadge(bot);
+
+    const statusBadge = isOneBot
+      ? onebotTransportBadge(bot)
+      : el('span', {
+          class: `badge ${bot.can_reply ? 'badge--accent' : ''}`.trim(),
+          title: bot.can_reply ? '已配置关键词或 API，可直接对话' : '还没有关键词规则或可用 API',
+          text: bot.can_reply ? '可回复' : '未配置回复',
+        });
+
+    // 模型来源徽标（官方 Bot 才有）：卡片上不再假装「API 未配置」——
+    // 走站点统一 LLM / Token 红包的 Bot 本来就不需要填 API。
+    const sourceBadge = isOneBot
+      ? null
+      : el('span', {
+          class: `badge ${llmSource === 'site' ? 'badge--accent' : ''}`.trim(),
+          title: LLM_SOURCE_HINT[llmSource] ?? '',
+          text: LLM_SOURCE_LABEL[llmSource] ?? LLM_SOURCE_LABEL.own,
+        });
+    const quotaExhaustedBadge =
+      !isOneBot && llmSource === 'site' && quotaExhausted(bot)
+        ? el('span', { class: 'badge badge--danger', text: '额度已用尽' })
+        : null;
+
+    // 「作为一等用户」的配置摘要：可被搜索 / 好友申请策略 / 在线状况来源（+ 官方 Bot 的压缩阈值）
+    const settingsBlock = el(
+      'div',
+      { class: 'bot-card__config bot-card__config--wide' },
+      el('span', { class: 'bot-card__hint', text: '对外可见性' }),
+      el('span', {
+        class: 'bot-card__value',
+        text:
+          `${settings.discoverable === false ? '不可被搜索' : '可被搜索'} · 好友申请：${
+            FRIEND_POLICY_LABEL[settings.friend_policy] ?? FRIEND_POLICY_LABEL.approve
+          } · 在线状况：${PRESENCE_MODE_LABEL[settings.presence?.mode] ?? PRESENCE_MODE_LABEL.auto}` +
+          (isOneBot
+            ? ''
+            : ` · 压缩：${
+                bot.is_support_bot ? '跟随站点配置' : `${compressPercentOf(bot)}%`
+              }`),
+      }),
+    );
+
+    const apiConfigured = Boolean(bot.api_key_configured && bot.api_base_url && bot.api_model);
+
+    /**
+     * 官方 Bot 的「模型来源」摘要块。
+     *   own        → 显示模型 / API 地址（与以前一致）
+     *   site       → 说明无需配置 + 本月额度（有 ai_quota 才显示数字）
+     *   redpacket  → 显示绑定的 Grant id 短串
+     */
+    const sourceBlocks = [];
+    if (isOneBot) {
+      // OneBot 的回复由对端框架生成，没有「模型来源」这回事
+    } else if (llmSource === 'own') {
+      sourceBlocks.push(
+        el(
+          'div',
+          { class: 'bot-card__config' },
+          el('span', { class: 'bot-card__hint', text: 'API' }),
+          el('span', {
+            class: 'bot-card__value',
+            title: bot.api_base_url ?? '',
+            text: apiConfigured ? `${bot.api_model} · ${bot.api_key_hint ?? '已配置'}` : '未配置',
+          }),
+        ),
+        el(
+          'div',
+          { class: 'bot-card__config bot-card__config--wide' },
+          el('span', { class: 'bot-card__hint', text: 'API 地址' }),
+          el('code', {
+            class: `${bot.api_base_url ? 'bot-card__code' : 'bot-card__code is-empty'}`,
+            text: bot.api_base_url ?? '未配置（只走关键词）',
+            title: bot.api_base_url ?? '',
+          }),
+        ),
+      );
+    } else if (llmSource === 'site') {
+      const summary = quotaSummary(bot);
+      sourceBlocks.push(
+        el(
+          'div',
+          { class: 'bot-card__config bot-card__config--wide' },
+          el('span', { class: 'bot-card__hint', text: '站点统一 LLM' }),
+          el('span', {
+            class: 'bot-card__value',
+            text: '无需配置大模型 API；受管理员单用户额度限制',
+          }),
+        ),
+        summary
+          ? el(
+              'div',
+              { class: 'bot-card__config bot-card__config--wide' },
+              el('span', { class: 'bot-card__hint', text: '本月额度' }),
+              el('span', {
+                class: quotaExhausted(bot) ? 'bot-card__value bot-card__value--danger' : 'bot-card__value',
+                text: summary,
+                title: summary,
+              }),
+            )
+          : el(
+              'div',
+              { class: 'bot-card__config bot-card__config--wide' },
+              el('span', { class: 'bot-card__hint', text: '本月额度' }),
+              el('span', {
+                class: 'bot-card__value',
+                text: '额度信息暂不可用（管理员可在「管理 → 站点 LLM → 用户额度」查看）',
+              }),
+            ),
+      );
+    } else {
+      const grantId = shortGrantId(aiSettings.redpacket_grant_id);
+      sourceBlocks.push(
+        el(
+          'div',
+          { class: 'bot-card__config bot-card__config--wide' },
+          el('span', { class: 'bot-card__hint', text: 'Token 红包' }),
+          el('span', {
+            class: 'bot-card__value',
+            text: grantId
+              ? `已绑定授权 ${grantId}`
+              : '还没有绑定红包授权（在「回复设置 → 模型来源」里选一个）',
+            title: aiSettings.redpacket_grant_id ?? '',
+          }),
+        ),
+      );
+    }
+
+    const meta = isOneBot
+      ? el(
+          'div',
+          { class: 'bot-card__meta' },
+          el('span', { class: 'bot-card__hint', text: 'Token 前缀' }),
+          el('code', { class: 'bot-card__code', text: `${bot.token_hint ?? 'eim_…'}…` }),
+          el('span', { class: 'bot-card__hint', text: 'WS 地址' }),
+          el('code', { class: 'bot-card__code', text: wsUrl, title: wsUrl }),
+          el('span', { class: 'bot-card__hint', text: '握手头' }),
+          el('code', {
+            class: 'bot-card__code',
+            text: `X-Self-ID: ${bot.id} · X-Client-Role: Universal`,
+            title: '客户端自报身份的头：网关接受并记录、不强制（NapCat 填 外部平台号码也能连）',
+          }),
+        )
+      : el(
+          'div',
+          { class: 'bot-card__meta bot-card__meta--official' },
+          el(
+            'div',
+            { class: 'bot-card__config' },
+            el('span', { class: 'bot-card__hint', text: '回复策略' }),
+            el('span', { class: 'bot-card__value', text: REPLY_MODE_LABEL[bot.reply_mode] ?? '关键词 + API' }),
+          ),
+          el(
+            'div',
+            { class: 'bot-card__config' },
+            el('span', { class: 'bot-card__hint', text: '关键词规则' }),
+            el('span', {
+              class: 'bot-card__value',
+              text: bot.reply_rule_count > 0 ? `${bot.reply_rule_count} 条` : '未配置',
+            }),
+          ),
+          ...sourceBlocks,
+          el(
+            'div',
+            { class: 'bot-card__config bot-card__config--wide' },
+            el('span', { class: 'bot-card__hint', text: 'system_prompt' }),
+            el('p', {
+              class: `bot-card__prompt${bot.system_prompt ? '' : ' is-empty'}`,
+              text: bot.system_prompt
+                ? truncate(bot.system_prompt.replace(/\s+/g, ' '), 140)
+                : '还没有提示词。官方 Bot 的每次无状态请求都会把它作为 system 消息（见文档）。',
+            }),
+          ),
+        );
+
+    const actions = el('div', { class: 'bot-card__actions' });
+    actions.append(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm',
+          title: `和 ${bot.name} 聊天`,
+          onClick: () => {
+            void addPeer({
+              id: bot.id,
+              name: bot.name,
+              kind: 'bot',
+              avatarUpdatedAt: bot.avatar_updated_at ?? 0,
+              badgeHidden: bot.show_badge === false,
+              // 主人与自己的 Bot 天然是好友，直接得到可发言的会话
+              friend: true,
+            });
+          },
+        },
+        icon('message-square', { size: 13 }),
+        '聊天',
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm',
+          title: '在线状况 / 可被搜索 / 好友申请策略 / 被戳文案 / 上下文压缩阈值',
+          onClick: () => openSettingsDialog(bot),
+        },
+        icon('sliders', { size: 13 }),
+        '设置',
+      ),
+    );
+    if (isOneBot) {
+      actions.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm',
+            title: '复制反向 WS 地址',
+            onClick: async () => {
+              const ok = await copyText(wsUrl);
+              toast(ok ? 'WS 地址已复制' : '复制失败', { tone: ok ? 'ok' : 'danger' });
+            },
+          },
+          icon('link', { size: 13 }),
+          '复制地址',
+        ),
+        // /bridge/{botId} 是桥接客户端管理与配对页（不是 SPA 路由，所以用真实链接、
+        // 不走 data-nav）。本站接入地址与密钥由服务器保管，那个页面不再展示任何 Token。
+        el(
+          'a',
+          {
+            class: 'btn btn--primary btn--sm',
+            href: `/bridge/${encodeURIComponent(bot.id)}`,
+            title: '打开桥接客户端管理与配对页',
+          },
+          icon('server', { size: 13 }),
+          '管理 / 配对',
+        ),
+      );
+    } else {
+      actions.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm',
+            title: '管理关键词回复规则',
+            onClick: () => openRulesDialog(bot),
+          },
+          icon('sparkles', { size: 13 }),
+          `关键词${bot.reply_rule_count > 0 ? ` · ${bot.reply_rule_count}` : ''}`,
+        ),
+      );
+      // 长期记忆只对主人自己的官方 Bot 开放；平台客服 Bot 跟着站点配置走，不给入口
+      if (bot.is_support_bot !== true) {
+        actions.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--ghost btn--sm',
+              title: '查看 / 编辑这个 Bot 的长期记忆（服务端只保存提炼后的要点）',
+              onClick: () => openMemoryPanel({ bot, onChanged: () => void load() }),
+            },
+            icon('hard-drive', { size: 13 }),
+            '记忆',
+          ),
+        );
+      }
+    }
+    // 注意：这里是原生 Element.append，传 null 会插入文本 "null"，所以先过滤
+    const tailActions = [
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm',
+          title: '编辑头像、昵称、简介、UID 与 BOT 角标',
+          onClick: () => openProfileDialog(bot),
+        },
+        icon('user', { size: 13 }),
+        '资料',
+      ),
+      // OneBot 的「改名」已经收进「资料」；官方 Bot 另有回复策略/API/提示词要配
+      isOneBot
+        ? null
+        : el(
+            'button',
+            { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => openEditDialog(bot) },
+            icon('pencil', { size: 13 }),
+            '回复设置',
+          ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--danger btn--ghost btn--icon',
+          title: `删除 ${bot.name}`,
+          'aria-label': `删除 ${bot.name}`,
+          onClick: () => void removeBot(bot),
+        },
+        icon('trash-2', { size: 14 }),
+      ),
+    ].filter(Boolean);
+    actions.append(...tailActions);
+
+    // 配置摘要放在两种 Bot 共用的 meta 尾部（OneBot 的 meta 是 div，官方 Bot 的也是）
+    if (isOneBot) meta.append(implementationStatusBlock(bot));
+    meta.append(settingsBlock);
+
+    return el(
+      'article',
+      { class: 'bot-card', dataset: { kind: bot.kind, botId: bot.id } },
+      el(
+        'div',
+        { class: 'bot-card__head' },
+        avatar({
+          name: bot.name,
+          seed: bot.id,
+          kind: 'bot',
+          size: 'md',
+          showBadge: bot.show_badge !== false,
+          ...(bot.avatar_updated_at ? { src: avatarUrl('bot', bot.id, bot.avatar_updated_at) } : {}),
+        }),
+        el(
+          'div',
+          { class: 'bot-card__head-main' },
+          el(
+            'div',
+            { class: 'bot-card__title' },
+            el('span', { class: 'bot-card__name', text: bot.name }),
+            kindBadge(bot.kind),
+            statusBadge,
+            sourceBadge,
+            quotaExhaustedBadge,
+            presenceBadge,
+          ),
+          bot.bio
+            ? el('span', { class: 'settings__row-desc', text: bot.bio })
+            : null,
+          el('span', {
+            class: 'settings__row-desc',
+            text: `UID ${bot.id}${bot.id_custom ? '' : '（可自定义一次）'}${
+              bot.show_badge === false ? ' · 已隐藏 BOT 角标' : ''
+            } · ${isOneBot ? '反向 WebSocket' : '无状态推理'} · 创建于 ${fmtFull(bot.created_at)}`,
+          }),
+        ),
+        actions,
+      ),
+      meta,
+    );
+  }
+
+  function groupSection(label, hint, list, emptyText) {
+    return el(
+      'section',
+      { class: 'bots__group' },
+      el(
+        'div',
+        { class: 'bots__group-head' },
+        el('h2', { class: 'bots__group-title' }, label, el('span', { class: 'bots__group-count', text: String(list.length) })),
+        el('p', { class: 'bots__group-hint', text: hint }),
+      ),
+      list.length > 0
+        ? el('div', { class: 'bots__list' }, ...list.map(botCard))
+        : el('p', { class: 'bots__group-empty', text: emptyText }),
+    );
+  }
+
+  function render() {
+    const used = bots.length;
+    countText.textContent = `${used} / ${limit}`;
+    meterFill.style.width = `${Math.min(100, (used / Math.max(1, limit)) * 100)}%`;
+    createBtn.disabled = loading || used >= limit;
+    createBtn.title = used >= limit ? `已达上限（${limit} 个）` : '创建 Bot';
+
+    if (loading) {
+      groups.replaceChildren(el('p', { class: 'bots__state', text: '正在读取 Bot 列表…' }));
+      return;
+    }
+    if (error) {
+      groups.replaceChildren(
+        el('p', { class: 'bots__state bots__state--error', text: error }),
+        el('button', { type: 'button', class: 'btn btn--sm', onClick: () => void load() }, '重试'),
+      );
+      return;
+    }
+
+    const officials = bots.filter((bot) => bot.kind === 'official');
+    const onebots = bots.filter((bot) => bot.kind === 'onebot');
+
+    groups.replaceChildren(
+      groupSection(
+        '官方 Bot',
+        '可配置关键词回复与 OpenAI 兼容 API；推理无状态（客户端携带上下文），服务端不保存历史。',
+        officials,
+        '还没有官方 Bot。它适合接入 LLM 或固定回复，不占用反向 WS。',
+      ),
+      groupSection(
+        'OneBot 接入',
+        'OneBot 11 Bot：在桥接客户端管理与配对页管理客户端并完成配对；创建时生成的 Token 只显示一次。',
+        onebots,
+        '还没有 OneBot。创建后会得到一次性 Token；之后可前往「管理 / 配对」页管理桥接客户端并完成配对。',
+      ),
+    );
+  }
+
+  /* -------------------------------- 创建流程 ------------------------------- */
+
+  function openCreateDialog() {
+    if (bots.length >= limit) {
+      toast(`每人最多 ${limit} 个 Bot，先删除一个再创建`, { tone: 'warn' });
+      return;
+    }
+
+    let kind = 'official';
+
+    const nameInput = el('input', {
+      class: 'input',
+      type: 'text',
+      maxlength: 32,
+      autocomplete: 'off',
+      placeholder: '例如：树洞助手 / 我的 OneBot',
+    });
+    const promptInput = el('textarea', {
+      class: 'input textarea',
+      rows: 7,
+      maxlength: LIMITS.promptChars,
+      spellcheck: false,
+      placeholder: '你是栖鸟里的一个 Bot。请用简洁、友好的中文回答。',
+    });
+    const counter = el('span', { class: 'field__counter', text: `0 / ${LIMITS.promptChars}` });
+    const promptField = el(
+      'label',
+      { class: 'field' },
+      el('span', { class: 'field__label' }, 'system_prompt', counter),
+      promptInput,
+      el('span', {
+        class: 'settings__row-desc',
+        text: '这段文本每次推理都会作为 system 消息发送，不写入任何历史表。留空表示不配置。',
+      }),
+    );
+    promptInput.addEventListener('input', () => {
+      const length = Array.from(promptInput.value).length;
+      counter.textContent = `${length} / ${LIMITS.promptChars}`;
+    });
+
+    const onebotNote = el('div', {
+      class: 'notice',
+      hidden: true,
+    }, icon('key-round', { size: 15 }), el('span', {
+      text: '创建后会立即生成一次性 access_token，并展示反向 WS 地址；Token 只显示一次，丢失只能删除重建。',
+    }));
+
+    const picker = el('div', { class: 'kind-picker', role: 'radiogroup', 'aria-label': 'Bot 类型' });
+
+    function kindOption(value, title, desc) {
+      const button = el(
+        'button',
+        {
+          type: 'button',
+          class: 'kind-option',
+          role: 'radio',
+          'aria-checked': value === kind ? 'true' : 'false',
+          dataset: { kind: value },
+          onClick: () => {
+            kind = value;
+            syncKind();
+          },
+        },
+        el('span', { class: 'kind-option__icon' }, icon(value === 'onebot' ? 'link' : 'sparkles', { size: 18 })),
+        el('span', { class: 'kind-option__title', text: title }),
+        el('span', { class: 'kind-option__desc', text: desc }),
+      );
+      return button;
+    }
+
+    const officialOption = kindOption('official', '官方 Bot', '无状态 LLM / 固定回复');
+    const onebotOption = kindOption('onebot', 'OneBot', '反向 WebSocket 接入');
+    picker.append(officialOption, onebotOption);
+
+    function syncKind() {
+      officialOption.setAttribute('aria-checked', kind === 'official' ? 'true' : 'false');
+      onebotOption.setAttribute('aria-checked', kind === 'onebot' ? 'true' : 'false');
+      promptField.hidden = kind !== 'official';
+      onebotNote.hidden = kind !== 'onebot';
+    }
+    syncKind();
+
+    openDialog({
+      title: '创建 Bot',
+      desc: `OneBot 与官方 Bot 共用每人 ${limit} 个的额度，当前已用 ${bots.length} 个。`,
+      body: [
+        picker,
+        fieldRow('名称', nameInput),
+        promptField,
+        onebotNote,
+      ],
+      confirmText: '创建',
+      onSubmit: async () => {
+        const name = nameInput.value.trim();
+        if (!name) throw new Error('请填写 Bot 名称');
+        if (Array.from(name).length > 32) throw new Error('名称最多 32 个字符');
+
+        const token = getToken();
+        if (!token) throw new Error('登录已过期，请重新登录');
+
+        const created = await api.createBot(token, {
+          name,
+          kind,
+          systemPrompt: kind === 'official' ? promptInput.value : undefined,
+        });
+
+        toast(`已创建 ${kind === 'onebot' ? 'OneBot' : '官方 Bot'}「${created.bot?.name ?? name}」`, {
+          tone: 'ok',
+        });
+
+        // 创建对话框还要 200ms 退场；等它移除后再弹一次性凭据，避免两个 dialog 叠在一起。
+        // 期间用户可能已经切到别的路由：那样弹窗会盖在别的页面上，且 Token 只显示一次。
+        window.setTimeout(() => {
+          if (!element.isConnected) return;
+          if (created.access_token) {
+            openTokenDialog({
+              token: created.access_token,
+              wsUrl: wsUrlFor(created.onebot_url ?? `${onebotPath}/${created.bot.id}`),
+              botName: created.bot?.name ?? name,
+              botId: created.bot?.id ?? '',
+            });
+          }
+          void load();
+        }, 260);
+      },
+    });
+  }
+
+  /** 一次性凭据展示：Token 只活在这个对话框的 DOM 里，关闭即销毁 */
+  function openTokenDialog({ token, wsUrl, botName, botId = '' }) {
+    const uid = botId || (wsUrl.split('/').pop() ?? '');
+    openDialog({
+      title: 'OneBot 接入凭据',
+      desc: `「${botName}」的 access_token 只显示这一次。关闭后列表只保留前缀，无法再次查看。`,
+      body: [
+        secretBox('Access Token', token, { secret: true }),
+        secretBox('反向 WebSocket 地址', wsUrl),
+        secretBox('握手头 X-Self-ID', uid),
+        secretBox('握手头 X-Client-Role', 'Universal'),
+        el('p', {
+          class: 'dialog__hint',
+          text: '把 Token 放进 Bot 端的鉴权头（推荐 Authorization: Bearer <token>）。两个握手头是客户端自报身份：本站网关只接受与记录、不强制，NapCat 填 外部平台号码也能连。不要写进前端代码、截图或公开仓库。',
+        }),
+      ],
+      cancelText: '关闭',
+      confirmText: '我已保存',
+      onSubmit: () => {
+        /* 仅关闭；不在任何地方持久化 */
+      },
+    });
+  }
+
+  /* -------------------------------- 资料编辑 ------------------------------- */
+
+  /**
+   * Bot 的「个人资料」：头像 / 昵称 / 一句话简介 / 一次性自定义 UID / 「BOT」角标开关。
+   *
+   * 头像与昵称是立即可见的身份信息（头像走 /api/avatars/bot/:id，公开读、主人可写）；
+   * UID 只能改一次，改完旧的接入地址（/onebot/v11/ws/<uid>）与桥接页链接全部失效，
+   * 所以保存后会明确提示必须回客户端改配置。
+   */
+  function openProfileDialog(bot) {
+    const nameInput = el('input', {
+      class: 'input',
+      type: 'text',
+      maxlength: 32,
+      autocomplete: 'off',
+    });
+    nameInput.value = bot.name;
+
+    const bioInput = el('input', {
+      class: 'input',
+      type: 'text',
+      maxlength: MAX_BIO_CHARS,
+      autocomplete: 'off',
+      placeholder: '一句话介绍这个 Bot（可选，最多 100 字）',
+    });
+    bioInput.value = bot.bio ?? '';
+    const bioCounter = el('span', {
+      class: 'field__counter',
+      text: `${Array.from(bioInput.value).length} / ${MAX_BIO_CHARS}`,
+    });
+    bioInput.addEventListener('input', () => {
+      bioCounter.textContent = `${Array.from(bioInput.value).length} / ${MAX_BIO_CHARS}`;
+    });
+
+    const uidLocked = bot.id_custom === true;
+    const uidInput = el('input', {
+      class: 'input input--mono',
+      type: 'text',
+      maxlength: 20,
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: '5–20 位数字',
+      disabled: uidLocked,
+    });
+    uidInput.value = bot.id;
+
+    const badgeInput = el('input', { type: 'checkbox', checked: bot.show_badge !== false });
+
+    // 头像：上传/删除都是立即生效（与「设置 → 我的资料」一致，不必等保存）
+    const avatarInput = el('input', {
+      type: 'file',
+      accept: 'image/png,image/jpeg,image/webp,image/gif',
+      hidden: true,
+      onChange: async () => {
+        const file = avatarInput.files?.[0];
+        avatarInput.value = '';
+        if (!file) return;
+        const token = getToken();
+        if (!token) {
+          toast('登录已过期，请重新登录', { tone: 'danger' });
+          return;
+        }
+        try {
+          // v75：头像选择后统一裁剪（方形，≤512KB）
+          const { pickCroppedImage } = await import('../components/avatar-crop.js');
+          const cropped = await pickCroppedImage({
+            aspect: 1,
+            maxSize: 512,
+            maxBytes: 512 * 1024,
+            title: '裁剪 Bot 头像',
+          });
+          if (!cropped) return;
+          const data = await api.uploadBotAvatar(token, bot.id, cropped);
+          bot.avatar_updated_at = data?.avatar_updated_at ?? Date.now();
+          renderPreview();
+          toast('Bot 头像已更新', { tone: 'ok' });
+          void load();
+        } catch (err) {
+          toast(humanError(err), { tone: 'danger', title: '头像上传失败' });
+        }
+      },
+    });
+
+    const avatarSlot = el('div', { class: 'settings__avatar' });
+
+    function renderPreview() {
+      const preview = avatar({
+        name: nameInput.value.trim() || bot.name,
+        seed: bot.id,
+        kind: 'bot',
+        size: 'lg',
+        showBadge: badgeInput.checked,
+        ...(bot.avatar_updated_at ? { src: avatarUrl('bot', bot.id, bot.avatar_updated_at) } : {}),
+      });
+      const changeBtn = el(
+        'button',
+        {
+          type: 'button',
+          class: 'settings__avatar-btn',
+          title: '更换头像（PNG / JPEG / WebP / GIF，≤512KB）',
+          'aria-label': '更换头像',
+          onClick: () => avatarInput.click(),
+        },
+        preview,
+        el('span', { class: 'settings__avatar-hint', text: '更换' }),
+      );
+      const children = [changeBtn];
+      if (bot.avatar_updated_at) {
+        children.push(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--ghost btn--sm',
+              onClick: async () => {
+                const token = getToken();
+                if (!token) {
+                  toast('登录已过期，请重新登录', { tone: 'danger' });
+                  return;
+                }
+                try {
+                  await api.deleteBotAvatar(token, bot.id);
+                  bot.avatar_updated_at = null;
+                  renderPreview();
+                  toast('已删除 Bot 头像，回退到渐变头像', { tone: 'info' });
+                  void load();
+                } catch (err) {
+                  toast(humanError(err), { tone: 'danger', title: '删除失败' });
+                }
+              },
+            },
+            '移除',
+          ),
+        );
+      }
+      avatarSlot.replaceChildren(...children, avatarInput);
+    }
+
+    nameInput.addEventListener('input', () => {
+      if (!bot.avatar_updated_at) renderPreview();
+    });
+    badgeInput.addEventListener('change', () => {
+      if (!bot.avatar_updated_at) renderPreview();
+    });
+    renderPreview();
+
+    openDialog({
+      title: `资料 · ${bot.name}`,
+      desc: `Bot 是一个独立用户：它有自己的 UID（${bot.id}）、头像与简介，和人类共用同一个号码空间。`,
+      body: [
+        el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: '头像' }),
+          avatarSlot,
+          el('span', {
+            class: 'settings__row-desc',
+            text: '点击头像可以更换（PNG / JPEG / WebP / GIF，≤512KB）。公开可见（和人类头像一样），没有列表接口。',
+          }),
+        ),
+        fieldRow('昵称', nameInput),
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label' }, '简介', bioCounter),
+          bioInput,
+        ),
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: 'UID' }),
+          uidInput,
+          el('span', {
+            class: 'settings__row-desc',
+            text: uidLocked
+              ? 'UID 已确认，不能再修改。它是这个 Bot 在平台内的唯一号码，也是 OneBot 的 self_id。'
+              : '只能自定义一次；不能和任何人类账号或其它 Bot 重号。保存后旧的接入地址 /onebot/v11/ws/<旧UID> 与桥接页链接立即失效，需要回 Bot 端改配置。',
+          }),
+        ),
+        el(
+          'label',
+          { class: 'rule-form__enabled' },
+          badgeInput,
+          el('span', { text: '在聊天里显示「BOT」角标' }),
+        ),
+        el('p', {
+          class: 'dialog__hint',
+          text: '关掉角标只是不画那个小标记：服务端仍然把它标记为 Bot，OneBot 侧也仍然按 Bot 处理（不会伪装成人类账号）。',
+        }),
+      ],
+      confirmText: '保存',
+      onSubmit: async () => {
+        const name = nameInput.value.trim();
+        if (!name) throw new Error('请填写 Bot 名称');
+        if (Array.from(name).length > 32) throw new Error('名称最多 32 个字符');
+
+        const token = getToken();
+        if (!token) throw new Error('登录已过期，请重新登录');
+
+        const patch = {
+          name,
+          bio: bioInput.value.trim(),
+          showBadge: badgeInput.checked,
+        };
+        const uid = uidInput.value.trim();
+        const changingUid = !uidLocked && uid.length > 0 && uid !== bot.id;
+        if (changingUid) patch.uid = uid;
+
+        const data = await api.updateBot(token, bot.id, patch);
+        if (data?.uid_changed) {
+          toast(`UID 已改为 ${data.bot?.id ?? uid}：旧的接入地址与桥接链接已失效，请回到 Bot 端更新配置`, {
+            tone: 'warn',
+            title: '接入地址已变化',
+          });
+        } else {
+          toast('Bot 资料已保存', { tone: 'ok' });
+        }
+        void load();
+      },
+    });
+  }
+
+  /* ------------------------ Bot 作为一等用户的设置 ------------------------ */
+
+  /**
+   * Bot 的「用户侧配置」：可被搜索 / 好友申请策略 / 在线状况（含状态文案与 Emoji）/ 被戳文案。
+   *
+   * 与「资料」分开的原因：资料是身份（头像/昵称/UID/角标），这里是**行为与可见性**，
+   * 和人类在「好友设置」里能配的那几项是同一套语义。在线状况默认跟随接入状态
+   * （桥接 / OneBot 连接），手动固定只在主人确实想装作离开/隐身时用。
+   */
+  function openSettingsDialog(bot) {
+    const settings = bot.settings ?? {};
+    const token = getToken();
+
+    const discoverableInput = el('input', {
+      type: 'checkbox',
+      checked: settings.discoverable !== false,
+    });
+
+    const policySelect = el(
+      'select',
+      { class: 'input' },
+      el('option', { value: 'approve', text: '主人批准（默认）：申请进「好友 → 申请」等你处理' }),
+      el('option', { value: 'auto', text: '自动通过：任何人加都立刻成为好友' }),
+      el('option', { value: 'closed', text: '不接受申请：只能由你主动加别人' }),
+    );
+    policySelect.value = settings.friend_policy ?? 'approve';
+
+    const modeSelect = el(
+      'select',
+      { class: 'input' },
+      el('option', { value: 'auto', text: '跟随接入状态（Bridge / OneBot 连上即在线，断开即离线）' }),
+      el('option', { value: 'manual', text: '主人固定（不受接入状态影响）' }),
+    );
+    modeSelect.value = settings.presence?.mode ?? 'auto';
+
+    const stateSelect = el(
+      'select',
+      { class: 'input' },
+      ...SELF_STATES.map((state) => el('option', { value: state, text: stateLabel(state) })),
+    );
+    stateSelect.value = settings.presence?.state ?? 'online';
+
+    const textInput = el('input', {
+      class: 'input',
+      type: 'text',
+      maxlength: 32,
+      placeholder: '状态文案（可选，≤32 字）',
+      value: settings.presence?.text ?? '',
+    });
+
+    let pickedEmoji = settings.presence?.emoji ?? '';
+    const emojiGrid = el('div', { class: 'pm__emoji', role: 'group', 'aria-label': '状态 Emoji' });
+    for (const emoji of EMOJI_PICKS) {
+      const btn = el(
+        'button',
+        {
+          type: 'button',
+          'aria-pressed': pickedEmoji === emoji ? 'true' : 'false',
+          title: `使用 ${emoji}`,
+          onClick: () => {
+            pickedEmoji = pickedEmoji === emoji ? '' : emoji;
+            for (const other of emojiGrid.children) {
+              other.setAttribute('aria-pressed', other === btn && pickedEmoji ? 'true' : 'false');
+            }
+          },
+        },
+        emoji,
+      );
+      emojiGrid.append(btn);
+    }
+
+    // v75.3：戳一戳动作前缀也由 Bot 主人配置；别人戳这个 Bot 时看到的就是这里的内容
+    const pokePrefixInput = el('input', {
+      class: 'input',
+      type: 'text',
+      // 不用 maxlength：按 UTF-16 单元算会把 emoji 腰斩；服务端按码点算 5
+      placeholder: '拍了拍（默认「戳了戳」）',
+      value: settings.poke_prefix ?? '',
+      'aria-label': '戳一戳动作前缀（最多 5 个字）',
+    });
+    pokePrefixInput.addEventListener('input', () => {
+      const chars = Array.from(pokePrefixInput.value);
+      if (chars.length > 5) pokePrefixInput.value = chars.slice(0, 5).join('');
+    });
+
+    const pokeInput = el('input', {
+      class: 'input',
+      type: 'text',
+      // 不用 maxlength：它按 UTF-16 单元算（20 个 emoji 只能输 10 个），服务端按码点算 20
+      placeholder: '别人戳它时接在名字后面的一句（≤20 字，如「脑门」）',
+      value: settings.poke_text ?? '',
+      'aria-label': '被戳一戳时接在名字后面的文案（最多 20 个字）',
+    });
+    pokeInput.addEventListener('input', () => {
+      const chars = Array.from(pokeInput.value);
+      if (chars.length > 20) pokeInput.value = chars.slice(0, 20).join('');
+    });
+
+    const current = el('p', {
+      class: 'dialog__hint',
+      text: `当前对外显示：${[stateLabel(bot.presence?.state ?? 'offline'), bot.presence?.custom_text ?? '']
+        .filter(Boolean)
+        .join(' · ')}`,
+    });
+
+    /* -------------------------- 上下文压缩（AI 配置） ------------------------- */
+
+    const isOneBot = bot.kind === 'onebot';
+    const isSupport = bot.is_support_bot === true;
+    const pokeEnabledInput = el('input', {
+      type: 'checkbox',
+      checked: settings.poke_enabled !== false,
+    });
+    const typingEnabledInput = el('input', {
+      type: 'checkbox',
+      checked: settings.typing_enabled !== false,
+    });
+    const commandSettings = settings.commands && typeof settings.commands === 'object' ? settings.commands : {};
+    const commandPrefixInput = el('input', {
+      class: 'input input--mono',
+      type: 'text',
+      value: typeof commandSettings.prefix === 'string' ? commandSettings.prefix : '/',
+      maxlength: 8,
+      placeholder: '/',
+      'aria-label': '指令前缀',
+    });
+    const commandItems = [];
+    const commandRows = el('div', { class: 'bot-command-rows' });
+    function addCommandRow(item = {}) {
+      const textInput = el('input', {
+        class: 'input input--mono',
+        type: 'text',
+        value: typeof item.text === 'string' ? item.text : '',
+        maxlength: 80,
+        placeholder: 'help',
+        'aria-label': '指令文本',
+      });
+      const descriptionInput = el('input', {
+        class: 'input',
+        type: 'text',
+        value: typeof item.description === 'string' ? item.description : '',
+        maxlength: 120,
+        placeholder: '说明（可选）',
+        'aria-label': '指令说明（可选）',
+      });
+      const row = el(
+        'div',
+        { class: 'bot-command-row' },
+        textInput,
+        descriptionInput,
+        el('button', {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm',
+          'aria-label': '删除指令',
+          title: '删除指令',
+          onClick: () => {
+            row.remove();
+            const index = commandItems.findIndex((entry) => entry.row === row);
+            if (index >= 0) commandItems.splice(index, 1);
+          },
+        }, '删除'),
+      );
+      commandItems.push({ row, textInput, descriptionInput });
+      commandRows.append(row);
+    }
+    for (const item of Array.isArray(commandSettings.items) ? commandSettings.items : []) {
+      addCommandRow(item);
+    }
+    const addCommandButton = el('button', {
+      type: 'button',
+      class: 'btn btn--ghost btn--sm',
+      onClick: () => addCommandRow(),
+    }, '添加指令');
+    const requireMentionInput = el('input', {
+      type: 'checkbox',
+      checked: commandSettings.require_mention === true,
+    });
+    /**
+     * v31：是否允许 OneBot 接入方（对端框架）处理好友申请。
+     * 只对 onebot 类型渲染：官方 Bot 没有 OneBot 侧，摆一个永远不会生效的开关是误导。
+     */
+    let onebotFriendInput = null;
+    if (isOneBot) {
+      onebotFriendInput = el('input', {
+        type: 'checkbox',
+        checked: settings.onebot_friend_requests !== false,
+      });
+    }
+    const aiSettings = settings.ai ?? {};
+    const compressBounds = compressBoundsOf(bot);
+    let percentInput = null;
+    let percentNode = null;
+    let wakeMentionInput = null;
+    let wakeReplyInput = null;
+
+    if (!isOneBot) {
+      if (isSupport) {
+        // 客服 Bot 跟着站点配置走：不给假开关，只说明去哪改
+        percentNode = el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: '上下文压缩阈值' }),
+          el('p', {
+            class: 'dialog__hint',
+            dataset: { compressFollowSite: '1' },
+            text: '官方客服 Bot 跟随站点的默认百分比（根管理员在「管理 → 站点 LLM」里配置），这里不单独设置。',
+          }),
+        );
+      } else {
+        percentInput = el('input', {
+          class: 'input',
+          type: 'number',
+          name: 'compress-percent',
+          min: String(compressBounds.min),
+          max: String(compressBounds.max),
+          step: '1',
+          value: String(compressPercentOf(bot)),
+          'aria-label': '上下文压缩阈值百分比',
+        });
+        percentNode = el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: `上下文压缩阈值（${compressBounds.min}–${compressBounds.max}%）` }),
+          percentInput,
+          el('p', {
+            class: 'dialog__hint',
+            text:
+              `对话占到这个百分比（默认 ${COMPRESS_PERCENT_DEFAULT}%）时，较早的内容会被压成一段摘要，` +
+              '只把摘要和最近几条一起发出去。数值越小越省 token，但更早丢掉细节。',
+          }),
+        );
+
+        // v24：群聊唤醒开关（默认都开）。关掉后群里纯 @ 或引用回复都不再叫醒它，
+        // 只认私聊与关键词规则 —— 避免官方 Bot 在群里被 @ 一下就烧一次额度。
+        wakeMentionInput = el('input', {
+          type: 'checkbox',
+          checked: aiSettings.group_wake_on_mention !== false,
+        });
+        wakeReplyInput = el('input', {
+          type: 'checkbox',
+          checked: aiSettings.group_wake_on_reply !== false,
+        });
+        percentNode.append(
+          el('div', { class: 'field__sep' }),
+          el(
+            'label',
+            { class: 'rule-form__enabled' },
+            wakeMentionInput,
+            el('span', { text: '群聊里被 @ 时唤醒' }),
+          ),
+          el(
+            'label',
+            { class: 'rule-form__enabled' },
+            wakeReplyInput,
+            el('span', { text: '群聊里被引用回复时唤醒' }),
+          ),
+          el('p', {
+            class: 'dialog__hint',
+            text: '关掉后，群聊里的 @ / 引用不会再触发模型调用（私聊与关键词回复不受影响）。',
+          }),
+        );
+      }
+    }
+
+    if (!token) {
+      toast('登录已过期，请重新登录', { tone: 'danger' });
+      return;
+    }
+
+    openDialog({
+      title: `设置 · ${bot.name}`,
+      desc: 'Bot 是独立用户：可被搜索、可被加好友、有自己的在线状况，这几项和人类账号一致。',
+      body: [
+        el(
+          'label',
+          { class: 'rule-form__enabled' },
+          discoverableInput,
+          el('span', { text: '允许在聚合搜索里被搜到' }),
+        ),
+        el('p', {
+          class: 'dialog__hint',
+          text: '关掉后搜索不到它，但知道 UID 的人仍然可以精确添加；会话与历史不受影响。',
+        }),
+        el(
+          'label',
+          { class: 'rule-form__enabled' },
+          pokeEnabledInput,
+          el('span', { text: '允许 Bot 发出和接受戳一戳' }),
+        ),
+        el('p', {
+          class: 'dialog__hint',
+          text: '关闭后这个 Bot 不能戳别人，也不会接受别人对它的戳一戳。',
+        }),
+        el(
+          'label',
+          { class: 'rule-form__enabled' },
+          typingEnabledInput,
+          el('span', { text: '上报输入状态' }),
+        ),
+        el('p', {
+          class: 'dialog__hint',
+          text: '关闭只停止向对端上报输入状态，不影响接收和显示对方状态。',
+        }),
+        el('div', { class: 'field' },
+          el('span', { class: 'field__label', text: '指令前缀' }),
+          commandPrefixInput,
+          el('p', { class: 'dialog__hint', text: '在消息开头输入此前缀会显示指令补全。' }),
+        ),
+        el('div', { class: 'field' },
+          el('span', { class: 'field__label', text: '可用指令' }),
+          commandRows,
+          addCommandButton,
+          el(
+            'label',
+            { class: 'rule-form__enabled' },
+            requireMentionInput,
+            el('span', { text: '使用指令前要求 @ 这个 Bot' }),
+          ),
+          el('p', {
+            class: 'dialog__hint',
+            text: '填写指令名；补全时会自动加上前缀。说明可留空。',
+          }),
+        ),
+        fieldRow('好友申请策略', policySelect),
+        ...(onebotFriendInput
+          ? [
+              el(
+                'label',
+                { class: 'rule-form__enabled' },
+                onebotFriendInput,
+                el('span', { text: '允许 OneBot 接入方处理好友申请' }),
+              ),
+              el('p', {
+                class: 'dialog__hint',
+                text:
+                  '默认勾选：加这个 Bot 的申请可以由对端框架用 set_friend_add_request 通过/拒绝。' +
+                  '取消后它再调这个动作会失败（103），申请保持待处理，你仍然可以在网页「好友 → 申请」里处理。',
+              }),
+            ]
+          : []),
+        fieldRow('在线状况来源', modeSelect),
+        fieldRow('展示状态', stateSelect),
+        el('p', {
+          class: 'dialog__hint',
+          text: '「跟随接入状态」下这里表示“接入在线时显示成什么”；接入断开时一律对外显示离线。隐身则始终对外显示离线，但消息照常投递。',
+        }),
+        el('div', { class: 'field' }, el('span', { class: 'field__label', text: '状态文案' }), textInput),
+        el('div', { class: 'field' }, el('span', { class: 'field__label', text: '状态 Emoji' }), emojiGrid),
+        el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: '戳一戳动作' }),
+          pokePrefixInput,
+        ),
+        el('p', {
+          class: 'dialog__hint',
+          text: `别人戳它时使用的动作（≤5 字）：填「拍了拍」→ 显示「张三 拍了拍 ${bot.name}」；留空 → 使用「戳了戳」。`,
+        }),
+        el('div', { class: 'field' }, el('span', { class: 'field__label', text: '被戳文案' }), pokeInput),
+        el('p', {
+          class: 'dialog__hint',
+          text: `别人戳它时接在名字后面的一句（≤20 字）：填「脑门」→ 显示「张三 拍了拍 ${bot.name}的脑门」；留空 → 不显示「的」。`,
+        }),
+        percentNode,
+        current,
+      ],
+      confirmText: '保存',
+      onSubmit: async () => {
+        const prefix = commandPrefixInput.value.trim();
+        if (!prefix) throw new Error('指令前缀不能为空');
+        const items = commandItems
+          .map(({ textInput, descriptionInput }) => ({
+            text: textInput.value.trim(),
+            description: descriptionInput.value.trim(),
+          }))
+          .filter((item) => item.text)
+          .map((item) => ({
+            text: item.text,
+            ...(item.description ? { description: item.description } : {}),
+          }));
+        const patch = {
+          discoverable: discoverableInput.checked,
+          friendPolicy: policySelect.value,
+          pokeEnabled: pokeEnabledInput.checked,
+          typingEnabled: typingEnabledInput.checked,
+          commands: {
+            prefix,
+            items,
+            require_mention: requireMentionInput.checked,
+          },
+          presence: {
+            mode: modeSelect.value,
+            state: stateSelect.value,
+            text: textInput.value.trim(),
+            emoji: pickedEmoji,
+          },
+          pokePrefix: pokePrefixInput.value.trim(),
+          pokeText: pokeInput.value.trim(),
+        };
+        // v31：只有 onebot 类型才有这个开关；不渲染时不提交该字段（保持服务端原值）
+        if (onebotFriendInput) patch.onebotFriendRequests = onebotFriendInput.checked;
+        if (percentInput) {
+          const percent = Number.parseInt(percentInput.value, 10);
+          if (
+            !Number.isInteger(percent) ||
+            percent < compressBounds.min ||
+            percent > compressBounds.max
+          ) {
+            throw new Error(`压缩阈值必须是 ${compressBounds.min}–${compressBounds.max} 的整数`);
+          }
+          // 只有官方 Bot 有「上下文压缩」这回事（OneBot 的回复由对端框架自己生成）
+          patch.ai = { compress_percent: percent };
+        }
+        // v24：群聊唤醒开关与压缩阈值是同一次 PATCH 里的 ai 补丁（未出现的字段保持不变）
+        if (wakeMentionInput || wakeReplyInput) {
+          patch.ai = {
+            ...(patch.ai ?? {}),
+            group_wake_on_mention: wakeMentionInput ? wakeMentionInput.checked : aiSettings.group_wake_on_mention !== false,
+            group_wake_on_reply: wakeReplyInput ? wakeReplyInput.checked : aiSettings.group_wake_on_reply !== false,
+          };
+        }
+        await api.updateBotSettings(token, bot.id, patch);
+        toast('Bot 设置已保存', { tone: 'ok' });
+        void load();
+      },
+    });
+  }
+
+  /* -------------------------------- 编辑流程 ------------------------------- */
+
+  function openEditDialog(bot) {
+    const isOneBot = bot.kind === 'onebot';
+    const isSupport = bot.is_support_bot === true;
+    const aiSettings = bot.settings?.ai ?? {};
+    /** 当前选中的模型来源（own / site / redpacket）；客服 Bot 不显示这个选择器 */
+    let source = llmSourceOf(bot);
+    const showSourcePicker = !isOneBot && !isSupport;
+
+    const nameInput = el('input', {
+      class: 'input',
+      type: 'text',
+      maxlength: 32,
+      autocomplete: 'off',
+    });
+    nameInput.value = bot.name;
+
+    const body = [fieldRow('名称', nameInput)];
+    let promptInput = null;
+    let modeSelect = null;
+    let apiBaseInput = null;
+    let apiModelInput = null;
+    let apiKeyInput = null;
+    let clearKey = false;
+    /** own 来源才显示的节点（API 地址 / 模型 / Key / 回复策略） */
+    let ownFields = [];
+    /** site 来源的说明与额度 */
+    let siteFields = [];
+    /** redpacket 来源的授权选择 */
+    let redpacketFields = [];
+    let pickerButtons = new Map();
+    let grantSelect = null;
+    let grantFallbackInput = null;
+    let grantError = null;
+    const grantState = { loaded: false, loading: false };
+
+    if (!isOneBot) {
+      promptInput = el('textarea', {
+        class: 'input textarea',
+        rows: 6,
+        maxlength: LIMITS.promptChars,
+        spellcheck: false,
+        placeholder: '留空表示清空提示词',
+      });
+      promptInput.value = bot.system_prompt ?? '';
+
+      const counter = el('span', {
+        class: 'field__counter',
+        text: `${Array.from(promptInput.value).length} / ${LIMITS.promptChars}`,
+      });
+      promptInput.addEventListener('input', () => {
+        counter.textContent = `${Array.from(promptInput.value).length} / ${LIMITS.promptChars}`;
+      });
+
+      modeSelect = el(
+        'select',
+        { class: 'input' },
+        el('option', { value: 'hybrid', text: '关键词优先，未命中走 API（推荐）' }),
+        el('option', { value: 'keyword', text: '只走关键词（不发起任何外部请求）' }),
+        el('option', { value: 'api', text: '只走 API（关键词规则不生效）' }),
+      );
+      modeSelect.value = bot.reply_mode ?? 'hybrid';
+
+      apiBaseInput = el('input', {
+        class: 'input input--mono',
+        type: 'text',
+        spellcheck: false,
+        autocomplete: 'off',
+        maxlength: 500,
+        placeholder: 'https://api.example.com/v1（OpenAI 兼容）',
+      });
+      apiBaseInput.value = bot.api_base_url ?? '';
+
+      apiModelInput = el('input', {
+        class: 'input input--mono',
+        type: 'text',
+        spellcheck: false,
+        autocomplete: 'off',
+        maxlength: 64,
+        placeholder: '例如 gpt-4o-mini / qwen2.5',
+      });
+      apiModelInput.value = bot.api_model ?? '';
+
+      apiKeyInput = el('input', {
+        class: 'input input--mono',
+        type: 'password',
+        autocomplete: 'new-password',
+        maxlength: 300,
+        placeholder: bot.api_key_configured
+          ? `已配置 ${bot.api_key_hint ?? ''}；留空表示保持不变`
+          : 'sk-…（保存后只显示末 4 位）',
+      });
+
+      const clearKeyBtn = el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--ghost btn--sm',
+          hidden: !bot.api_key_configured,
+          onClick: () => {
+            clearKey = true;
+            apiKeyInput.value = '';
+            apiKeyInput.disabled = true;
+            apiKeyInput.placeholder = '已标记清除，保存后生效';
+            clearKeyBtn.hidden = true;
+            toast('保存后会清除已存储的 API Key', { tone: 'info' });
+          },
+        },
+        icon('trash-2', { size: 13 }),
+        '清除 Key',
+      );
+
+      /* ---------------------------- 自有 API 字段 ---------------------------- */
+
+      ownFields = [
+        fieldRow('回复策略', modeSelect),
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label' }, 'API Base URL'),
+          apiBaseInput,
+          el('span', {
+            class: 'settings__row-desc',
+            text: 'OpenAI 兼容端点：填 …/v1 会自动补 /chat/completions，也可直接填完整地址。仅允许 http(s)；内网/本地地址需要部署者在 .env 的 OFFICIAL_API_ALLOWED_HOSTS 放行。',
+          }),
+        ),
+        fieldRow('模型', apiModelInput),
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label' }, 'API Key', clearKeyBtn),
+          apiKeyInput,
+          el('span', {
+            class: 'settings__row-desc',
+            text: '服务端用主密钥加密后存储，只回末 4 位；不会出现在日志、列表或聊天记录里。留空表示不修改。',
+          }),
+        ),
+      ];
+
+      /* ------------------------------ 站点统一 LLM ----------------------------- */
+
+      const quotaText = quotaSummary(bot);
+      siteFields = [
+        el('p', {
+          class: 'dialog__hint',
+          text: '无需配置大模型 API；受管理员单用户额度限制。调用走站点的统一模型，费用由站点承担。',
+        }),
+        quotaText
+          ? el('p', { class: 'dialog__hint', text: `本月额度：${quotaText}` })
+          : el('p', { class: 'dialog__hint', text: '管理员还没有给你设置额度（默认不限）。' }),
+        quotaExhausted(bot)
+          ? el('p', {
+              class: 'memp-error',
+              text: '额度已用尽：本月需要管理员重置用量或提高限额后，这个 Bot 才能继续回答。',
+            })
+          : null,
+      ].filter(Boolean);
+
+      /* ------------------------------ Token 红包 ------------------------------ */
+
+      grantSelect = el(
+        'select',
+        { class: 'input' },
+        el('option', { value: '', text: '（正在读取可用的 Token 红包…）' }),
+      );
+      grantSelect.disabled = true;
+      grantFallbackInput = el('input', {
+        class: 'input input--mono',
+        type: 'text',
+        maxlength: 120,
+        autocomplete: 'off',
+        spellcheck: false,
+        placeholder: '红包授权 ID（列表读取失败时可手填）',
+      });
+      grantFallbackInput.value = aiSettings.redpacket_grant_id ?? '';
+      grantFallbackInput.hidden = true;
+      grantError = el('p', { class: 'memp-error', hidden: true });
+
+      redpacketFields = [
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: 'Token 红包授权' }),
+          grantSelect,
+          grantFallbackInput,
+          grantError,
+          el('span', {
+            class: 'settings__row-desc',
+            text: '红包额度用完 / 过期后这个 Bot 会明确报错，不会偷偷改用站点额度。授权只能在「Token 红包」里领取或转让。',
+          }),
+        ),
+      ];
+
+      /* -------------------------------- 分段选择 ------------------------------- */
+
+      const picker = el('div', {
+        class: 'source-picker',
+        role: 'radiogroup',
+        'aria-label': '模型来源',
+      });
+      if (showSourcePicker) {
+        for (const value of ['own', 'site', 'redpacket']) {
+          const button = el(
+            'button',
+            {
+              type: 'button',
+              class: 'source-option',
+              role: 'radio',
+              'aria-checked': value === source ? 'true' : 'false',
+              dataset: { source: value },
+              title: LLM_SOURCE_HINT[value],
+              onClick: () => {
+                source = value;
+                syncSource();
+              },
+            },
+            LLM_SOURCE_LABEL[value],
+          );
+          pickerButtons.set(value, button);
+          picker.append(button);
+        }
+      }
+
+      async function loadGrants() {
+        if (grantState.loaded || grantState.loading) return;
+        const token = getToken();
+        if (!token) return;
+        grantState.loading = true;
+        try {
+          const data = await api.redpacketGrants(token);
+          const grants = Array.isArray(data?.grants) ? data.grants : [];
+          const current = aiSettings.redpacket_grant_id ?? '';
+          const options = [
+            el('option', {
+              value: '',
+              text: grants.length > 0 ? '请选择一个红包授权…' : '没有可用的红包授权',
+            }),
+          ];
+          let hasCurrent = false;
+          for (const grant of grants) {
+            const id = String(grant?.id ?? '');
+            if (!id) continue;
+            if (id === current) hasCurrent = true;
+            const parts = [shortGrantId(id)];
+            // 后端字段是 remaining_tokens（契约里写作 remaining），两种都认
+            const remaining = Number(grant.remaining ?? grant.remaining_tokens);
+            const amount = Number(grant.amount);
+            if (Number.isFinite(remaining)) parts.push(`剩余 ${fmtCount(remaining)}`);
+            else if (Number.isFinite(amount)) parts.push(`面额 ${fmtCount(amount)}`);
+            const status = typeof grant.status === 'string' ? grant.status : '';
+            if (status) parts.push(status);
+            const scope = Array.isArray(grant.model_scope)
+              ? grant.model_scope.filter((item) => typeof item === 'string')
+              : typeof grant.model_scope === 'string'
+                ? [grant.model_scope]
+                : [];
+            if (scope.length > 0) parts.push(scope.slice(0, 2).join(' / '));
+            const option = el('option', { value: id, text: parts.join(' · ') });
+            // 只有可用（active）的授权能选；当前已绑定但失效的那条仍要能显示出来
+            if (status && status !== 'active' && id !== current) option.disabled = true;
+            options.push(option);
+          }
+          // 当前绑定的授权可能已经不在列表里（用完 / 过期）：额外补一条，别让它被悄悄换掉
+          if (current && !hasCurrent) {
+            options.push(el('option', { value: current, text: `${shortGrantId(current)}（当前绑定）` }));
+          }
+          grantSelect.replaceChildren(...options);
+          grantSelect.value = current;
+          grantSelect.disabled = grants.length === 0 && !current;
+          grantState.loaded = true;
+          if (grants.length === 0 && !current) {
+            grantSelect.hidden = true;
+            grantFallbackInput.hidden = false;
+            grantError.hidden = false;
+            grantError.textContent =
+              '没有可用的红包授权：先去「Token 红包」领取，或直接在下面填写授权 ID。';
+          } else {
+            grantError.hidden = true;
+          }
+        } catch (err) {
+          // 后端可能还没实现这个接口（404）/ 服务还没重启：退化成手填授权 ID，
+          // 而不是把「Token 红包」这个来源变成死选项
+          grantSelect.hidden = true;
+          grantFallbackInput.hidden = false;
+          grantError.hidden = false;
+          const reason =
+            err && typeof err === 'object' && (err.status === 404 || err.status === 405)
+              ? '服务端暂未提供红包列表（可能还没部署这个接口）'
+              : humanError(err);
+          grantError.textContent = `读取红包列表失败：${reason}。可以直接填写授权 ID。`;
+        } finally {
+          grantState.loading = false;
+        }
+      }
+
+      function syncSource() {
+        for (const [value, button] of pickerButtons) {
+          button.setAttribute('aria-checked', value === source ? 'true' : 'false');
+        }
+        for (const node of ownFields) node.hidden = showSourcePicker && source !== 'own';
+        for (const node of siteFields) node.hidden = !showSourcePicker || source !== 'site';
+        for (const node of redpacketFields) node.hidden = !showSourcePicker || source !== 'redpacket';
+        if (showSourcePicker && source === 'redpacket') void loadGrants();
+      }
+
+      if (showSourcePicker) {
+        syncSource();
+        body.push(
+          el(
+            'div',
+            { class: 'field' },
+            el('span', { class: 'field__label', text: '模型来源' }),
+            picker,
+            el('span', {
+              class: 'settings__row-desc',
+              text:
+                '「自有 API」用你自己填的端点与 Key；「站点统一 LLM」由管理员出 Key 并按单用户额度计入；' +
+                '「Token 红包」用你领取的红包额度。切换到后两者保存时会清空已保存的自有 API 地址与 Key。',
+            }),
+          ),
+        );
+      }
+      body.push(
+        ...(isSupport ? ownFields : []),
+        ...(showSourcePicker ? [...ownFields, ...siteFields, ...redpacketFields] : []),
+        el(
+          'label',
+          { class: 'field' },
+          el('span', { class: 'field__label' }, 'system_prompt', counter),
+          promptInput,
+          el('span', {
+            class: 'settings__row-desc',
+            text: '每次请求都会作为 system 消息发送；客户端不能覆盖它。服务端不保存对话历史。',
+          }),
+        ),
+      );
+    }
+
+    function readGrantId() {
+      if (grantSelect && !grantSelect.hidden && grantSelect.value.trim()) {
+        return grantSelect.value.trim();
+      }
+      return grantFallbackInput ? grantFallbackInput.value.trim() : '';
+    }
+
+    openDialog({
+      title: isOneBot ? '重命名 OneBot' : '官方 Bot 回复设置',
+      desc: isOneBot
+        ? '改名不会影响 Token 与现有反向 WS 连接。'
+        : '关键词规则纯本地匹配；模型来源决定用谁的 Key 出话，服务端无状态调用（不保存历史）。',
+      body,
+      confirmText: '保存',
+      onSubmit: async () => {
+        const name = nameInput.value.trim();
+        if (!name) throw new Error('请填写 Bot 名称');
+
+        const token = getToken();
+        if (!token) throw new Error('登录已过期，请重新登录');
+
+        const patch = { name };
+        if (!isOneBot) {
+          patch.systemPrompt = promptInput.value;
+          patch.replyMode = modeSelect.value;
+          if (showSourcePicker && source !== 'own') {
+            // 切到站点 / 红包后，自有 API 配置不再参与推理：按接口语义清空（'' = 清除）
+            patch.apiBaseUrl = '';
+            patch.apiModel = '';
+            patch.apiKey = '';
+          } else {
+            patch.apiBaseUrl = apiBaseInput.value.trim();
+            patch.apiModel = apiModelInput.value.trim();
+            if (clearKey) patch.apiKey = '';
+            else if (apiKeyInput.value.trim().length > 0) patch.apiKey = apiKeyInput.value.trim();
+          }
+        }
+
+        const grantId = readGrantId();
+        if (!isOneBot && showSourcePicker && source === 'redpacket' && !grantId) {
+          throw new Error('请选择一个 Token 红包授权（或填写授权 ID）');
+        }
+
+        // 先写模型来源（服务端会校验红包 Grant 的归属与有效期），再改名/写 API 字段：
+        // 授权填错时不会先把已保存的自有 API 配置清掉。
+        if (!isOneBot && showSourcePicker) {
+          const aiPatch = { llm_source: source };
+          if (source === 'redpacket') aiPatch.redpacket_grant_id = grantId;
+          await api.updateBotSettings(token, bot.id, { ai: aiPatch });
+        }
+        await api.updateBot(token, bot.id, patch);
+        toast('已保存', { tone: 'ok' });
+        void load();
+      },
+    });
+  }
+
+  /* ------------------------------ 关键词规则 ------------------------------- */
+
+  /** 规则对话框：列表中可启用/停用/编辑/删除，底部表单新增或保存修改（不关闭对话框） */
+  function openRulesDialog(bot) {
+    const token = getToken();
+    if (!token) {
+      toast('登录已过期，请重新登录', { tone: 'danger' });
+      return;
+    }
+
+    let editingId = null;
+
+    const keywordInput = el('input', {
+      class: 'input',
+      type: 'text',
+      autocomplete: 'off',
+      placeholder: '你好, 帮助, 在吗（逗号分隔，最多 10 个）',
+    });
+    const matchSelect = el(
+      'select',
+      { class: 'input' },
+      el('option', { value: 'contains', text: '包含关键词即命中' }),
+      el('option', { value: 'exact', text: '整条消息完全等于关键词' }),
+    );
+    const replyInput = el('textarea', {
+      class: 'input textarea',
+      rows: 3,
+      maxlength: 2000,
+      spellcheck: false,
+      placeholder: '命中后回复的内容，支持 Markdown；{user} 会替换成发送者昵称',
+    });
+    const priorityInput = el('input', {
+      class: 'input input--mono',
+      type: 'number',
+      min: -100,
+      max: 100,
+      step: 1,
+      value: '0',
+      title: '数字越大越先匹配',
+    });
+    const enabledInput = el('input', { type: 'checkbox', checked: true });
+    const formTitle = el('span', { class: 'field__label', text: '新增关键词规则' });
+    const errorEl = el('p', { class: 'rules-error', hidden: true });
+    const listEl = el('div', { class: 'rules-list' });
+
+    const submitBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => void save() },
+      '添加规则',
+    );
+    const cancelEditBtn = el(
+      'button',
+      { type: 'button', class: 'btn btn--ghost btn--sm', hidden: true, onClick: () => resetForm() },
+      '取消编辑',
+    );
+
+    function showError(message) {
+      errorEl.hidden = false;
+      errorEl.textContent = message;
+    }
+
+    function resetForm() {
+      editingId = null;
+      keywordInput.value = '';
+      matchSelect.value = 'contains';
+      replyInput.value = '';
+      priorityInput.value = '0';
+      enabledInput.checked = true;
+      formTitle.textContent = '新增关键词规则';
+      submitBtn.textContent = '添加规则';
+      cancelEditBtn.hidden = true;
+      errorEl.hidden = true;
+    }
+
+    function beginEdit(rule) {
+      editingId = rule.id;
+      keywordInput.value = rule.keywords.join(', ');
+      matchSelect.value = rule.match_type;
+      replyInput.value = rule.reply;
+      priorityInput.value = String(rule.priority);
+      enabledInput.checked = rule.enabled;
+      formTitle.textContent = `编辑规则 · ${rule.keywords.join(' / ')}`;
+      submitBtn.textContent = '保存修改';
+      cancelEditBtn.hidden = false;
+      errorEl.hidden = true;
+      keywordInput.focus();
+    }
+
+    async function save() {
+      errorEl.hidden = true;
+      const keywords = keywordInput.value
+        .split(/[,，;；\n]/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (keywords.length === 0) {
+        showError('至少填一个关键词');
+        return;
+      }
+      if (keywords.length > 10) {
+        showError('每条规则最多 10 个关键词');
+        return;
+      }
+      if (replyInput.value.trim().length === 0) {
+        showError('回复内容不能为空');
+        return;
+      }
+
+      const payload = {
+        keywords,
+        match_type: matchSelect.value,
+        reply: replyInput.value,
+        priority: Number(priorityInput.value) || 0,
+        enabled: enabledInput.checked,
+      };
+
+      submitBtn.disabled = true;
+      try {
+        if (editingId) {
+          await api.updateBotRule(token, bot.id, editingId, payload);
+          toast('规则已更新', { tone: 'ok' });
+        } else {
+          await api.createBotRule(token, bot.id, payload);
+          toast('规则已添加', { tone: 'ok' });
+        }
+        resetForm();
+        await refresh();
+        void load();
+      } catch (err) {
+        showError(humanError(err));
+      } finally {
+        submitBtn.disabled = false;
+      }
+    }
+
+    async function toggle(rule) {
+      try {
+        await api.updateBotRule(token, bot.id, rule.id, { enabled: !rule.enabled });
+        await refresh();
+        void load();
+      } catch (err) {
+        showError(humanError(err));
+      }
+    }
+
+    async function remove(rule) {
+      try {
+        await api.deleteBotRule(token, bot.id, rule.id);
+        if (editingId === rule.id) resetForm();
+        toast('规则已删除', { tone: 'info' });
+        await refresh();
+        void load();
+      } catch (err) {
+        showError(humanError(err));
+      }
+    }
+
+    function ruleRow(rule) {
+      return el(
+        'div',
+        { class: `rule-row${rule.enabled ? '' : ' is-disabled'}` },
+        el(
+          'div',
+          { class: 'rule-row__main' },
+          el(
+            'div',
+            { class: 'rule-row__head' },
+            el('span', { class: 'rule-row__keywords', text: rule.keywords.join(' / ') }),
+            el('span', { class: 'badge', text: rule.match_type === 'exact' ? '精确' : '包含' }),
+            el('span', { class: 'badge', text: `优先级 ${rule.priority}` }),
+            rule.enabled ? null : el('span', { class: 'badge', text: '已停用' }),
+          ),
+          el('p', { class: 'rule-row__reply', text: truncate(rule.reply, 160) }),
+        ),
+        el(
+          'div',
+          { class: 'rule-row__actions' },
+          el(
+            'button',
+            { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => void toggle(rule) },
+            rule.enabled ? '停用' : '启用',
+          ),
+          el(
+            'button',
+            { type: 'button', class: 'btn btn--ghost btn--sm', onClick: () => beginEdit(rule) },
+            '编辑',
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--danger btn--ghost btn--icon',
+              title: '删除规则',
+              'aria-label': '删除规则',
+              onClick: () => void remove(rule),
+            },
+            icon('trash-2', { size: 14 }),
+          ),
+        ),
+      );
+    }
+
+    async function refresh() {
+      try {
+        const data = await api.listBotRules(token, bot.id);
+        const rules = Array.isArray(data.rules) ? data.rules : [];
+        listEl.replaceChildren(
+          ...(rules.length > 0
+            ? rules.map(ruleRow)
+            : [
+                el('p', {
+                  class: 'rules-empty',
+                  text: '还没有关键词规则。添加后，命中关键词的消息会立即得到固定回复（不发起任何外部请求）。',
+                }),
+              ]),
+        );
+      } catch (err) {
+        listEl.replaceChildren(el('p', { class: 'rules-error', text: humanError(err) }));
+      }
+    }
+
+    void refresh();
+
+    openDialog({
+      title: `关键词回复 · ${bot.name}`,
+      desc: '优先级大的先匹配；纯关键词回复不发外部请求。若同时配置了 API，未命中关键词时才会调用 API。',
+      body: [
+        listEl,
+        el(
+          'div',
+          { class: 'rule-form' },
+          el('div', { class: 'rule-form__head' }, formTitle, cancelEditBtn),
+          el(
+            'div',
+            { class: 'rule-form__grid' },
+            fieldRow('关键词', keywordInput),
+            fieldRow('匹配方式', matchSelect),
+            fieldRow('优先级', priorityInput),
+            el(
+              'label',
+              { class: 'rule-form__enabled' },
+              enabledInput,
+              el('span', { text: '启用' }),
+            ),
+          ),
+          el('label', { class: 'field' }, el('span', { class: 'field__label', text: '回复内容' }), replyInput),
+          errorEl,
+          el('div', { class: 'rule-form__actions' }, submitBtn),
+        ),
+      ],
+      cancelText: '关闭',
+      confirmText: '完成',
+    });
+  }
+
+  async function removeBot(bot) {
+    openConfirmDialog({
+      title: `删除「${bot.name}」`,
+      desc:
+        bot.kind === 'onebot'
+          ? '删除后 Token 立即失效，反向 WS 连接会被断开；这个操作不可撤销。'
+          : '删除后提示词、API 配置与关键词规则一并清除；这个操作不可撤销。',
+      confirmText: '删除',
+      onConfirm: async () => {
+        const token = getToken();
+        if (!token) throw new Error('登录已过期，请重新登录');
+        await api.deleteBot(token, bot.id);
+        toast('Bot 已删除', { tone: 'info' });
+        void load();
+      },
+    });
+  }
+
+  /* --------------------------------- 组装 --------------------------------- */
+
+  const element = el(
+    'div',
+    { class: 'manage scroll' },
+    el(
+      'div',
+      { class: 'manage__inner' },
+      el(
+        'div',
+        { class: 'manage__head' },
+        el(
+          'div',
+          {},
+          el('h1', { text: 'Bot' }),
+          el('p', {
+            text: '创建 OneBot 或官方 Bot；两类共用每人 10 个额度，Token 绝不落库到浏览器。',
+          }),
+        ),
+        el('div', { class: 'manage__head-actions' }, refreshBtn, createBtn),
+      ),
+      el(
+        'div',
+        { class: 'bots__usage' },
+        el(
+          'div',
+          { class: 'bots__usage-main' },
+          el('span', { class: 'bots__usage-title', text: '额度' }),
+          countText,
+        ),
+        meter,
+      ),
+      groups,
+      el('p', {
+        class: 'manage__footnote',
+        text: '官方 Bot 的 API 地址由 Bot 主人配置；平台只连接通过 SSRF 校验的地址（默认仅公网 HTTPS，内网地址需部署者在 OFFICIAL_API_ALLOWED_HOSTS 放行）。API Key 加密存储、只回末 4 位。',
+      }),
+    ),
+  );
+
+  render();
+  void load();
+  const refreshTimer = window.setInterval(() => {
+    if (loading || refreshing) return;
+    refreshing = true;
+    void load({ silent: true }).finally(() => {
+      refreshing = false;
+    });
+  }, 15_000);
+
+  return {
+    element,
+    destroy() {
+      window.clearInterval(refreshTimer);
+      loadRequestId += 1;
+    },
+  };
+}

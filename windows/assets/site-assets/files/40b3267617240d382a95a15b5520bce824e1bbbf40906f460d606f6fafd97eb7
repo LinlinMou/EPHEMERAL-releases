@@ -1,0 +1,954 @@
+/**
+ * 平台管理页（/admin）。
+ *
+ * 权限（与 src/admin/routes.ts 对应）：
+ *   - 根管理员（root，第一个注册的用户）：任免管理员、配置 SMTP、设置人机验证轮数，
+ *     同时拥有管理员的全部能力；
+ *   - 管理员（admin）：检索用户、封禁 / 解封（封禁必须写理由）、查看审计；
+ *   - 两者都保留普通用户的全部权利（聊天 / 群 / Bot / 备份不受影响）。
+ *
+ * 页面上所有「危险/治理」动作都会立刻重拉一次 overview，确保界面与服务端一致。
+ */
+
+import { api, getToken, humanError } from '../api.js';
+import { openConfirmDialog, openDialog } from '../components/dialog.js';
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { shortId } from '../config.js';
+import { toast } from '../toast.js';
+
+if (!document.querySelector('link[href$="/admin.css"], link[href*="/admin.css?"]')) {
+  document.head.append(el('link', { rel: 'stylesheet', href: '/assets/css/admin.css' }));
+}
+
+const ACTION_LABELS = {
+  'admin.grant': '设为管理员',
+  'admin.revoke': '取消管理员',
+  'user.ban': '封禁用户',
+  'user.unban': '解封用户',
+  'platform.pow': '修改人机验证',
+  'platform.smtp': '修改 SMTP',
+  // v28：站点下载链接（src/site/routes.ts 的审计动作名）
+  'platform.site': '修改下载链接',
+  // v24：站点 LLM 用户额度
+  'platform.llm_quota': '修改用户额度',
+  // v57：功能建议的管理端动作（src/suggestions/routes.ts 写入）
+  'suggestion.status': '建议改判',
+  'suggestion.vote': '建议重新评审',
+  'suggestion.delete': '丢弃建议',
+  'suggestion.cleanup': '清理建议',
+};
+
+const ROLE_LABELS = { root: '根管理员', admin: '管理员', user: '普通用户' };
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  const date = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function field(label, control, { wide = false } = {}) {
+  return el(
+    'label',
+    { class: `admin__field${wide ? ' admin__field--wide' : ''}` },
+    el('span', { text: label }),
+    control,
+  );
+}
+
+function tag(text, tone) {
+  return el('span', { class: 'admin__tag', ...(tone ? { dataset: { tone } } : {}), text });
+}
+
+function section(label, ...children) {
+  return el(
+    'section',
+    { class: 'admin__section' },
+    el('div', { class: 'admin__label', text: label }),
+    ...children,
+  );
+}
+
+export function createAdminView() {
+  let overview = null;
+  let users = [];
+  let audit = [];
+  let loading = true;
+  let error = '';
+
+  /* -------------------------------- 页面头 -------------------------------- */
+
+  const roleBadge = el('span', { class: 'admin__role' });
+  const headDesc = el('p', { text: '平台治理：人机验证、发信通道、管理员与封禁。' });
+
+  const refreshBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => void loadAll() },
+    icon('refresh-cw', { size: 14 }),
+    '刷新',
+  );
+
+  const errorBox = el('div', { class: 'admin__error', hidden: true, role: 'alert' });
+
+  /* ------------------------------ 人机验证 ------------------------------- */
+
+  const powInput = el('input', {
+    class: 'input admin__number',
+    type: 'number',
+    min: '1',
+    max: '20',
+    step: '1',
+    name: 'pow-rounds',
+    'aria-label': '人机验证次数',
+  });
+  const powSaveBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => void savePow() },
+    '保存',
+  );
+  const powMeta = el('span', { class: 'admin__row-desc', text: '加载中…' });
+
+  const powSection = section(
+    '人机验证 · 每次请求的 PoW 次数',
+    el(
+      'div',
+      { class: 'admin__row' },
+      el(
+        'div',
+        { class: 'admin__row-main' },
+        el('span', { class: 'admin__row-title', text: '计算轮数（最小 1，最大 20）' }),
+        el('span', {
+          class: 'admin__row-desc',
+          text: '注册、登录、发送邮箱验证码之前，客户端都要先完成这么多轮哈希计算；轮数越多，脚本化请求的代价越高。',
+        }),
+        powMeta,
+      ),
+      el('div', { class: 'admin__controls' }, powInput, powSaveBtn),
+    ),
+  );
+
+  /* --------------------------------- SMTP -------------------------------- */
+
+  const smtpStatus = el('div', { class: 'admin__status', text: '加载中…' });
+  const smtpHost = el('input', { class: 'input', type: 'text', name: 'smtp-host', placeholder: 'smtp.example.com', autocomplete: 'off' });
+  const smtpPort = el('input', { class: 'input', type: 'number', name: 'smtp-port', min: '1', max: '65535', placeholder: '587' });
+  const smtpUser = el('input', { class: 'input', type: 'text', name: 'smtp-user', placeholder: '登录账号（可留空）', autocomplete: 'off' });
+  const smtpPassword = el('input', { class: 'input', type: 'password', name: 'smtp-password', placeholder: '口令（留空表示不修改）', autocomplete: 'new-password' });
+  const smtpFromEmail = el('input', { class: 'input', type: 'email', name: 'smtp-from-email', placeholder: 'noreply@example.com' });
+  const smtpFromName = el('input', { class: 'input', type: 'text', name: 'smtp-from-name', placeholder: '栖鸟', maxlength: '64' });
+  const smtpSecure = el('input', { type: 'checkbox', name: 'smtp-secure' });
+
+  const smtpSaveBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => void saveSmtp() },
+    icon('server', { size: 14 }),
+    '保存配置',
+  );
+  const smtpTestBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => openTestSmtpDialog() },
+    icon('mail-check', { size: 14 }),
+    '发送测试邮件',
+  );
+  const smtpClearBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--danger btn--sm', onClick: () => clearSmtp() },
+    icon('trash-2', { size: 14 }),
+    '清空配置',
+  );
+
+  const smtpSection = section(
+    '发信通道 · 仅根管理员可配置',
+    smtpStatus,
+    el(
+      'div',
+      { class: 'admin__form' },
+      field('SMTP 服务器', smtpHost),
+      field('端口', smtpPort),
+      field('登录账号', smtpUser),
+      field('登录口令', smtpPassword),
+      field('发件邮箱', smtpFromEmail),
+      field('发件人名称', smtpFromName),
+      el(
+        'label',
+        { class: 'admin__field admin__field--wide' },
+        el('span', { text: '连接方式' }),
+        el(
+          'label',
+          { class: 'auth__terms' },
+          el('span', { class: 'checkbox' }, smtpSecure),
+          el('span', { text: '使用隐式 TLS（常见于 465 端口）；不勾选则按服务器能力自动 STARTTLS（常见于 587/25）。' }),
+        ),
+      ),
+    ),
+    el('div', { class: 'admin__actions' }, smtpSaveBtn, smtpTestBtn, smtpClearBtn),
+    el('p', {
+      class: 'admin__hint',
+      text: '口令会用服务端密钥环做 AES-256-GCM 加密后再入库，任何接口都不会回显；邮件正文使用本站自己的 HTML 模板（墨色 + 苔绿），不经过第三方模板服务。',
+    }),
+  );
+
+  /* -------------------------------- 管理员 -------------------------------- */
+
+  const adminList = el('div', { class: 'admin__users', dataset: { list: 'admins' } });
+  const grantInput = el('input', {
+    class: 'input',
+    type: 'text',
+    name: 'grant-user',
+    placeholder: '用户 UID 或邮箱（用户名可重名，不再受理）',
+    autocomplete: 'off',
+  });
+  const grantBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--sm', onClick: () => void grantAdmin() },
+    icon('user-check', { size: 14 }),
+    '设为管理员',
+  );
+
+  const adminsSection = section(
+    '管理员 · 仅根管理员可任免',
+    el('div', { class: 'admin__hint', text: '管理员可以封禁 / 解封用户并查看审计，但不能修改 SMTP 与人机验证轮数；根管理员本人不可被取消。' }),
+    adminList,
+    el('div', { class: 'admin__search' }, grantInput, grantBtn),
+  );
+
+  /* ------------------------------- 用户管理 -------------------------------- */
+
+  const userSearchInput = el('input', {
+    class: 'input',
+    type: 'search',
+    name: 'user-search',
+    placeholder: '按用户名、邮箱或用户 ID 检索',
+    autocomplete: 'off',
+  });
+  const userSearchBtn = el(
+    'button',
+    { type: 'submit', class: 'btn btn--sm' },
+    icon('search', { size: 14 }),
+    '检索',
+  );
+  const userList = el('div', { class: 'admin__users', dataset: { list: 'users' } });
+
+  const usersSection = section(
+    '用户 · 封禁必须写明理由',
+    el('div', { class: 'admin__hint', text: '封禁会立即踢掉该用户已建立的实时连接，并拒绝其后续登录；聊天数据不会删除，解封即可恢复。根管理员不可被封禁。' }),
+    el(
+      'form',
+      {
+        class: 'admin__search',
+        onSubmit: (event) => {
+          event.preventDefault();
+          void loadUsers();
+        },
+      },
+      userSearchInput,
+      userSearchBtn,
+    ),
+    userList,
+  );
+
+  /* --------------------------------- 审计 --------------------------------- */
+
+  const auditList = el('div', { class: 'admin__audit' });
+  const auditSection = section(
+    '治理审计',
+    el('div', { class: 'admin__hint', text: '只记录治理动作（任免、封禁/解封、改配置），不含任何消息正文、Token 或 SMTP 口令。' }),
+    auditList,
+  );
+
+  /* ------------------------------ 分区容器 ------------------------------- */
+
+  /**
+   * 管理页从 v28 起按**分区**组织：本文件只负责「框架 + 内置治理分区」，
+   * 其它分区（平台公告 / 站点 LLM / Bug 反馈 / 站点下载链接 …）各自一个模块，
+   * 用下面的动态 import 自注册。契约在 admin-llm.js 顶部（id / title / order /
+   * mount(container) / unmount?()，default 为 null = 还没实现 → 跳过）。
+   *
+   * 为什么分区：这个文件原本是 24KB 的单体，任何人加功能都要改同一个文件，
+   * 合并冲突不断；拆开以后「谁的功能谁维护一个文件」。
+   */
+  const tabBar = el('div', {
+    class: 'admin__tabs',
+    role: 'tablist',
+    'aria-label': '管理分区',
+    dataset: { tabs: '' },
+  });
+
+  // 可选分区加载失败时的**就地**提示（不用 toast：一进页面就弹三条会盖住内容）
+  const partitionNotice = el('div', { class: 'admin__hint', hidden: true, dataset: { partitionNotice: '' } });
+
+  const panel = el('div', { class: 'admin__panel', dataset: { panel: '' } });
+
+  // 内置治理分区的内容（PoW / SMTP / 管理员 / 用户 / 审计）保持原样，只是换了个容器
+  const governanceBody = el(
+    'div',
+    { class: 'admin__stack', dataset: { partitionBody: 'governance' } },
+    powSection,
+    smtpSection,
+    adminsSection,
+    usersSection,
+    auditSection,
+  );
+
+  const root = el(
+    'div',
+    { class: 'admin scroll' },
+    el(
+      'div',
+      { class: 'admin__inner' },
+      el(
+        'div',
+        { class: 'admin__head' },
+        el('div', {}, el('h1', { text: '管理' }), headDesc),
+        el('div', { class: 'admin__controls' }, roleBadge, refreshBtn),
+      ),
+      errorBox,
+      // 分区标签条 + 分区容器：内容由下面的分区注册表填（治理分区是内置的）
+      tabBar,
+      partitionNotice,
+      panel,
+    ),
+  );
+
+  /* -------------------------------- 数据层 -------------------------------- */
+
+  function requireToken() {
+    const token = getToken();
+    if (!token) throw new Error('登录已过期，请重新登录');
+    return token;
+  }
+
+  async function loadAll() {
+    const token = getToken();
+    if (!token) return;
+    // 连点「刷新」会并发多次请求，后到的旧响应可能覆盖新结果
+    if (loadAll.running) return;
+    loadAll.running = true;
+    refreshBtn.disabled = true;
+    loading = true;
+    renderError();
+    try {
+      overview = await api.adminOverview(token);
+      error = '';
+      renderOverview();
+      await Promise.all([loadUsers({ keepQuery: true }), loadAudit()]);
+    } catch (err) {
+      error = humanError(err);
+    } finally {
+      loading = false;
+      loadAll.running = false;
+      refreshBtn.disabled = false;
+      renderError();
+    }
+  }
+
+  async function loadUsers({ keepQuery = false } = {}) {
+    try {
+      const token = requireToken();
+      const data = await api.adminUsers(token, keepQuery ? userSearchInput.value.trim() : '');
+      users = Array.isArray(data.users) ? data.users : [];
+      renderUsers();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '用户列表加载失败' });
+    }
+  }
+
+  async function loadAudit() {
+    try {
+      const token = requireToken();
+      const data = await api.adminAudit(token);
+      audit = Array.isArray(data.items) ? data.items : [];
+      renderAudit();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '审计加载失败' });
+    }
+  }
+
+  /* -------------------------------- 渲染层 -------------------------------- */
+
+  const isRoot = () => overview?.me?.role === 'root';
+  const rootAdminId = () => overview?.root_admin_id ?? null;
+
+  function renderError() {
+    errorBox.hidden = !error;
+    if (error) {
+      errorBox.replaceChildren(icon('triangle-alert', { size: 14 }), el('span', { text: error }));
+    } else {
+      errorBox.replaceChildren();
+    }
+  }
+
+  function renderOverview() {
+    if (!overview) return;
+    const me = overview.me;
+    roleBadge.dataset.role = me.role;
+    roleBadge.replaceChildren(
+      icon(me.role === 'root' ? 'crown' : 'shield', { size: 14 }),
+      el('span', { text: `${ROLE_LABELS[me.role] ?? me.role} · ${me.username}` }),
+    );
+
+    headDesc.textContent =
+      `平台治理：共 ${overview.stats?.users ?? 0} 个账号 · ${overview.stats?.admins ?? 0} 个管理员 · ` +
+      `${overview.stats?.banned ?? 0} 个封禁中`;
+
+    // PoW
+    powInput.value = String(overview.pow?.rounds ?? '');
+    powInput.disabled = !isRoot();
+    powSaveBtn.hidden = !isRoot();
+    powMeta.textContent = `当前 ${overview.pow?.rounds ?? '?'} 次 / 每次难度 ${overview.pow?.bits ?? '?'} 位` +
+      (overview.pow?.updated_at ? ` · 最近修改 ${fmtTime(overview.pow.updated_at)}` : '');
+
+    // SMTP
+    smtpSection.hidden = !isRoot();
+    const smtp = overview.smtp ?? {};
+    smtpStatus.replaceChildren(
+      smtp.configured
+        ? tag(`已配置：${smtp.host}:${smtp.port}`, 'ok')
+        : tag('未配置（无法发送验证码）', 'danger'),
+      smtp.has_password ? tag('口令已加密保存') : tag('无口令（匿名中继）'),
+      smtp.from_email ? el('span', { class: 'admin__row-desc', text: `发件人：${smtp.from_name} <${smtp.from_email}>` }) : '',
+    );
+    smtpHost.value = smtp.host ?? '';
+    smtpPort.value = String(smtp.port ?? 587);
+    smtpUser.value = smtp.username ?? '';
+    smtpPassword.value = '';
+    smtpPassword.placeholder = smtp.has_password ? '口令已保存；留空表示不修改' : '口令（可留空）';
+    smtpFromEmail.value = smtp.from_email ?? '';
+    smtpFromName.value = smtp.from_name ?? '栖鸟';
+    smtpSecure.checked = smtp.secure === true;
+
+    // 管理员列表
+    adminsSection.hidden = !isRoot();
+    const admins = Array.isArray(overview.admins) ? overview.admins : [];
+    adminList.replaceChildren(
+      ...admins.map((admin) =>
+        el(
+          'div',
+          { class: 'admin__user' },
+          el(
+            'div',
+            { class: 'admin__user-main' },
+            el(
+              'div',
+              { class: 'admin__user-name' },
+              el('span', { text: admin.username }),
+              tag(ROLE_LABELS[admin.role] ?? admin.role, admin.role === 'root' ? 'ok' : undefined),
+            ),
+            el('div', { class: 'admin__user-meta' }, el('span', { text: admin.id })),
+          ),
+          el(
+            'div',
+            { class: 'admin__user-actions' },
+            admin.role === 'root'
+              ? tag('不可取消', 'ok')
+              : el(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn--ghost btn--sm',
+                    onClick: () => revokeAdmin(admin),
+                  },
+                  icon('shield', { size: 13 }),
+                  '取消管理员',
+                ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  function renderUsers() {
+    if (users.length === 0) {
+      userList.replaceChildren(el('div', { class: 'admin__empty', text: '没有匹配的用户' }));
+      return;
+    }
+    userList.replaceChildren(
+      ...users.map((user) => {
+        const isSelf = overview?.me?.id === user.id;
+        const canBan =
+          !user.banned && !isSelf && user.role !== 'root' && (isRoot() || user.role !== 'admin');
+        return el(
+          'div',
+          { class: 'admin__user', ...(user.banned ? { dataset: { banned: 'true' } } : {}) },
+          el(
+            'div',
+            { class: 'admin__user-main' },
+            el(
+              'div',
+              { class: 'admin__user-name' },
+              el('span', { text: user.username }),
+              user.role !== 'user' ? tag(ROLE_LABELS[user.role] ?? user.role, user.role === 'root' ? 'ok' : undefined) : null,
+              user.banned ? tag('已封禁', 'danger') : null,
+              isSelf ? tag('我') : null,
+            ),
+            el(
+              'div',
+              { class: 'admin__user-meta' },
+              el('span', { text: user.email || '（未绑定邮箱）' }),
+              el('span', { text: user.email_verified ? '邮箱已验证' : '邮箱未验证' }),
+              el('span', { text: `ID ${shortId(user.id)}` }),
+              el('span', { text: `注册 ${fmtTime(user.created_at)}` }),
+              el('span', { text: `最近活跃 ${fmtTime(user.last_active_at)}` }),
+            ),
+            user.banned && user.ban_reason
+              ? el('div', { class: 'admin__user-meta' }, el('span', { text: `理由：${user.ban_reason}` }))
+              : null,
+          ),
+          el(
+            'div',
+            { class: 'admin__user-actions' },
+            user.banned
+              ? el(
+                  'button',
+                  { type: 'button', class: 'btn btn--sm', onClick: () => unbanUser(user) },
+                  icon('check', { size: 13 }),
+                  '解封',
+                )
+              : canBan
+                ? el(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'btn btn--danger btn--sm',
+                      onClick: () => openBanDialog(user),
+                    },
+                    icon('ban', { size: 13 }),
+                    '封禁',
+                  )
+                : null,
+          ),
+        );
+      }),
+    );
+  }
+
+  function renderAudit() {
+    if (audit.length === 0) {
+      auditList.replaceChildren(el('div', { class: 'admin__empty', text: '还没有治理动作' }));
+      return;
+    }
+    auditList.replaceChildren(
+      ...audit.map((item) =>
+        el(
+          'div',
+          { class: 'admin__audit-row' },
+          el('span', { class: 'admin__audit-time', text: fmtTime(item.created_at) }),
+          el(
+            'div',
+            { class: 'admin__audit-main' },
+            el('span', {
+              text: `${item.actor_name} · ${ACTION_LABELS[item.action] ?? item.action}` +
+                (item.target_name ? ` → ${item.target_name}` : ''),
+            }),
+            item.reason ? el('span', { class: 'admin__audit-reason', text: item.reason }) : null,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /* -------------------------------- 动作层 -------------------------------- */
+
+  async function savePow() {
+    const token = getToken();
+    if (!token) return;
+    // 连点会发多个 POST，并各自触发一次 loadAudit：这里加一个 in-flight 闸门
+    if (savePow.busy) return;
+    const rounds = Number.parseInt(powInput.value, 10);
+    if (!Number.isInteger(rounds) || rounds < 1 || rounds > 20) {
+      toast('人机验证次数必须是 1–20 的整数', { tone: 'danger' });
+      powInput.focus();
+      return;
+    }
+    savePow.busy = true;
+    powSaveBtn.disabled = true;
+    powSaveBtn.classList.add('is-busy');
+    try {
+      const data = await api.adminSetPow(token, rounds);
+      if (overview) overview.pow = { ...overview.pow, ...data.pow };
+      renderOverview();
+      toast(`人机验证已设为 ${rounds} 次（下一次请求立即生效）`, { tone: 'ok', title: '已保存' });
+      void loadAudit();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '保存失败' });
+    } finally {
+      savePow.busy = false;
+      powSaveBtn.disabled = false;
+      powSaveBtn.classList.remove('is-busy');
+    }
+  }
+
+  function readSmtpForm() {
+    return {
+      host: smtpHost.value.trim(),
+      port: Number.parseInt(smtpPort.value, 10) || 587,
+      secure: smtpSecure.checked,
+      username: smtpUser.value.trim() || null,
+      ...(smtpPassword.value ? { password: smtpPassword.value } : {}),
+      from_email: smtpFromEmail.value.trim(),
+      from_name: smtpFromName.value.trim() || '栖鸟',
+    };
+  }
+
+  async function saveSmtp() {
+    const token = getToken();
+    if (!token) return;
+    const config = readSmtpForm();
+    if (!config.host || !config.from_email) {
+      toast('服务器与发件邮箱都必须填写', { tone: 'danger' });
+      return;
+    }
+    smtpSaveBtn.disabled = true;
+    try {
+      const data = await api.adminSaveSmtp(token, config);
+      if (overview) overview.smtp = data.smtp;
+      renderOverview();
+      smtpPassword.value = '';
+      toast('SMTP 配置已保存，建议先发一封测试邮件', { tone: 'ok', title: '已保存' });
+      void loadAudit();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '保存失败' });
+    } finally {
+      smtpSaveBtn.disabled = false;
+    }
+  }
+
+  function openTestSmtpDialog() {
+    const input = el('input', {
+      class: 'input',
+      type: 'email',
+      name: 'test-to',
+      placeholder: '收件邮箱',
+      autocomplete: 'off',
+    });
+    openDialog({
+      title: '发送测试邮件',
+      desc: '会用当前保存的 SMTP 配置给你填写的地址发一封本站风格的测试邮件。',
+      body: [el('div', { class: 'field' }, el('span', { class: 'field__label', text: '收件邮箱' }), input)],
+      confirmText: '发送',
+      onSubmit: async () => {
+        const token = getToken();
+        if (!token) throw new Error('登录已过期，请重新登录');
+        try {
+          await api.adminTestSmtp(token, input.value.trim());
+        } catch (err) {
+          throw new Error(humanError(err));
+        }
+        toast('测试邮件已发出，请检查收件箱', { tone: 'ok', title: '已发送' });
+        void loadAudit();
+      },
+    });
+  }
+
+  function clearSmtp() {
+    openConfirmDialog({
+      title: '清空 SMTP 配置',
+      desc: '清空后将无法发送验证码（注册需要验证码时会失败），除非部署环境提供了环境变量默认值。',
+      confirmText: '清空',
+      onConfirm: async () => {
+        const token = getToken();
+        if (!token) return;
+        const data = await api.adminClearSmtp(token);
+        if (overview) overview.smtp = data.smtp;
+        renderOverview();
+        toast('SMTP 配置已清空', { tone: 'info' });
+        void loadAudit();
+      },
+    });
+  }
+
+  async function grantAdmin() {
+    const token = getToken();
+    if (!token) return;
+    const user = grantInput.value.trim();
+    if (!user) {
+      toast('请填写用户 UID 或邮箱（用户名可重名，不能用来指定账号）', { tone: 'warn' });
+      grantInput.focus();
+      return;
+    }
+    grantBtn.disabled = true;
+    try {
+      const data = await api.adminGrantAdmin(token, user);
+      grantInput.value = '';
+      toast(`${data.user?.username ?? user} 已成为管理员`, { tone: 'ok', title: '已设置' });
+      await loadAll();
+    } catch (err) {
+      toast(humanError(err), { tone: 'danger', title: '设置失败' });
+    } finally {
+      grantBtn.disabled = false;
+    }
+  }
+
+  function revokeAdmin(admin) {
+    openConfirmDialog({
+      title: '取消管理员',
+      desc: `确定要取消「${admin.username}」的管理员权限吗？其普通用户权利不受影响。`,
+      confirmText: '取消管理员',
+      onConfirm: async () => {
+        const token = getToken();
+        if (!token) return;
+        await api.adminRevokeAdmin(token, admin.id);
+        toast(`已取消 ${admin.username} 的管理员权限`, { tone: 'info' });
+        await loadAll();
+      },
+    });
+  }
+
+  /** 封禁必须有理由：理由在对话框里填写，空理由直接在客户端拦下（服务端也会再校验） */
+  function openBanDialog(user) {
+    const reasonInput = el('textarea', {
+      class: 'input',
+      name: 'ban-reason',
+      rows: '3',
+      maxlength: '500',
+      placeholder: '必填：例如「在群里连续刷屏，多次提醒无效」',
+      'aria-label': '封禁理由',
+    });
+    openDialog({
+      title: `封禁「${user.username}」`,
+      desc: '封禁会立即断开对方连接并拒绝后续登录；理由会写入审计日志并展示给对方。请写明可核查的原因。',
+      body: [
+        el(
+          'div',
+          { class: 'field' },
+          el('span', { class: 'field__label', text: '封禁理由（2–500 字，必填）' }),
+          reasonInput,
+        ),
+      ],
+      confirmText: '封禁',
+      danger: true,
+      onSubmit: async () => {
+        const reason = reasonInput.value.trim();
+        if (reason.length < 2) throw new Error('请填写封禁理由（至少 2 个字）');
+        const token = getToken();
+        if (!token) throw new Error('登录已过期，请重新登录');
+        try {
+          await api.adminBanUser(token, user.id, reason);
+        } catch (err) {
+          throw new Error(humanError(err));
+        }
+        toast(`已封禁 ${user.username}`, { tone: 'warn', title: '已封禁' });
+        await loadAll();
+      },
+    });
+  }
+
+  function unbanUser(user) {
+    openConfirmDialog({
+      title: `解封「${user.username}」`,
+      desc: '解封后对方可以重新登录，数据与关系都保持原样。',
+      confirmText: '解封',
+      danger: false,
+      onConfirm: async () => {
+        const token = getToken();
+        if (!token) return;
+        await api.adminUnbanUser(token, user.id);
+        toast(`已解封 ${user.username}`, { tone: 'ok' });
+        await loadAll();
+      },
+    });
+  }
+
+  /* ------------------------------ 分区注册表 ------------------------------- */
+
+  /**
+   * 可选分区模块清单。
+   *
+   * v42：不再在这里手拼 `?v=<build>`。版本号由**服务端**在发这个文件时注入到每个
+   * 相对 import 上（见 src/http/assets.ts），而且用的是**被引用文件自己的版本**，
+   * 所以同一个模块从任何路径 import 都是同一个 URL —— 不会出现「同一份代码两个实例」。
+   * 直接 `import()` 裸路径在任何环境下都能工作（没有版本时就是普通的 no-cache 语义）。
+   *
+   * 这里仍然**显式列出每个 import()**，不用拼接字符串命名：一是审计时能一眼看清会加载哪些文件，
+   * 二是打包/静态检查工具也能追踪到。
+   * 每个模块的 `default` 可以是分区对象，也可以是 `null`（= 还没实现，静默跳过，不算错误）。
+   */
+  const PARTITION_LOADERS = [
+    ['平台公告', () => import('./admin-announcements.js')],
+    ['站点 LLM', () => import('./admin-llm.js')],
+    ['Bug 反馈', () => import('./admin-bugs.js')],
+    ['功能建议', () => import('./admin-suggestions.js')],
+    ['客户端下载', () => import('./admin-site.js')],
+  ];
+
+  /** 内置治理分区：id 固定为 governance，order 最小（永远排第一，也是默认分区） */
+  const partitions = [
+    {
+      id: 'governance',
+      title: '治理',
+      order: 10,
+      mount(container) {
+        container.append(governanceBody);
+      },
+      unmount() {
+        governanceBody.remove();
+      },
+    },
+  ];
+
+  const partitionFailures = [];
+  let activePartitionId = '';
+  let activeSlot = null;
+
+  function renderTabs() {
+    // 只有一个分区时不画标签条（否则像「只有一个选项的选项卡」，纯噪音）
+    tabBar.hidden = partitions.length <= 1;
+    tabBar.replaceChildren(
+      ...partitions.map((partition) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'admin__tab',
+            role: 'tab',
+            'aria-selected': partition.id === activePartitionId ? 'true' : 'false',
+            dataset: { tab: partition.id },
+            onClick: () => void selectPartition(partition.id),
+          },
+          partition.title,
+        ),
+      ),
+    );
+  }
+
+  function renderPartitionNotice() {
+    partitionNotice.hidden = partitionFailures.length === 0;
+    partitionNotice.textContent = partitionFailures.length
+      ? `有 ${partitionFailures.length} 个分区没能加载（其余分区照常可用）：${partitionFailures.join('；')}`
+      : '';
+  }
+
+  /**
+   * 切到某个分区。
+   *
+   * 关键点：mount 允许是 async，且**每次切分区都换一个全新的 slot**。
+   * 这样「上一个分区的 mount 还没 await 完就切走了」时，它只会往已被摘掉的旧 slot 里画，
+   * 不会把两套界面叠在新分区上。
+   */
+  async function selectPartition(id) {
+    const next = partitions.find((partition) => partition.id === id);
+    if (!next) return;
+    if (id === activePartitionId && activeSlot) return;
+
+    const previous = partitions.find((partition) => partition.id === activePartitionId);
+    if (previous && previous !== next) {
+      try {
+        previous.unmount?.();
+      } catch (err) {
+        console.warn('[admin] partition unmount failed', previous.id, err);
+      }
+    }
+
+    activePartitionId = id;
+    activeSlot?.remove();
+    activeSlot = el('div', { class: 'admin__partition', dataset: { partition: id } });
+    panel.replaceChildren(activeSlot);
+    renderTabs();
+
+    try {
+      await next.mount(activeSlot);
+    } catch (err) {
+      console.error('[admin] partition mount failed', id, err);
+      // 单个分区挂不上只影响这一格：给一条可读的错误 + 「重试」，绝不整页白屏
+      activeSlot.replaceChildren(
+        el(
+          'div',
+          { class: 'admin__error', role: 'alert' },
+          icon('triangle-alert', { size: 14 }),
+          el('span', { text: `「${next.title}」加载失败：${humanError(err)}` }),
+        ),
+        el(
+          'div',
+          { class: 'admin__actions' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--sm',
+              onClick: () => {
+                activePartitionId = '';
+                void selectPartition(id);
+              },
+            },
+            icon('refresh-cw', { size: 14 }),
+            '重试',
+          ),
+        ),
+      );
+    }
+  }
+
+  /**
+   * 加载可选分区模块。
+   *
+   * 任何一个模块 import 失败（文件不存在 / 语法错 / 网络中断）都只是**少一个分区**：
+   * 记进 partitionFailures、控制台留一条 warn，页面其余部分照常。这里不允许 throw 出去。
+   */
+  async function loadPartitions() {
+    const loaded = await Promise.all(
+      PARTITION_LOADERS.map(async ([label, load]) => {
+        try {
+          const module = await load();
+          const partition = module?.default ?? null;
+          // default === null → 这个分区还没实现（例如 admin-llm.js 的占位）：跳过，不算失败
+          if (!partition) return null;
+          if (typeof partition.id !== 'string' || !partition.id || typeof partition.mount !== 'function') {
+            throw new Error('分区契约不完整：需要 id / mount');
+          }
+          return {
+            ...partition,
+            title: String(partition.title ?? partition.id),
+            order: Number.isFinite(Number(partition.order)) ? Number(partition.order) : 1000,
+          };
+        } catch (err) {
+          console.warn('[admin] partition module failed to load:', label, err);
+          partitionFailures.push(`${label}（${humanError(err)}）`);
+          return null;
+        }
+      }),
+    );
+
+    for (const partition of loaded) {
+      if (!partition) continue;
+      // id 必须唯一：两个模块抢同一个 id 时后到的那个跳过，避免标签重复
+      if (partitions.some((existing) => existing.id === partition.id)) {
+        console.warn('[admin] duplicate partition id skipped:', partition.id);
+        continue;
+      }
+      partitions.push(partition);
+    }
+
+    partitions.sort((a, b) => a.order - b.order || String(a.id).localeCompare(String(b.id)));
+    renderTabs();
+    renderPartitionNotice();
+
+    // 结算标记：给测试与排查一个「异步分区都加载完了」的确定信号，
+    // 免得靠固定 sleep 猜（模块可能因为网络/缓存/某个文件坏掉而晚到或永远不到）。
+    root.dataset.partitionsReady = 'true';
+    root.dataset.partitionCount = String(partitions.length);
+    root.dataset.partitionFailures = String(partitionFailures.length);
+  }
+
+  void loadAll();
+  // 先把内置治理分区画出来（同步可用，连点刷新也有内容），再异步补齐可选分区
+  renderTabs();
+  void selectPartition('governance');
+  void loadPartitions();
+
+  return {
+    element: root,
+    destroy() {
+      // 每个分区自己负责清定时器 / 监听：这里必须**全部**调一遍（不只是当前激活的那个），
+      // 否则「切过分区再离开管理页」会留下定时器继续跑。
+      for (const partition of partitions) {
+        try {
+          partition.unmount?.();
+        } catch (err) {
+          console.warn('[admin] partition unmount failed on destroy', partition.id, err);
+        }
+      }
+      activeSlot = null;
+    },
+  };
+}

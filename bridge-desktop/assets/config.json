@@ -1,0 +1,21 @@
+{
+  "baseUrl": "https://qiniao.us.ci",
+  "nodesFile": "cf-nodes.txt",
+  "probe": {
+    "port": 443,
+    "path": "/",
+    "maxNodesPerScan": 20,
+    "concurrency": 12,
+    "tcpTimeoutMs": 1500,
+    "ttfbTimeoutMs": 1500,
+    "scanBudgetMs": 15000,
+    "jitterTopN": 3,
+    "jitterSamples": 3,
+    "jitterWeight": 0.6
+  },
+  "policy": {
+    "switchMinRatio": 1.25,
+    "switchMinDeltaMs": 30,
+    "cacheTtlMs": 3600000
+  }
+}

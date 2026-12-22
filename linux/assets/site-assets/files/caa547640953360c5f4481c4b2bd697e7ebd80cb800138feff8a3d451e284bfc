@@ -1,0 +1,80 @@
+/** 本地文件导出的会话范围。只读当前账号 db，不依赖界面上可见的 store.peers。 */
+import * as db from './db.js';
+import { convKeyOfPeer, groupIdOfConv, isGroupConv } from './conversation.js';
+
+export function assertHistoryOwner(ownerId) {
+  if (!ownerId || db.currentOwner() !== ownerId) {
+    throw new Error('账号已切换或已退出，请重新打开导出窗口');
+  }
+}
+
+function isHistoryKey(key) {
+  return typeof key === 'string' && key.length > 0 &&
+    !key.startsWith('local:') && !key.startsWith('announcement:') &&
+    (!isGroupConv(key) || Boolean(groupIdOfConv(key)));
+}
+
+/** undefined 保留旧的全量调用语义；显式空选绝不退化成全量导出。 */
+export function historySelection(conversationKeys) {
+  if (conversationKeys === undefined) return null;
+  if (!Array.isArray(conversationKeys) && !(conversationKeys instanceof Set)) {
+    throw new Error('请选择要导出的会话');
+  }
+  const keys = new Set(conversationKeys);
+  if (!keys.size || [...keys].some((key) => !isHistoryKey(key))) {
+    throw new Error('请至少选择一个有本机记录的会话');
+  }
+  return keys;
+}
+
+/**
+ * 从持久消息得出候选项；消息仍在而 peer 已被隐藏/删除时补最小元数据。
+ * 所有归属比较使用完整 ck：群 group:<id>，私聊/Bot 裸 UID，绝不按裸号合并。
+ * 先 openDB 让「首次访问即降级」也能使用 db 的内存后端。
+ */
+export async function readHistoryScope({ conversationKeys, ownerId = db.currentOwner() } = {}) {
+  assertHistoryOwner(ownerId);
+  const selected = historySelection(conversationKeys);
+  await db.openDB();
+  assertHistoryOwner(ownerId);
+  const peers = await db.listPeers();
+  assertHistoryOwner(ownerId);
+  const rows = await db.exportAllMessages();
+  assertHistoryOwner(ownerId);
+  const metadata = new Map();
+  const excluded = new Set();
+  for (const peer of peers) {
+    if (!peer || typeof peer.id !== 'string') continue;
+    const ck = convKeyOfPeer(peer);
+    if (peer.kind === 'system') excluded.add(ck);
+    else if (isHistoryKey(ck)) metadata.set(ck, peer);
+  }
+  const messages = [];
+  const conversations = new Map();
+  for (const row of rows) {
+    if (!row || typeof row.id !== 'string' || !row.id || !isHistoryKey(row.peerId)) continue;
+    const ck = row.peerId;
+    if (excluded.has(ck) || (selected && !selected.has(ck))) continue;
+    messages.push(row);
+    let item = conversations.get(ck);
+    if (!item) {
+      const group = isGroupConv(ck);
+      const id = group ? groupIdOfConv(ck) : ck;
+      const kind = group ? 'group' : row.fromKind === 'bot' && row.direction !== 'out' ? 'bot' : 'user';
+      const peer = metadata.get(ck) ?? {
+        id, ck, kind, name: `${group ? '群' : kind === 'bot' ? 'Bot' : '用户'} ${id}`,
+        createdAt: Number(row.createdAt) || 0, lastAt: 0, lastPreview: '', unread: 0,
+      };
+      item = { ck, peer, messages: 0, lastAt: 0 };
+      conversations.set(ck, item);
+    }
+    item.messages += 1;
+    item.lastAt = Math.max(item.lastAt, Number(row.serverCreatedAt || row.createdAt) || 0);
+  }
+  if (selected && [...selected].some((ck) => !conversations.has(ck))) {
+    throw new Error('部分所选会话已没有本机记录，请重新打开导出窗口');
+  }
+  const candidates = [...conversations.values()].sort((a, b) =>
+    b.lastAt - a.lastAt || a.ck.localeCompare(b.ck));
+  return { ownerId, candidates, peers: candidates.map((item) => item.peer), messages };
+}

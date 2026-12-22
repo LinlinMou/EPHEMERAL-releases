@@ -1,0 +1,46 @@
+{
+  "baseUrl": "https://qiniao.us.ci",
+  "startPath": "/chat",
+  "host": "qiniao.us.ci",
+  "tunnelHosts": [
+    "qiniao.us.ci",
+    "www.qiniao.us.ci"
+  ],
+  "uaSuffix": " QiNiaoApp/1.0",
+  "nodesFile": "cf-nodes-offline.txt",
+  "probe": {
+    "port": 443,
+    "path": "/",
+    "maxNodesPerScan": 3,
+    "concurrency": 3,
+    "tcpTimeoutMs": 250,
+    "ttfbTimeoutMs": 250,
+    "scanBudgetMs": 5000,
+    "jitterTopN": 1,
+    "jitterSamples": 1,
+    "jitterWeight": 0.6
+  },
+  "policy": {
+    "switchMinRatio": 1.25,
+    "switchMinDeltaMs": 30,
+    "cacheTtlMs": 3600000
+  },
+  "proxy": {
+    "host": "127.0.0.1",
+    "tunnelConnectTimeoutMs": 250,
+    "systemConnectTimeoutMs": 1000,
+    "headTimeoutMs": 15000,
+    "maxHeadBytes": 32768,
+    "maxConsecutiveFailures": 2
+  },
+  "window": {
+    "width": 1280,
+    "height": 820,
+    "minWidth": 900,
+    "minHeight": 600
+  },
+  "splash": {
+    "width": 480,
+    "height": 340
+  }
+}

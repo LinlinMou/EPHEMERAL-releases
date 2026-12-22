@@ -1,0 +1,170 @@
+/* =============================================================================
+   戳一戳（v75.3）：我的戳一戳设置卡片（前缀 / 后缀）+ 头像双击 / 右键菜单
+   -----------------------------------------------------------------------------
+   只有这一处用到，所以从 components.css 里拆出来按需加载（poke-panel.js 注入）。
+   依赖 tokens.css 的变量，深浅主题自动跟随；不改 .poke-menu / .is-poked，
+   那些仍归 components.css（头像菜单与抖动动画是 v27 就有的）。
+   ========================================================================== */
+
+/* ------------------------------ 设置卡片 ------------------------------ */
+
+.poke-card {
+  display: grid;
+  gap: var(--sp-3);
+  width: min(440px, 100%);
+  min-width: 0;
+}
+
+.poke-card__field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.poke-card__label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.poke-card__label {
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+}
+
+.poke-card__count {
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-mute);
+}
+
+.poke-card__count[data-full="true"] {
+  color: var(--warn);
+}
+
+.poke-card__input-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.poke-card__input {
+  flex: 1;
+  min-width: 0;
+}
+
+.poke-card__reset {
+  flex: none;
+}
+
+.poke-card__description {
+  margin: 0;
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+/* 实时预览 */
+.poke-card__preview {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.poke-card__preview-label {
+  flex: none;
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  color: var(--text-mute);
+}
+
+.poke-card__sentence {
+  min-width: 0;
+}
+
+/* 后缀为空时整句在目标名字处结束：给一个极淡的提示，说明「的」被省掉了 */
+.poke-card__sentence[data-suffix="false"]::after {
+  content: '（后缀为空，不显示「的」）';
+  margin-left: 4px;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.poke-card__hint {
+  font-size: var(--text-2xs);
+  line-height: 1.6;
+  color: var(--warn);
+}
+
+.poke-card__hint:empty {
+  display: none;
+}
+
+.poke-card__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
+.poke-card__actions[hidden] {
+  display: none;
+}
+
+.poke-card__status {
+  min-height: 1em;
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.poke-card__status:empty {
+  display: none;
+}
+
+.poke-card__status[data-tone="ok"] {
+  color: var(--ok);
+}
+
+.poke-card__status[data-tone="danger"] {
+  color: var(--danger);
+}
+
+/* ------------------------------ 响应式 ------------------------------ */
+
+@media (max-width: 640px) {
+  .poke-card {
+    width: 100%;
+  }
+
+  .poke-card__preview {
+    /* 手机上对话框变底部面板：预览别把面板撑宽 */
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .poke-card__actions {
+    justify-content: stretch;
+  }
+
+  .poke-card__actions .btn {
+    flex: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .poke-card * {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+  }
+}

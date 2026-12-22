@@ -1,0 +1,107 @@
+/**
+ * 锚点动作菜单：把「一行放不下」的操作收进一个带文字的菜单。
+ *
+ * 存在的原因（v13 移动端）：聊天头部在 ≤640px 时会隐藏「群设置 / 邀请成员 /
+ * 清空记录 / 退出·解散群 / 删除会话」，这些是**功能性**按钮而不是装饰。
+ * 直接 display:none 会让手机用户永远拿不到这些功能，所以窄屏改成
+ * 「一个「更多」按钮 + 一个动作面板」，每个功能仍然可点。
+ *
+ * 交互：点外部关闭、Esc 关闭、进入时焦点落在第一项、方向键在项间移动。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+
+const DESKTOP_BREAKPOINT = 641;
+
+let activeMenu = null;
+
+export function closeActionMenu() {
+  if (!activeMenu) return;
+  const { panel, onClose } = activeMenu;
+  activeMenu = null;
+  panel.remove();
+  document.removeEventListener('pointerdown', onDocPointerDown, true);
+  document.removeEventListener('keydown', onDocKeydown, true);
+  onClose?.();
+}
+
+function onDocPointerDown(event) {
+  const target = event.target;
+  if (!(target instanceof Node)) return;
+  if (activeMenu?.panel.contains(target)) return;
+  closeActionMenu();
+}
+
+function onDocKeydown(event) {
+  if (!activeMenu) return;
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    const anchor = activeMenu.anchor;
+    closeActionMenu();
+    anchor?.focus?.({ preventScroll: true });
+    return;
+  }
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+  const items = Array.from(activeMenu.panel.querySelectorAll('.action-menu__item'));
+  if (!items.length) return;
+  event.preventDefault();
+  const index = items.indexOf(document.activeElement);
+  const next =
+    event.key === 'ArrowDown'
+      ? (index + 1 + items.length) % items.length
+      : (index - 1 + items.length) % items.length;
+  items[next]?.focus?.({ preventScroll: true });
+}
+
+/**
+ * @param {{
+ *   anchor: HTMLElement,
+ *   title?: string,
+ *   items: Array<{ label: string, iconName?: string, danger?: boolean, onSelect: () => void }>,
+ *   onClose?: () => void,
+ * }} options
+ */
+export function openActionMenu({ anchor, title = '更多操作', items = [], onClose }) {
+  closeActionMenu();
+  const available = items.filter(Boolean);
+  if (!available.length) return null;
+
+  const panel = el('div', { class: 'action-menu', role: 'menu', 'aria-label': title });
+  for (const item of available) {
+    panel.append(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: `action-menu__item${item.danger ? ' action-menu__item--danger' : ''}`,
+          role: 'menuitem',
+          onClick: () => {
+            closeActionMenu();
+            item.onSelect?.();
+          },
+        },
+        item.iconName ? icon(item.iconName, { size: 15 }) : null,
+        el('span', { class: 'action-menu__label', text: item.label }),
+      ),
+    );
+  }
+
+  // 窄屏：菜单从底部弹出（CSS 负责铺满宽度），不做像素定位
+  if (window.innerWidth >= DESKTOP_BREAKPOINT) {
+    const rect = anchor.getBoundingClientRect();
+    panel.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 16))}px`;
+    panel.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+  }
+
+  (document.getElementById('portal') ?? document.body).append(panel);
+  activeMenu = { panel, anchor, onClose };
+
+  window.setTimeout(() => {
+    document.addEventListener('pointerdown', onDocPointerDown, true);
+    document.addEventListener('keydown', onDocKeydown, true);
+  }, 0);
+
+  panel.querySelector('.action-menu__item')?.focus?.({ preventScroll: true });
+  return panel;
+}

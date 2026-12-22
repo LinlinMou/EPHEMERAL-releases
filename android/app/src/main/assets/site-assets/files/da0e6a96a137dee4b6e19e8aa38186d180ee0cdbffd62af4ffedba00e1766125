@@ -1,0 +1,270 @@
+/**
+ * 状态面板：点自己的头像弹出。
+ *
+ * 内容：
+ *   1) 5 个基础状态（在线 / 离开 / 忙碌 / 勿扰 / 隐身），网格布局；
+ *   2) 自定义状态：一句话（≤32 字）+ 一个 Emoji（≤24 字符，Unicode 组合也算一个）；
+ *   3) 隐私提示：隐身时对外表现为离线、自定义文案一并隐藏，但消息照常接收。
+ *
+ * 交互：Esc / 点外部关闭；关闭后焦点回到头像；出现与消失都有 spring 动画。
+ */
+
+import { el } from '../dom.js';
+import { icon } from '../icons.js';
+import { avatar } from './avatar.js';
+import { avatarUrl, readSession } from '../api.js';
+import { EMOJI_PICKS, PRESENCE_META, SELF_STATES, normalizeState, presenceGlyph } from '../presence.js';
+
+let currentClose = null;
+
+export function isPresenceMenuOpen() {
+  return Boolean(document.querySelector('.pm'));
+}
+
+/** 关闭当前状态面板：登出 / 切换账号时统一清理挂在 #portal 上的浮层 */
+export function closePresenceMenu() {
+  currentClose?.();
+}
+
+/**
+ * @param {{
+ *   anchor: HTMLElement,
+ *   name: string,
+ *   own: { state: string, customText?: string, emoji?: string },
+ *   onChange: (patch: { state?: string, customText?: string, emoji?: string }) => void,
+ *   onClose?: () => void,
+ * }} options
+ */
+export function openPresenceMenu(options) {
+  currentClose?.();
+
+  const { anchor, own } = options;
+  // #portal 被裁剪 / 缺失时兜底到 body，否则按钮点下去只会抛 TypeError
+  const portal = document.getElementById('portal') ?? document.body;
+  const state = normalizeState(own.state ?? 'online');
+  let pickedEmoji = own.emoji ?? '';
+
+  const headSub = el('div', { class: 'pm__head-sub' });
+  /**
+   * 面板头部的头像：以前只按 name 画渐变字，和「左下角已经换成图片头像」不一致。
+   * 这里优先用调用方给的 src，没给就看一眼本机会话（头像地址与其它页面同一套 avatarUrl）。
+   */
+  const sessionUser = readSession()?.user ?? null;
+  const ownId = String(options.id ?? sessionUser?.id ?? '');
+  const ownVersion = options.avatarUpdatedAt ?? sessionUser?.avatar_updated_at ?? null;
+  const headSrc =
+    options.src ?? (ownId && ownVersion ? avatarUrl('user', ownId, ownVersion) : '');
+  const head = el(
+    'div',
+    { class: 'pm__head' },
+    avatar({
+      name: options.name,
+      seed: ownId || options.name,
+      size: 'md',
+      kind: 'user',
+      ...(headSrc ? { src: headSrc } : {}),
+    }),
+    el(
+      'div',
+      { class: 'pm__head-text' },
+      el('div', { class: 'pm__head-name', text: options.name || '我' }),
+      headSub,
+    ),
+  );
+
+  function updateHeadSub() {
+    const meta = PRESENCE_META[state];
+    const custom = [pickedEmoji, own.customText].filter(Boolean).join(' ');
+    headSub.textContent = custom ? `${meta.label} · ${custom}` : meta.label;
+  }
+  updateHeadSub();
+
+  /* ------------------------------ 基础状态网格 ----------------------------- */
+
+  const optionButtons = new Map();
+  const grid = el('div', { class: 'pm__grid', role: 'radiogroup', 'aria-label': '基础状态' });
+
+  for (const key of SELF_STATES) {
+    const meta = PRESENCE_META[key];
+    const btn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'pm__opt',
+        role: 'radio',
+        'aria-checked': key === state ? 'true' : 'false',
+        dataset: { state: key },
+        title: meta.hint,
+        onClick: () => chooseState(key),
+      },
+      el('span', { class: 'pm__opt-icon' }, presenceGlyph(key, 12)),
+      el('span', { text: meta.label }),
+      key === state ? el('span', { class: 'pm__opt-check' }, icon('check', { size: 14 })) : null,
+    );
+    optionButtons.set(key, btn);
+    grid.append(btn);
+  }
+
+  /* ------------------------------- 自定义状态 ------------------------------ */
+
+  const input = el('input', {
+    class: 'input',
+    type: 'text',
+    maxlength: 32,
+    placeholder: '此刻在做什么？（≤32 字）',
+    'aria-label': '自定义状态文案',
+    value: own.customText ?? '',
+  });
+
+  const saveBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary btn--sm', onClick: () => applyCustom() },
+    '应用',
+  );
+
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      applyCustom();
+    }
+  });
+
+  const emojiGrid = el('div', { class: 'pm__emoji', role: 'group', 'aria-label': '选择 Emoji' });
+  for (const emoji of EMOJI_PICKS) {
+    const btn = el(
+      'button',
+      {
+        type: 'button',
+        'aria-pressed': pickedEmoji === emoji ? 'true' : 'false',
+        title: `使用 ${emoji}`,
+        onClick: () => {
+          pickedEmoji = pickedEmoji === emoji ? '' : emoji;
+          for (const other of emojiGrid.children) {
+            other.setAttribute('aria-pressed', other === btn && pickedEmoji ? 'true' : 'false');
+          }
+          updateHeadSub();
+        },
+      },
+      emoji,
+    );
+    emojiGrid.append(btn);
+  }
+
+  const note = el(
+    'div',
+    { class: 'pm__note' },
+    icon('circle-dashed', { size: 13 }),
+    el('span', {
+      text: '隐身时他人只看到「离线」，自定义文案和 Emoji 一起隐藏；消息不受影响。状态仅用于实时显示，不写入任何日志。',
+    }),
+  );
+
+  const panel = el(
+    'div',
+    {
+      class: 'pm',
+      role: 'dialog',
+      'aria-modal': 'false',
+      'aria-label': '切换状态',
+    },
+    head,
+    grid,
+    el('div', { class: 'pm__sep', text: '自定义状态' }),
+    el('div', { class: 'pm__custom' }, input, saveBtn),
+    emojiGrid,
+    note,
+  );
+
+  /* -------------------------------- 行为 --------------------------------- */
+
+  function chooseState(next) {
+    for (const [key, btn] of optionButtons) {
+      const checked = key === next;
+      btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+      const existing = btn.querySelector('.pm__opt-check');
+      if (checked && !existing) btn.append(el('span', { class: 'pm__opt-check' }, icon('check', { size: 14 })));
+      if (!checked && existing) existing.remove();
+    }
+    options.onChange({ state: next });
+    // 让用户看到勾选反馈再收起
+    window.setTimeout(() => close({ restoreFocus: true }), 160);
+  }
+
+  function applyCustom() {
+    const text = Array.from(input.value.trim()).slice(0, 32).join('');
+    options.onChange({ customText: text, emoji: pickedEmoji });
+    close({ restoreFocus: true });
+  }
+
+  let closing = false;
+  function close({ restoreFocus = false } = {}) {
+    if (closing) return;
+    closing = true;
+    document.removeEventListener('pointerdown', onPointerDown, true);
+    document.removeEventListener('keydown', onKeydown, true);
+    window.removeEventListener('resize', position);
+    panel.dataset.exiting = 'true';
+    window.setTimeout(() => {
+      panel.remove();
+      if (currentClose === close) currentClose = null;
+      if (restoreFocus) anchor.focus?.({ preventScroll: true });
+      options.onClose?.();
+    }, 190);
+  }
+
+  function onPointerDown(event) {
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (panel.contains(target) || anchor.contains(target)) return;
+    close();
+  }
+
+  function onKeydown(event) {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      close({ restoreFocus: true });
+    }
+  }
+
+  /* -------------------------------- 定位 --------------------------------- */
+
+  function position() {
+    // 手机上是底部动作面板，桌面上是从头像旁弹出的小卡片
+    if (window.innerWidth <= 640) {
+      panel.style.left = '10px';
+      panel.style.right = '10px';
+      panel.style.width = 'auto';
+      panel.style.top = 'auto';
+      panel.style.bottom = 'calc(var(--dock-h, 66px) + 10px + env(safe-area-inset-bottom, 0px))';
+      panel.style.transformOrigin = 'bottom center';
+      return;
+    }
+
+    panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
+    panel.style.width = '';
+    panel.style.transformOrigin = 'bottom left';
+
+    const rect = anchor.getBoundingClientRect();
+    const gap = 12;
+    const width = panel.offsetWidth;
+    const height = panel.offsetHeight;
+    const left = Math.min(Math.max(8, rect.right + gap), window.innerWidth - width - 8);
+    const preferred = rect.top + rect.height / 2 - height / 2;
+    const top = Math.min(Math.max(8, preferred), Math.max(8, window.innerHeight - height - 8));
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+  }
+
+  portal.append(panel);
+  position();
+  currentClose = close;
+
+  document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('keydown', onKeydown, true);
+  window.addEventListener('resize', position, { passive: true });
+
+  requestAnimationFrame(() => input.focus({ preventScroll: true }));
+
+  return { close };
+}

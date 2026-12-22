@@ -1,0 +1,849 @@
+/* =============================================================================
+   社交面板（好友管理器）
+   ---------------------------------------------------------------------------
+   一个覆盖式对话框：桌面居中大卡片，≤767px 整屏。
+   五个分段（好友 / 申请 / 黑名单 / 二维码 / 设置）共用一套列表行、状态块与设置行。
+   约定：
+     - 类名统一 social- 前缀，样式变量全部取自 tokens.css，不新造颜色；
+     - 用户内容只走 textContent，这里不涉及任何 HTML 拼接；
+     - 320px 起可用：分段横滑、列表行在窄屏把按钮换到第二行。
+   ========================================================================== */
+
+/* --------------------------------- 遮罩层 --------------------------------- */
+
+.social-overlay {
+  position: fixed;
+  inset: 0;
+  /* 比通用确认框低一层：删除好友 / 拉黑的确认框要能盖在面板上 */
+  z-index: calc(var(--z-dialog) - 1);
+  display: grid;
+  place-items: center;
+  padding: var(--sp-4);
+}
+
+.social-overlay__backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  backdrop-filter: blur(3px);
+  animation: fade-in var(--dur-3) var(--ease-out) both;
+}
+
+.social-overlay[data-exiting="true"] .social-overlay__backdrop {
+  animation: fade-out var(--dur-2) var(--ease-out) both;
+}
+
+/* --------------------------------- 面板本体 -------------------------------- */
+
+.social-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(780px, 100%);
+  max-height: min(86dvh, 800px);
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--r-xl);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+  animation: dialog-in var(--dur-4) var(--ease-spring) both;
+}
+
+.social-overlay[data-exiting="true"] .social-panel {
+  animation: dialog-out var(--dur-2) var(--ease-out) both;
+}
+
+.social-panel:focus {
+  outline: none;
+}
+
+/* ---------------------------------- 头部 ---------------------------------- */
+
+.social-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex: none;
+  padding: var(--sp-4) var(--sp-4) var(--sp-2) var(--sp-5);
+}
+
+.social-head__text {
+  min-width: 0;
+}
+
+.social-title {
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.social-sub {
+  margin-top: 2px;
+  color: var(--text-mute);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.social-close {
+  flex: none;
+  margin-top: -2px;
+}
+
+/* ---------------------------------- 分段 ---------------------------------- */
+
+.social-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 0 var(--sp-3) var(--sp-2);
+  border-bottom: 1px solid var(--line-soft);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.social-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.social-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 8px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  transition: color var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out),
+    border-color var(--dur-2) var(--ease-out);
+}
+
+.social-tab:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.social-tab[aria-selected="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.social-tab__icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.social-tab__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  background: var(--danger);
+  color: var(--bg);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* ---------------------------------- 内容区 --------------------------------- */
+
+.social-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--sp-4);
+  overscroll-behavior: contain;
+}
+
+.social-pane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-4);
+  align-content: start;
+  min-width: 0;
+}
+
+.social-pane--settings {
+  gap: var(--sp-2);
+}
+
+/* ------------------------------- 小节标题 --------------------------------- */
+
+.social-section__head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+}
+
+.social-section__title {
+  font-size: var(--text-2xs);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+
+.social-section__count {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+/* -------------------------------- 添加好友 -------------------------------- */
+
+.social-add {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+
+.social-add__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.social-add__row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.social-add__btn {
+  flex: none;
+}
+
+.social-hint {
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+/* -------------------------------- 列表与行 -------------------------------- */
+
+.social-list {
+  display: grid;
+  gap: 2px;
+}
+
+.social-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--sp-3);
+  padding: 10px var(--sp-2);
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  transition: background-color var(--dur-2) var(--ease-out),
+    border-color var(--dur-2) var(--ease-out);
+}
+
+.social-row:hover,
+.social-row:focus-within {
+  background: var(--surface-2);
+  border-color: var(--line-soft);
+}
+
+.social-row__main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.social-row__name {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  font-size: var(--text-md);
+  font-weight: 550;
+}
+
+.social-row__badge {
+  flex: none;
+  padding: 1px 6px;
+}
+
+.social-row__id {
+  color: var(--text-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.social-row__bio {
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  /* 申请理由最多两三行，再长就截断，避免把整屏撑高 */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.social-row__source {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.social-row__source svg {
+  flex: none;
+  opacity: 0.85;
+}
+
+.social-row__time {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--text-mute);
+}
+
+.social-row__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 320px;
+}
+
+.social-row__btn {
+  height: 28px;
+  padding: 0 9px;
+}
+
+/* ---------------------------- 加载 / 错误 / 空 ---------------------------- */
+
+.social-state {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-4);
+  border-radius: var(--r-md);
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+}
+
+.social-state--error {
+  align-items: flex-start;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in oklab, var(--danger) 26%, transparent);
+}
+
+.social-state--error svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.social-state__text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.social-state__spin {
+  display: inline-flex;
+  animation: spin 900ms linear infinite;
+}
+
+.social-state__slot:empty {
+  display: none;
+}
+
+.social-empty {
+  padding: var(--sp-4) var(--sp-2) var(--sp-5);
+  color: var(--text-mute);
+  font-size: var(--text-sm);
+  line-height: 1.75;
+}
+
+/* --------------------------------- 二维码 -------------------------------- */
+
+.social-qr {
+  display: grid;
+  grid-template-columns: minmax(0, 232px) minmax(0, 1fr);
+  gap: var(--sp-4);
+  padding: var(--sp-4);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+}
+
+.social-qr__main {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: var(--sp-2);
+}
+
+.social-qr__canvas {
+  display: block;
+  width: 100%;
+  max-width: 232px;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  /* 尺寸由 CSS 控制、像素密度由 canvas 自身保证；这里用默认平滑缩放，缩小后模块不会被吃掉 */
+  transition: opacity var(--dur-2) var(--ease-out), filter var(--dur-2) var(--ease-out);
+}
+
+.social-qr__canvas[data-expired="true"] {
+  opacity: 0.28;
+  filter: grayscale(1);
+}
+
+.social-qr__status {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-mute);
+  text-align: center;
+  line-height: 1.6;
+}
+
+.social-qr__status[data-tone="ok"] {
+  color: var(--ok);
+}
+
+.social-qr__status[data-tone="danger"] {
+  color: var(--danger);
+}
+
+.social-qr__side {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.social-qr__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.social-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.social-field .input {
+  font-size: var(--text-xs);
+}
+
+/* --------------------------------- 扫码添加 ------------------------------- */
+
+.social-scan {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-4);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line-soft);
+}
+
+.social-scan__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.social-scan__stage:empty {
+  display: none;
+}
+
+.social-scan__stage {
+  display: grid;
+  justify-items: start;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
+  border: 1px solid var(--line-soft);
+}
+
+.social-scan__video {
+  display: block;
+  width: 100%;
+  max-width: 320px;
+  aspect-ratio: 4 / 3;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  object-fit: cover;
+}
+
+.social-scan__stage-foot {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.social-scan__paste {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.social-scan__paste .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ---------------------------------- 设置 --------------------------------- */
+
+.social-setting {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  padding: var(--sp-3) var(--sp-1);
+  min-width: 0;
+}
+
+.social-setting + .social-setting {
+  border-top: 1px solid var(--line-soft);
+}
+
+.social-setting__main {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.social-setting__title {
+  font-size: var(--text-sm);
+  font-weight: 550;
+}
+
+.social-setting__desc {
+  min-width: 0;
+  color: var(--text-mute);
+  font-size: var(--text-2xs);
+  line-height: 1.65;
+  max-width: 46ch;
+  overflow-wrap: anywhere;
+}
+
+.social-setting__control {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  padding-top: 2px;
+}
+
+.social-inline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.social-inline__field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.social-inline__label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.social-inline__count {
+  flex: none;
+  color: var(--text-mute);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.social-inline__field .input {
+  width: 100%;
+  min-width: 0;
+}
+
+.social-setting__meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.social-setting--poke {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+  min-width: 0;
+}
+
+.social-setting--poke .social-setting__control {
+  width: 100%;
+}
+
+.social-setting--poke .social-inline .btn {
+  min-width: 0;
+}
+
+/* 主题色 */
+
+.social-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: var(--sp-2);
+}
+
+.social-swatch {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  transition: transform var(--dur-2) var(--ease-spring), box-shadow var(--dur-2) var(--ease-out);
+}
+
+.social-swatch:hover {
+  transform: scale(1.08);
+}
+
+.social-swatch__dot {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: var(--swatch, var(--accent));
+}
+
+.social-swatch[aria-checked="true"] {
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--text-dim);
+}
+
+.social-swatches__custom-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.social-swatches__custom {
+  width: 108px;
+  height: 32px;
+  font-size: var(--text-xs);
+}
+
+.social-select {
+  width: auto;
+  min-width: 168px;
+  height: 34px;
+  font-size: var(--text-sm);
+  padding-right: 28px;
+}
+
+/* ================================= 响应式 ================================ */
+
+/* 平板：面板收窄，二维码改为上下堆叠 */
+@media (max-width: 900px) {
+  .social-panel {
+    width: min(640px, 100%);
+  }
+
+  .social-qr {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: stretch;
+  }
+
+  .social-qr__main {
+    justify-items: center;
+  }
+
+  .social-qr__canvas {
+    max-width: 208px;
+  }
+}
+
+/* 手机：整屏面板，列表行的操作按钮换到第二行 */
+@media (max-width: 767px) {
+  .social-overlay {
+    padding: 0;
+    place-items: stretch;
+  }
+
+  .social-panel {
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+    border: 0;
+  }
+
+  .social-head {
+    padding: calc(var(--sp-3) + env(safe-area-inset-top, 0px)) var(--sp-3) var(--sp-2);
+  }
+
+  .social-title {
+    font-size: var(--text-lg);
+  }
+
+  .social-sub {
+    display: none;
+  }
+
+  .social-tabs {
+    padding: 0 var(--sp-2) var(--sp-2);
+  }
+
+  .social-tab {
+    padding: 7px 9px;
+    font-size: var(--text-xs);
+  }
+
+  .social-body {
+    padding: var(--sp-2) var(--sp-3)
+      calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .social-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: var(--sp-2) var(--sp-3);
+    padding: 10px 6px;
+  }
+
+  .social-row__actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    max-width: none;
+    padding-left: 46px;
+  }
+
+  .social-add__row {
+    flex-wrap: wrap;
+  }
+
+  .social-add__btn {
+    width: 100%;
+  }
+
+  .social-setting {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--sp-2);
+  }
+
+  .social-setting__control {
+    justify-content: flex-start;
+    width: 100%;
+  }
+
+  .social-inline {
+    width: 100%;
+  }
+
+  .social-setting--poke .social-inline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .social-setting--poke .social-inline .btn {
+    width: 100%;
+  }
+
+  .social-select {
+    width: 100%;
+  }
+
+  .social-scan__paste {
+    flex-wrap: wrap;
+  }
+
+  .social-scan__paste .btn {
+    width: 100%;
+  }
+}
+
+/* 窄屏（320–400px）：再压一档间距与字号，切换图标让出空间 */
+@media (max-width: 400px) {
+  /* 5 个分段（好友/申请/黑名单/二维码/设置）在 320px 上总宽超过容器，
+     而滚动条被隐藏 → 最后一个「设置」被裁掉且无从发现。
+     这里改成等分收缩，保证每一段都留在可视区内。 */
+  .social-tabs {
+    gap: 0;
+    padding-inline: 0;
+    overflow-x: hidden;
+  }
+
+  .social-tab {
+    flex: 1 1 0;
+    min-width: 0;
+    justify-content: center;
+    gap: 3px;
+    padding: 7px 3px;
+  }
+
+  .social-tab__text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .social-tab__text {
+    font-size: var(--text-2xs);
+  }
+
+  .social-row__name {
+    font-size: var(--text-sm);
+  }
+
+  .social-row__actions {
+    padding-left: 0;
+  }
+
+  .social-row__btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .social-qr {
+    padding: var(--sp-3);
+  }
+
+  .social-qr__canvas {
+    max-width: 176px;
+  }
+
+  .social-swatches__custom {
+    width: 92px;
+  }
+}

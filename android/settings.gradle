@@ -1,0 +1,20 @@
+// 栖鸟 Ephemeral · Android 套壳工程
+// 只保留一个 app 模块；依赖全部来自 google()/mavenCentral()。
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "QiNiao"
+include ':app'
