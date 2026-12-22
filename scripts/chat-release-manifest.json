@@ -138,7 +138,8 @@
   {
     "tag": "android-embedded-v1.0.0",
     "name": "qiniao-embedded-1.0.0.apk",
-    "note": "独立内嵌版；发布 APK 后补充 size 与 sha256",
+    "size": 169695326,
+    "sha256": "B89ED634B0539A7DEDA083FD90D24546EBC833459AC849C34978817DC8318A8A",
     "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk",
     "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk"
   }
