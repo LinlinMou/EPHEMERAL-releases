@@ -14,6 +14,13 @@ final class MessageSyncPolicy {
     static final long DEFAULT_SOCKET_GRACE_MS = 30_000L;
     static final long MIN_SOCKET_GRACE_MS = 5_000L;
     static final long MAX_SOCKET_GRACE_MS = 120_000L;
+    /** 与页面标题 (99+) 的展示口径一致：后台取到服务端精确总数时也压到这个上限。 */
+    static final int MAX_UNREAD_BADGE = 99;
+
+    static int clampUnreadBadge(int total) {
+        if (total <= 0) return 0;
+        return Math.min(total, MAX_UNREAD_BADGE);
+    }
 
     static long clampSocketGrace(long requestedMs) {
         return Math.max(MIN_SOCKET_GRACE_MS, Math.min(MAX_SOCKET_GRACE_MS, requestedMs));

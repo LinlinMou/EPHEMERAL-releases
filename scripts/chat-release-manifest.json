@@ -142,5 +142,53 @@
     "sha256": "B89ED634B0539A7DEDA083FD90D24546EBC833459AC849C34978817DC8318A8A",
     "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk",
     "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk"
+  },
+  {
+    "tag": "android-v1.0.11",
+    "name": "qiniao-1.0.11.apk",
+    "size": 4448827,
+    "sha256": "DD7F1EBE570CB04EBB8E15E60E30592C34319ECDD69F2008D142A1B0A5ABA15F",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.11/qiniao-1.0.11.apk",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.11/qiniao-1.0.11.apk"
+  },
+  {
+    "tag": "windows-v1.0.11",
+    "name": "qiniao-1.0.11-setup.exe",
+    "size": 123473190,
+    "sha256": "5DCF77B5338EDD6F0ECEB9DB73052B726A497779C673227800E51B06CE45E224",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-setup.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-setup.exe"
+  },
+  {
+    "tag": "windows-v1.0.11",
+    "name": "qiniao-1.0.11-portable.exe",
+    "size": 112019180,
+    "sha256": "B62ABE21E12CBB720563222FF7E33CF2839F0BB8DE31E1CE5B460669B1DD35F0",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-portable.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-portable.exe"
+  },
+  {
+    "tag": "linux-v1.0.11",
+    "name": "qiniao-1.0.11-linux-x64.tar.gz",
+    "size": 125610995,
+    "sha256": "287C4BBFCB015EDA46D90E3845D19D211025908830F6F3FE48153EABE9EA4B68",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.tar.gz",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.tar.gz"
+  },
+  {
+    "tag": "linux-v1.0.11",
+    "name": "qiniao-1.0.11-linux-x64.deb",
+    "size": 125680846,
+    "sha256": "EA86721307D79BC5799068A967E177C7679649BB5851334055F7002DBE619162",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.deb",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.deb"
+  },
+  {
+    "tag": "linux-v1.0.11",
+    "name": "SHA256SUMS-linux.txt",
+    "size": 191,
+    "sha256": "43CC3576F8DFD22C43C461096E2B24A8D4B559F2BB9466DC5FC2FC54F2EB2502",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/SHA256SUMS-linux.txt",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/SHA256SUMS-linux.txt"
   }
 ]

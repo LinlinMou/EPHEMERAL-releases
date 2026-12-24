@@ -52,7 +52,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.3.1';
+  var VERSION = '1.3.2';
   var NATIVE = 'QiNiaoNative';
   /** 消息去重集合上限（重连/补收会重投同一条） */
   var MAX_SEEN = 300;
@@ -300,9 +300,10 @@
           backgroundSocketExpired = false;
         }
         debug('foreground ->', foreground);
-        // 回到前台时顺带刷新一次标题未读与状态栏色（站点可能在这期间改过）
+        // 回到前台时强制刷新一次标题未读与状态栏色（站点/后台 Worker 可能在这期间改过，
+        // 原生也可能刚清掉通知；即使数字没变也要重新对齐）。
         try {
-          syncUnread();
+          syncUnread(foreground);
         } catch (e) {
           /* ignore */
         }
@@ -392,7 +393,8 @@
     }
 
     function handleOpenPath(path) {
-      // 用户点了通知 = 已读，先把该会话相关的通知清掉
+      // 用户点了通知：先清掉所有消息通知；原生保留未读总数，回到前台 / 切到后台时
+      // 再按标题总数重新对齐（静默角标载体负责把剩余未读带回来）。
       try {
         nativeCall('cancelAllMessages', []);
       } catch (e) {
@@ -641,12 +643,14 @@
       return isFinite(count) && count > 0 ? count : 0;
     }
 
-    function syncUnread() {
+    function syncUnread(force) {
       var next = readUnreadFromTitle();
-      if (next === lastUnread) return;
+      // force=true 用于回到前台：原生可能刚被后台 Worker 更新过（或刚被
+      // cancelAllMessages 清过显示），即使标题数字没变也要重新对齐一次总数。
+      if (!force && next === lastUnread) return;
       lastUnread = next;
       nativeCall('setUnread', [next]);
-      debug('unread ->', next);
+      debug('unread ->', next, force ? '(force)' : '');
     }
 
     /** 装 <title> 的 MutationObserver；DOM 没就绪就先跳过，等 ensureDomReady 再补 */

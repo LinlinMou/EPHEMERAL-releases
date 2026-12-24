@@ -6,7 +6,7 @@ CONNECT 代理，最后加载聊天页。
 
 - 平台：Linux x64（glibc 桌面发行版，X11 / Wayland 均可运行）
 - 技术栈：Electron `45.6.1` + electron-builder `26.18.0`
-- 版本：`1.0.4`
+- 版本：`1.0.11`
 - 运行期依赖：0（`electron` / `electron-builder` 均为 devDependencies）
 - 与 Windows 客户端同源：`../windows/`，Linux 分支只替换图标、桌面名、通知文案与打包方式
 
@@ -16,15 +16,15 @@ CONNECT 代理，最后加载聊天页。
 
 | 产物 | 大小 | SHA-256 | 说明 |
 | --- | --- | --- | --- |
-| `dist/qiniao-1.0.4-linux-x64.tar.gz` | 123,916,492 B | `f56d97b3abdf57edff019767d136eb332221793032ca4d5afae91e951600232e` | 解压即用，适合任意 x64 glibc 发行版；包内 `./qiniao` 启动 |
-| `dist/qiniao-1.0.4-linux-x64.deb` | 123,976,806 B | `f2567afaedf5d14b9b8884818669ae0fcfed4ea350ae85559161bf838249a06f` | Debian / Ubuntu 安装包，安装后可从应用菜单启动，带 `/usr/bin/qiniao` |
+| `dist/qiniao-1.0.11-linux-x64.tar.gz` | 125,610,995 B | `287c4bbfcb015eda46d90e3845d19d211025908830f6f3fe48153eabe9ea4b68` | 解压即用，适合任意 x64 glibc 发行版；包内 `./qiniao` 启动 |
+| `dist/qiniao-1.0.11-linux-x64.deb` | 125,680,846 B | `ea86721307d79bc5799068a967e177c7679649bb5851334055f7002dbe619162` | Debian / Ubuntu 安装包，安装后可从应用菜单启动，带 `/usr/bin/qiniao` |
 
 下载：
 
-- Release：https://github.com/LinlinMou/EPHEMERAL-releases/releases/tag/linux-v1.0.4
-- tar.gz：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.4/qiniao-1.0.4-linux-x64.tar.gz
-- deb：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.4/qiniao-1.0.4-linux-x64.deb
-- 校验清单：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.4/SHA256SUMS-linux.txt
+- Release：https://github.com/LinlinMou/EPHEMERAL-releases/releases/tag/linux-v1.0.11
+- tar.gz：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.tar.gz
+- deb：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.deb
+- 校验清单：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/SHA256SUMS-linux.txt
 
 SHA-256 见同目录 `SHA256SUMS-linux.txt`，发布页也会列出。
 
@@ -33,8 +33,8 @@ SHA-256 见同目录 `SHA256SUMS-linux.txt`，发布页也会列出。
 ### tar.gz（免安装）
 
 ```bash
-tar -xzf qiniao-1.0.4-linux-x64.tar.gz
-cd qiniao-1.0.4-linux-x64
+tar -xzf qiniao-1.0.11-linux-x64.tar.gz
+cd qiniao-1.0.11-linux-x64
 ./qiniao
 ```
 
@@ -50,7 +50,7 @@ cd qiniao-1.0.4-linux-x64
 ### deb（Debian / Ubuntu）
 
 ```bash
-sudo apt install ./qiniao-1.0.4-linux-x64.deb
+sudo apt install ./qiniao-1.0.11-linux-x64.deb
 qiniao
 ```
 
@@ -90,6 +90,11 @@ Ubuntu 24.04 起部分包名带 `t64` 后缀，`apt` 会自动用 `libgtk-3-0t64
 ## 托盘、关闭与单实例
 
 - 托盘图标使用 32×32 透明 PNG（亮绿底 + 白色叶子），左键/双击显示主窗口；
+- **未读角标（v91 代码）**：数据源仍是注入脚本从 `document.title` 读到的总数，经 `qiniao:unread` 进入主进程，由 `src/main/unreadBadge.js` 统一分发：
+  - 未读 > 0 时托盘切换到 `assets/tray-unread.png`（右上角红点 + 白边）并更新 tooltip（`栖鸟 · N 条未读`），归零恢复 `assets/tray.png` 和 `栖鸟`；
+  - 同时在 Linux 上尝试 `app.setBadgeCount(total)`，归零时传 `0` 清除；桌面环境不支持（返回 false / 抛错 / 无 API）时静默忽略，不阻塞托盘与消息；
+  - 未读图标缺失或读取失败时保留普通图标，只更新 tooltip；
+- 未读图标由 `npm run icons` 生成（`scripts/make-unread-icons.mjs`，零外部依赖），`npm run icons:check` 只校验像素；`assets/**` 通过 `extraResources` 整体打包；
 - 托盘菜单：显示主窗口 / 重新测速 / 退出；
 - 默认关闭行为是**每次询问**：最小化到托盘 / 退出栖鸟，可勾选“不再询问”；
 - 偏好写入 `~/.config/栖鸟/qiniao-desktop.json`：
@@ -136,6 +141,7 @@ Linux 托盘依赖桌面环境的 StatusNotifier / AppIndicator：
 - 系统通知走 Electron `Notification`（Linux 下由 libnotify / 桌面通知守护进程显示）；
 - 点击通知会唤起主窗口并跳到对应会话；
 - 任务栏进度条在支持 Unity Launcher API 的桌面环境显示；其他桌面会静默忽略；
+- **Launcher 数字角标**：`app.setBadgeCount(total)` 仅在 Unity 等支持该 API 的桌面环境生效（归零传 0 清除）；GNOME / KDE / XFCE 等是否显示由 launcher / 扩展决定，本应用不假设一定能显示；
 - 窗口闪烁（`flashFrame`）在 Linux 上依赖桌面环境，部分环境无效果，属正常现象。
 
 ## 构建
@@ -200,6 +206,15 @@ QINIAO_SMOKE_OUT="$PWD/run-linux" ./qiniao --smoke-test
 - 本次构建机为 Windows 10 x64，使用 electron-builder 的 Linux 交叉打包 + 纯 Node 重打归档，
   **未在真实 Linux 桌面启动 GUI**；首次上线建议在目标发行版执行一次 `./qiniao` 验证。
 
+## v91 未读角标（1.0.11 已打包）
+
+- 数据源不新增服务端依赖：仍由注入脚本读 `document.title` 的 `(N)` / `(99+)`，主进程通过既有 `qiniao:unread` 通道接收。
+- Linux 新增托盘红点图标（未读切换、归零恢复）、tooltip 保留精确数、`app.setBadgeCount(total)` 尝试与归零清除；不支持的桌面环境静默忽略。
+- `npm test`：71/71 通过（含新增 `test/tray.test.js`、`test/unread-badge.test.js` 与图标资产 `--check`）。
+- 1.0.11 打包（2026-12-25，Windows 10 x64 交叉构建）：直接运行 `node scripts/build-linux.cjs`（未走会重新执行 `prepare-client-assets` 的 `predist` 钩子）；生成 tar.gz / deb 与 `SHA256SUMS-linux.txt`，旧 1.0.9 产物保留未覆盖。
+- 产物自检：tar.gz 与 deb 的 `app.asar` 中 `package.json` 版本为 `1.0.11`，含 `src/main/unreadBadge.js` / `tray.js`，注入版本为 `1.0.11-linux`；包含 `assets/tray-unread.png`，`site-assets` 为 179 个文件；tar 内 `qiniao` / `qiniao-bin` 为 0755、`chrome-sandbox` 为 4755，deb 的 `control` 版本为 `1.0.11`。
+- **未验证点**：**没有**在真实 Linux 桌面启动 GUI；托盘红点图标与 Unity Launcher 数字角标的真实显示效果（GNOME 需 AppIndicator 扩展）尚未人工确认，需在目标发行版实机验证。
+
 ## 已知限制
 
 - 当前只提供 x64 tar.gz / deb，暂未提供 AppImage 或 arm64；
@@ -207,6 +222,7 @@ QINIAO_SMOKE_OUT="$PWD/run-linux" ./qiniao --smoke-test
   `install-desktop.sh` 或改用 `.deb`；
 - 未做代码签名；首次运行可能被部分发行版的安全策略提示；
 - 未修改系统 hosts / DNS / 系统代理，代理仅作用于本应用 Session；
+- `app.setBadgeCount` 只对支持 Unity Launcher API 的桌面环境有效；GNOME / KDE 等是否显示数字角标由桌面/扩展决定，不保证；托盘红点也依赖 StatusNotifier / AppIndicator 是否可用；
 - 启动和托盘“重新测速”时测速，没有后台定时复测，避免聊天时自动切换节点打断长连接；
 - 站点 `/chat` 未登录时会由前端路由重定向到 `/auth`，这是站点行为；登录后回到聊天页。
 
@@ -220,11 +236,13 @@ release/linux/
 │   ├── cf-nodes.txt              # 候选 Cloudflare 节点
 │   ├── icon.png                  # 512×512 应用图标
 │   ├── logo.png                  # 品牌图 / 图标源
-│   └── tray.png                  # 32×32 透明托盘图标
+│   ├── tray.png                  # 32×32 透明托盘图标
+│   └── tray-unread.png           # 32×32 未读托盘图标（右上角红点 + 白边）
 ├── src/main/                     # 生命周期、窗口、托盘、通知、测速代理、站点/客户端更新（updates.js + update-core.js）
 ├── src/preload/                  # 主窗口/启动页/错误页 preload
 ├── src/renderer/                 # 启动页、错误页、WebSocket 注入
 ├── scripts/build-linux.cjs       # dir → tar.gz + deb 打包脚本
+├── scripts/make-unread-icons.mjs # 零依赖生成未读托盘图标；--check 只校验像素
 ├── test/                         # 无依赖单元测试
 └── dist/                         # 本地产物（gitignored）
 ```

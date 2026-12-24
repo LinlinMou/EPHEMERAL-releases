@@ -44,10 +44,14 @@ final class Config {
     static final String APK_MIME = "application/vnd.android.package-archive";
 
     static final String CHANNEL_MESSAGES = "messages";
+    /** 没有会话通知时的静默角标载体渠道：低重要性、不响铃、可显示桌面角标。 */
+    static final String CHANNEL_UNREAD_BADGE = "unread_badge";
     static final String GROUP_KEY = "qiniao.messages";
 
     static final int ID_MESSAGE = 2000;
     static final int ID_SUMMARY = 2999;
+    /** 没有会话通知时的静默角标载体（只承载未读总数，用于启动器角标）。 */
+    static final int ID_BADGE = 2998;
 
     static final String EXTRA_PATH = "com.qiniao.ephemeral.extra.PATH";
     static final String EXTRA_TAG = "com.qiniao.ephemeral.extra.TAG";

@@ -8,23 +8,23 @@
 
 | 产物 | 大小 | 说明 |
 | --- | --- | --- |
-| `dist/qiniao-1.0.4-portable.exe` | 110,791,316 B | 免安装 portable，双击直接运行；每次启动需自解压到临时目录，本机实测约 30s |
-| `dist/qiniao-1.0.4-setup.exe` | 121,923,015 B | 单文件 NSIS 安装向导：许可协议 → 安装路径 → 可选桌面快捷方式；含卸载器，推荐日常使用 |
+| `dist/qiniao-1.0.11-portable.exe` | 112,019,180 B | 免安装 portable，双击直接运行；每次启动需自解压到临时目录，本机实测约 30s |
+| `dist/qiniao-1.0.11-setup.exe` | 123,473,190 B | 单文件 NSIS 安装向导：许可协议 → 安装路径 → 可选桌面快捷方式；含卸载器，推荐日常使用 |
 | `run/*.png` | — | 本机自测截图（启动测速、桥窗口、安装向导、退出确认、Toast、任务栏进度等） |
 
 - 技术栈：Electron `45.6.1` + electron-builder `26.18.0`
-- 当前版本：`1.0.4`
+- 当前版本：`1.0.11`
 - 运行期依赖：0（`electron` / `electron-builder` 均为 devDependencies）
 - 未打包源码映射、测试与 devDependencies；`app.asar` 内只有 `src/` 与 `package.json`
-- portable SHA-256：`6E1E7C01078C961FD55BE703B1380927C526794A6236597C58C5E6B103E8F9E7`
-- setup SHA-256：`99A34666D876A00148631FB71E929940C7BF637270266144CA3C8BDD83F122A2`
+- portable SHA-256：`B62ABE21E12CBB720563222FF7E33CF2839F0BB8DE31E1CE5B460669B1DD35F0`
+- setup SHA-256：`5DCF77B5338EDD6F0ECEB9DB73052B726A497779C673227800E51B06CE45E224`
 - 图标：复用 `release/android/.../splash_logo.png`（512×512 真图）生成 256/128/64/48/32/16 多尺寸 `.ico`，没有画占位图
 
 已发布到 GitHub 发布仓库：
 
-- Release：https://github.com/LinlinMou/EPHEMERAL-releases/releases/tag/windows-v1.0.4
-- portable：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.4/qiniao-1.0.4-portable.exe
-- setup：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.4/qiniao-1.0.4-setup.exe
+- Release：https://github.com/LinlinMou/EPHEMERAL-releases/releases/tag/windows-v1.0.11
+- portable：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-portable.exe
+- setup：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-setup.exe
 
 ## 复用了什么
 
@@ -59,7 +59,11 @@ release/windows/
 │  ├─ cf-nodes.txt               # 复用 Android 候选节点表
 │  ├─ icon.ico                   # 256/128/64/48/32/16（窗口/安装器图标）
 │  ├─ tray.png                   # 32×32 透明托盘图标（亮绿底白叶子）
+│  ├─ tray-unread.png            # 32×32 未读托盘图标（右上角红点 + 白边）
+│  ├─ overlay-unread.png         # 32×32 任务栏 overlay 红点（透明底）
 │  └─ logo.png                   # 512×512 品牌图
+├─ scripts/
+│  └─ make-unread-icons.mjs      # 零依赖生成未读图标；--check 只校验像素
 ├─ src/main/
 │  ├─ index.js                   # 生命周期、窗口、托盘、退出、IPC、冒烟
 │  ├─ appConfig.js               # 配置加载/校验
@@ -69,7 +73,8 @@ release/windows/
 │  ├─ bridgeWindows.js           # 独立桥窗口、关闭确认、返回主窗口
 │  ├─ constants.js               # AppUserModelId、分区、通知常量
 │  ├─ store.js                   # userData/qiniao-desktop.json
-│  ├─ tray.js                    # 显示 / 重新测速 / 退出
+│  ├─ tray.js                    # 显示 / 重新测速 / 退出 + 未读托盘图标切换
+│  ├─ unreadBadge.js             # 未读角标协调：任务栏 overlay / 托盘 / Linux badge
 │  ├─ notifications.js           # Windows Toast + 点击唤起
 │  └─ accel/                     # 测速、代理、策略
 ├─ src/preload/                  # 主窗口/启动页/错误页 preload
@@ -155,6 +160,11 @@ npm.cmd run smoke:bridge
 
   ![托盘图标](run/tray-128.png)
 - 托盘优先加载 PNG，缺失时回退 `.ico`；左键/双击托盘图标都会显示主窗口。
+- **未读角标（v91 代码）**：数据源仍是注入脚本从 `document.title` 读到的总数（Web 端改为会话 + 公告 + 好友申请之和），经 `qiniao:unread` 进入主进程后由 `src/main/unreadBadge.js` 统一分发：
+  - 主窗口任务栏：未读 > 0 用 `BrowserWindow.setOverlayIcon()` 显示红点（不显示精确数字），归零时用 `null` 清除；主窗口重建后会补应用一次；`setOverlayIcon` 缺失、资源为空或抛错都只记日志，不影响消息和托盘。
+  - 托盘：未读 > 0 切换 `assets/tray-unread.png`（右上角红点 + 白边），归零恢复 `assets/tray.png`；tooltip 继续显示 `栖鸟 · N 条未读`；未读图标缺失/读取失败时保留普通图标。
+  - 仅 `win32` 调用 overlay API；其它平台不会触碰。
+- 未读图标由 `npm.cmd run icons` 生成（`scripts/make-unread-icons.mjs`，零外部依赖），`npm.cmd run icons:check` 只校验已提交 PNG 的像素；`assets/**` 通过 `extraResources` 整体带入安装包与便携版。
 - 单实例：第二次启动调用 `app.exit(0)` 立即退出，不初始化 Chromium 缓存，因此不会再打出 `Unable to move the cache` 之类的错误；主实例收到 `second-instance` 后执行 `showMain()`，恢复最小化/隐藏的窗口并聚焦。
 - 主窗口从托盘隐藏后再次双击 exe，效果等同点“显示主窗口”。
 - **1.0.4 新增**：接入站点点更新提醒（`qiniao:site-update` → 原生「是 / 否 / 不再询问」，不再询问后静默刷新）与客户端自动更新（`/api/site/download` → 版本比较 → Session 下载 → size/sha256 校验 → `/S` 静默安装）。下载过程有任务栏进度条与进度窗，失败给可读中文提示。
@@ -163,7 +173,7 @@ npm.cmd run smoke:bridge
 
 ## 安装向导
 
-`qiniao-1.0.4-setup.exe` 是 assisted NSIS 安装向导，不是一键直装：
+`qiniao-1.0.11-setup.exe` 是 assisted NSIS 安装向导，不是一键直装：
 
 1. 欢迎页 → **许可协议**：必须勾选“我同意”才能继续；
 2. 安装范围：当前用户 / 所有用户；
@@ -219,9 +229,10 @@ npm.cmd run dist:nsis
 
 两个 `dist` 命令都会先调用仓库根目录的 `scripts/prepare-client-assets.mjs`，刷新客户端内嵌资源并生成导航注入脚本。
 
-- `npm.cmd run dist`：portable 单文件 `dist/qiniao-1.0.6-portable.exe`
-- `npm.cmd run dist:nsis`：assisted NSIS 安装向导 `dist/qiniao-1.0.6-setup.exe`（许可协议/安装路径/可选桌面快捷方式/卸载器）
-- `npm.cmd test`：24 项无依赖单元测试（桥页 URL + 更新纯函数 + 更新偏好持久化）
+- `npm.cmd run dist`：portable 单文件 `dist/qiniao-1.0.11-portable.exe`
+- `npm.cmd run dist:nsis`：assisted NSIS 安装向导 `dist/qiniao-1.0.11-setup.exe`（许可协议/安装路径/可选桌面快捷方式/卸载器）
+- `npm.cmd test`：无依赖单元测试（桥页 URL + 更新纯函数 + 更新偏好持久化 + 托盘未读图标/overlay 逻辑 + 未读图标资产校验）
+- `npm.cmd run icons`：重新生成 `assets/tray-unread.png` / `assets/overlay-unread.png`；`npm.cmd run icons:check` 只校验像素，不改文件
 - `npm.cmd start`：开发模式
 - `npm.cmd start -- --smoke-test`：启动测速 → 加载网页 → 截图 → 自动退出；结果写 `run/smoke-result.json`
 - `npm.cmd run smoke:bridge`：验证桥页在独立窗口打开、主窗口保持 `/chat`、带 `beforeunload` 时仍可关闭；结果写 `run/bridge-smoke.json`
@@ -256,9 +267,19 @@ npm.cmd run dist:nsis
 - 本地 CONNECT 代理真实链路：`HTTP/1.1 200 Connection Established` → TLS 握手成功 → 站点 `HEAD /` 返回 `200 OK`
 - `run/smoke-result.json` 中 `bridgeFeatures.webSocket=true`，证明注入钩子赶在站点 WebSocket 之前
 
+## v91 未读角标（1.0.11 已打包）
+
+- 数据源不新增服务端依赖：仍由注入脚本读 `document.title` 的 `(N)` / `(99+)`，主进程通过既有 `qiniao:unread` 通道接收。
+- Windows 新增主窗口任务栏红点 overlay、托盘红点图标与 tooltip 保留；主窗口重建会自动补 overlay，API/资源异常只记日志。
+- `npm.cmd test`：71/71 通过（含新增 `test/tray.test.js`、`test/unread-badge.test.js` 与图标资产 `--check`）。
+- Windows 本机 Electron API 级检查通过（结果写 `run/unread-electron-check.json`，该目录不随仓库提交）：三张 PNG 都能被 `nativeImage` 读入；`BrowserWindow.setOverlayIcon` 显示/清除均不抛错；`TrayController` 未读 7→0 时在红点图标与普通图标之间切换；`UnreadBadgeController` 无 `lastError`。
+- 1.0.11 打包（2026-12-25，本机 Windows 10 x64）：直接运行 `electron-builder --win portable --x64` 与 `--win nsis --x64`（未走会重新执行 `prepare-client-assets` 的 `predist` 钩子）；NSIS 首次下载资源超时，配置 npmmirror 镜像后重试成功。旧 1.0.9 的 portable/setup 保留未覆盖。
+- 产物自检：两个 exe 的 `resources/app.asar` 中 `package.json` 版本为 `1.0.11`，含 `src/main/unreadBadge.js` / `tray.js`，注入版本为 `1.0.11-windows`；`resources/assets` 含 `tray-unread.png`、`overlay-unread.png`，`site-assets` 为 179 个文件。
+- **未验证点**：任务栏 overlay 与托盘红点在真实 Windows 10/11 任务栏上的最终视觉效果（通知区域折叠、DPI 缩放、专注助手）尚未人工确认，需在打包版实机运行后确认。
+
 ## 已知限制
 
-- portable 单文件每次启动都要自解压 250MB 解包目录；在本机 Windows Defender 开启时实测约 30s。日常使用建议装 `qiniao-1.0.4-setup.exe`，安装后启动约 4.4s。
+- portable 单文件每次启动都要自解压 250MB 解包目录；在本机 Windows Defender 开启时实测约 30s。日常使用建议装 `qiniao-1.0.11-setup.exe`，安装后启动约 4.4s。
 - NSIS 安装向导会在“所选安装目录”下追加 `qiniao-desktop` 子目录，这是 electron-builder assisted installer 的标准行为；例如填 `D:\Apps\QiNiao`，程序实际在 `D:\Apps\QiNiao\qiniao-desktop`。
 - 桥接页的“关闭/刷新确认”由主进程原生对话框接管，不再显示浏览器的通用离开提示；点“继续”才真正关闭或刷新。
 - 本机开启了 Windows「专注助手」，Toast 横幅可能被系统抑制，但通知仍进入操作中心；这是系统通知设置，不是应用未发送。可在系统「通知和操作」中关闭专注助手查看横幅。

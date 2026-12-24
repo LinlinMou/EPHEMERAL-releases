@@ -28,6 +28,10 @@ public final class MessageSyncPolicyHarness {
                 "unmuted contact remains eligible");
         check(false, MessageSyncPolicy.isContactMuted(muted, "group", "user:alice"),
                 "invalid contact key cannot match");
+        check(true, MessageSyncPolicy.clampUnreadBadge(-1) == 0, "negative unread badge total clamps to zero");
+        check(true, MessageSyncPolicy.clampUnreadBadge(7) == 7, "unread badge total below cap is preserved");
+        check(true, MessageSyncPolicy.clampUnreadBadge(99) == 99, "unread badge total at cap is preserved");
+        check(true, MessageSyncPolicy.clampUnreadBadge(120) == 99, "unread badge total follows the title 99+ cap");
         System.out.println("Message sync policy: " + passed + " passed, " + failed + " failed");
         if (failed != 0) System.exit(1);
     }

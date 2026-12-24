@@ -1,10 +1,12 @@
 'use strict';
 
 const { Tray, Menu, nativeImage } = require('electron');
+const { formatUnreadTooltip, normalizeUnreadCount } = require('./unreadBadge');
 
 class TrayController {
   constructor({
     iconPath,
+    unreadIconPath = null,
     fallbackIconPath = null,
     onShow,
     onRescan,
@@ -12,6 +14,7 @@ class TrayController {
     logger = console,
   }) {
     this.iconPath = iconPath;
+    this.unreadIconPath = unreadIconPath;
     this.fallbackIconPath = fallbackIconPath;
     this.onShow = onShow;
     this.onRescan = onRescan;
@@ -20,20 +23,20 @@ class TrayController {
     this.tray = null;
     this.rescanEnabled = true;
     this.unread = 0;
+    this.normalImage = null;
+    this.unreadImage = null;
+    this.unreadImageLoadFailed = false;
+    this.currentImage = null;
   }
 
-  create() {
-    if (this.tray) return this.tray;
-
-    // Windows 通知区域对图标很挑：.ico 里的 256px 图层容易被缩成空白，
-    // 因此优先用专门生成的透明 PNG（32x32，亮绿底 + 白色叶子）。
-    let image = nativeImage.createFromPath(this.iconPath);
-    if (image.isEmpty() && this.fallbackIconPath) {
-      this.logger.warn?.('[qiniao] 托盘 PNG 为空，回退 ico：', this.iconPath);
-      image = nativeImage.createFromPath(this.fallbackIconPath);
+  loadImage(iconPath, fallbackPath = null, label = '托盘图标') {
+    let image = nativeImage.createFromPath(iconPath);
+    if (image.isEmpty() && fallbackPath) {
+      this.logger.warn?.(`[qiniao] ${label}为空，回退：`, iconPath, '→', fallbackPath);
+      image = nativeImage.createFromPath(fallbackPath);
     }
     if (image.isEmpty()) {
-      this.logger.warn?.('[qiniao] 托盘图标为空：', this.iconPath);
+      this.logger.warn?.(`[qiniao] ${label}为空：`, iconPath);
     }
     if (!image.isEmpty() && typeof image.resize === 'function') {
       const size = image.getSize();
@@ -41,12 +44,70 @@ class TrayController {
         image = image.resize({ width: 32, height: 32, quality: 'best' });
       }
     }
+    return image;
+  }
+
+  loadNormalImage() {
+    if (!this.normalImage) this.normalImage = this.loadImage(this.iconPath, this.fallbackIconPath);
+    return this.normalImage;
+  }
+
+  loadUnreadImage() {
+    if (this.unreadImage || this.unreadImageLoadFailed) return this.unreadImage;
+    if (!this.unreadIconPath) {
+      this.unreadImageLoadFailed = true;
+      return null;
+    }
+    let image;
+    try {
+      image = this.loadImage(this.unreadIconPath, null, '未读托盘图标');
+    } catch (err) {
+      this.unreadImageLoadFailed = true;
+      this.logger.warn?.('[qiniao] 读取未读托盘图标失败：', err && err.message ? err.message : err);
+      return null;
+    }
+    if (image.isEmpty()) {
+      // 未读图标缺失时保留普通图标，只更新 tooltip，不能因装饰资源影响托盘可用性。
+      this.unreadImageLoadFailed = true;
+      return null;
+    }
+    this.unreadImage = image;
+    return image;
+  }
+
+  applyUnreadAppearance() {
+    if (!this.tray) return;
+    const image = this.unread > 0
+      ? (this.loadUnreadImage() || this.normalImage)
+      : this.normalImage;
+    if (image && image !== this.currentImage) {
+      try {
+        this.tray.setImage(image);
+        this.currentImage = image;
+      } catch (err) {
+        this.logger.warn?.('[qiniao] 切换托盘未读图标失败：', err && err.message ? err.message : err);
+      }
+    }
+    try {
+      this.tray.setToolTip(formatUnreadTooltip(this.unread));
+    } catch (err) {
+      this.logger.warn?.('[qiniao] 更新托盘提示失败：', err && err.message ? err.message : err);
+    }
+  }
+
+  create() {
+    if (this.tray) return this.tray;
+
+    // Windows 通知区域对图标很挑：.ico 里的 256px 图层容易被缩成空白，
+    // 因此优先用专门生成的透明 PNG（32x32，亮绿底 + 白色叶子）。
+    const image = this.loadNormalImage();
 
     this.tray = new Tray(image);
-    this.tray.setToolTip('栖鸟');
+    this.currentImage = image;
     this.tray.on('double-click', () => this.onShow && this.onShow());
     this.tray.on('click', () => this.onShow && this.onShow());
     this.refreshMenu();
+    this.applyUnreadAppearance();
     return this.tray;
   }
 
@@ -79,9 +140,8 @@ class TrayController {
   }
 
   setUnread(count) {
-    this.unread = Math.max(0, Number.isFinite(count) ? Math.trunc(count) : 0);
-    if (!this.tray) return;
-    this.tray.setToolTip(this.unread > 0 ? `栖鸟 · ${this.unread} 条未读` : '栖鸟');
+    this.unread = normalizeUnreadCount(count);
+    this.applyUnreadAppearance();
   }
 
   destroy() {

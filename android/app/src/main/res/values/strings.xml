@@ -12,8 +12,11 @@
     <!-- 通知 -->
     <string name="notify_channel_messages_name">新消息</string>
     <string name="notify_channel_messages_desc">私聊、群聊消息与提醒</string>
+    <string name="notify_channel_badge_name">未读角标</string>
+    <string name="notify_channel_badge_desc">仅用于在桌面图标上显示未读数量，不发出提醒</string>
     <string name="notify_summary_title">栖鸟</string>
     <string name="notify_summary_text">%1$d 条新消息</string>
+    <string name="notify_unread_text">%1$d 条未读</string>
     <string name="notify_dialog_title">开启通知</string>
     <string name="notify_dialog_message">开启通知后，即使切到后台也能第一时间收到新消息提醒。</string>
     <string name="notify_dialog_ok">去开启</string>

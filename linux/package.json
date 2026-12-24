@@ -1,6 +1,6 @@
 {
   "name": "qiniao-desktop",
-  "version": "1.0.9",
+  "version": "1.0.11",
   "private": true,
   "description": "栖鸟（Ephemeral）Linux 桌面客户端",
   "main": "src/main/index.js",
@@ -13,7 +13,9 @@
     "smoke": "electron . --smoke-test",
     "smoke:bridge": "electron . --test-bridge-window",
     "predist:linux": "node ../../scripts/prepare-client-assets.mjs",
-    "dist:linux": "node scripts/build-linux.cjs"
+    "dist:linux": "node scripts/build-linux.cjs",
+    "icons": "node scripts/make-unread-icons.mjs",
+    "icons:check": "node scripts/make-unread-icons.mjs --check"
   },
   "devDependencies": {
     "electron": "45.6.1",

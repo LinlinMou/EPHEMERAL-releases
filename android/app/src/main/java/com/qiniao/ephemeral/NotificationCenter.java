@@ -15,24 +15,28 @@ import androidx.core.app.NotificationManagerCompat;
 
 import org.json.JSONObject;
 
-import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 通知中心：
  *   - 每个会话一条通知（tag = 会话键），多会话时再发一条聚合通知；
- *   - 通知点按带站内路径，回到应用后直接软跳转到对应会话。
+ *   - 通知点按带站内路径，回到应用后直接软跳转到对应会话；
+ *   - 未读总数以页面标题（document.title）/ 服务端快照为准，活跃通知、聚合通知
+ *     与静默角标载体的 number / 文案都使用同一个总数。
  */
 final class NotificationCenter {
 
     private static final String TAG = "QiNiaoNotify";
+    private static final String BADGE_TAG = "qiniao:badge";
     private static final int COLOR_BRAND = Color.parseColor("#B7D47F");
 
     private final Context context;
     private final NotificationManagerCompat managerCompat;
-    /** tag -> 会话标题，按最近活跃排序，用于聚合通知。 */
-    private static final Map<String, String> active = new LinkedHashMap<>();
-    private static int unread;
+    /** 会话通知 / 未读总数在 Activity 与 Worker 之间共享。 */
+    private static final MessageNotificationState state = new MessageNotificationState();
 
     NotificationCenter(Context context) {
         this.context = context.getApplicationContext();
@@ -58,6 +62,17 @@ final class NotificationCenter {
         messages.setShowBadge(true);
         manager.createNotificationChannel(messages);
 
+        // 没有会话通知时的静默角标载体：低重要性，不响铃 / 不振动 / 不弹横幅，
+        // 只提供通知数字与桌面角标。
+        NotificationChannel unreadBadge = new NotificationChannel(
+                Config.CHANNEL_UNREAD_BADGE,
+                context.getString(R.string.notify_channel_badge_name),
+                NotificationManager.IMPORTANCE_LOW);
+        unreadBadge.setDescription(context.getString(R.string.notify_channel_badge_desc));
+        unreadBadge.setShowBadge(true);
+        unreadBadge.setSound(null, null);
+        unreadBadge.enableVibration(false);
+        manager.createNotificationChannel(unreadBadge);
     }
 
     /** 页面桥接上报的新消息。 */
@@ -100,36 +115,50 @@ final class NotificationCenter {
         String body = optString(payload, "body", "");
         String path = optString(payload, "path", "/chat");
         boolean silent = payload.optBoolean("silent", false);
-        int count = payload.optInt("count", unread);
-        if (count > 0) {
-            unread = Math.max(unread, count);
-        }
-        active.remove(tag);
-        active.put(tag, title);
+        int count = payload.optInt("count", state.unread());
 
+        // 用户可能已经划掉/点掉旧通知；先按系统里的实际活跃通知收敛，避免聚合
+        // 通知列出已经不存在的会话，也避免 setUnread() 刷新时把旧通知复活。
+        boolean unmanagedChildren = pruneInactiveEntriesLocked();
+
+        MessageNotificationState.Entry entry = new MessageNotificationState.Entry(
+                title, body, path, silent, System.currentTimeMillis());
+        state.record(tag, entry, count);
+
+        postMessageLocked(tag, entry, false);
+        postUnreadSurfacesLocked(false, unmanagedChildren);
+    }
+
+    /** 单条会话通知：number 与 subText 使用当前未读总数，不用 payload 里的旧计数。 */
+    private void postMessageLocked(String tag, MessageNotificationState.Entry entry, boolean refresh) {
+        int total = Math.max(state.unread(), 0);
         try {
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, Config.CHANNEL_MESSAGES)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(
+                    context, Config.CHANNEL_MESSAGES)
                     .setSmallIcon(R.drawable.ic_stat_qiniao)
                     .setColor(COLOR_BRAND)
-                    .setContentTitle(title)
-                    .setContentText(body)
-                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                    .setContentTitle(entry.title)
+                    .setContentText(entry.body)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(entry.body))
                     .setAutoCancel(true)
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                     .setGroup(Config.GROUP_KEY)
                     .setShowWhen(true)
-                    .setWhen(System.currentTimeMillis())
-                    .setNumber(Math.max(count, 0))
-                    .setContentIntent(contentIntent(path, tag));
-            if (unread > 1) {
-                builder.setSubText(context.getString(R.string.notify_summary_text, unread));
+                    .setWhen(entry.when)
+                    .setNumber(total)
+                    .setContentIntent(contentIntent(entry.path, tag));
+            if (total > 1) {
+                builder.setSubText(context.getString(R.string.notify_unread_text, total));
             }
-            if (silent) {
+            if (entry.silent) {
                 builder.setSilent(true);
             }
+            if (refresh) {
+                // 只是同步总数：不要重复响铃 / 震动。
+                builder.setOnlyAlertOnce(true);
+            }
             managerCompat.notify(tag, Config.ID_MESSAGE, builder.build());
-            postSummaryIfNeeded();
         } catch (SecurityException e) {
             Log.w(TAG, "notification permission missing", e);
         } catch (Throwable t) {
@@ -137,34 +166,49 @@ final class NotificationCenter {
         }
     }
 
-    private void postSummaryIfNeeded() {
-        if (active.size() <= 1) {
-            managerCompat.cancel(Config.ID_SUMMARY);
+    /**
+     * 聚合通知：仅当有 2 个以上活跃会话时显示；文本计数同样使用未读总数。
+     * 应用刚回到前台 / 未读总数暂时为空时，沿用会话数作为防御性兜底。
+     */
+    private void postSummaryIfNeededLocked(boolean refresh) {
+        if (!state.shouldShowSummary()) {
+            try {
+                managerCompat.cancel(Config.ID_SUMMARY);
+            } catch (Throwable ignored) {
+                // 通知服务不可用时忽略
+            }
             return;
         }
         try {
+            int total = state.unread();
+            String countText = total > 0
+                    ? context.getString(R.string.notify_unread_text, total)
+                    : context.getString(R.string.notify_summary_text, state.activeCount());
             NotificationCompat.InboxStyle style = new NotificationCompat.InboxStyle();
             int lines = 0;
-            for (String name : active.values()) {
-                if (lines++ >= 5) {
-                    break;
-                }
-                style.addLine(name);
+            List<Map.Entry<String, MessageNotificationState.Entry>> entries = state.entries();
+            for (int i = 0; i < entries.size() && lines < 5; i++) {
+                style.addLine(entries.get(i).getValue().title);
+                lines++;
             }
-            style.setSummaryText(context.getString(R.string.notify_summary_text, active.size()));
+            style.setSummaryText(countText);
 
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, Config.CHANNEL_MESSAGES)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(
+                    context, Config.CHANNEL_MESSAGES)
                     .setSmallIcon(R.drawable.ic_stat_qiniao)
                     .setColor(COLOR_BRAND)
                     .setContentTitle(context.getString(R.string.notify_summary_title))
-                    .setContentText(context.getString(R.string.notify_summary_text, active.size()))
+                    .setContentText(countText)
                     .setStyle(style)
                     .setGroup(Config.GROUP_KEY)
                     .setGroupSummary(true)
                     .setAutoCancel(true)
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .setNumber(unread)
+                    .setNumber(Math.max(total, 0))
                     .setContentIntent(contentIntent("/chat", "summary"));
+            if (refresh) {
+                builder.setOnlyAlertOnce(true);
+            }
             managerCompat.notify(Config.ID_SUMMARY, builder.build());
         } catch (SecurityException e) {
             Log.w(TAG, "summary permission missing", e);
@@ -173,58 +217,169 @@ final class NotificationCenter {
         }
     }
 
+    /**
+     * 静默角标载体：没有会话通知时，用一条静默通知把未读总数带到启动器角标；
+     * 前台不显示（保持「前台不打扰」），切后台时由 onAppBackground() 重建。
+     * 只有系统里还存在本进程无法管理的旧会话通知时才不显示，避免重复。
+     */
+    private void postBadgeCarrierIfNeededLocked(boolean hasUnmanagedChildren) {
+        boolean shouldShow = state.shouldShowBadgeCarrier()
+                && !hasUnmanagedChildren
+                && !AppVisibility.isForeground();
+        if (!shouldShow) {
+            try {
+                managerCompat.cancel(Config.ID_BADGE);
+            } catch (Throwable ignored) {
+                // 通知服务不可用时忽略
+            }
+            return;
+        }
+        try {
+            String countText = context.getString(R.string.notify_unread_text, state.unread());
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(
+                    context, Config.CHANNEL_UNREAD_BADGE)
+                    .setSmallIcon(R.drawable.ic_stat_qiniao)
+                    .setColor(COLOR_BRAND)
+                    .setContentTitle(context.getString(R.string.notify_summary_title))
+                    .setContentText(countText)
+                    .setNumber(state.unread())
+                    .setAutoCancel(false)
+                    .setOnlyAlertOnce(true)
+                    .setSilent(true)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setShowWhen(false)
+                    .setContentIntent(contentIntent("/chat", BADGE_TAG));
+            managerCompat.notify(Config.ID_BADGE, builder.build());
+        } catch (SecurityException e) {
+            Log.w(TAG, "badge carrier permission missing", e);
+        } catch (Throwable t) {
+            Log.w(TAG, "badge carrier failed", t);
+        }
+    }
+
+    /** 聚合通知与角标载体互斥：会话通知在时由会话通知 / 聚合通知承载数字。 */
+    private void postUnreadSurfacesLocked(boolean refresh, boolean hasUnmanagedChildren) {
+        postSummaryIfNeededLocked(refresh);
+        postBadgeCarrierIfNeededLocked(hasUnmanagedChildren);
+    }
+
+    /**
+     * 按系统当前活跃通知收敛内存状态；返回系统里是否还留有本进程不认识的
+     * 会话通知（例如上一进程留下的通知）。聚合通知本身不算，因为本进程会按
+     * 活跃会话重新生成 / 取消它。
+     */
+    private boolean pruneInactiveEntriesLocked() {
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        try {
+            Set<String> activeTags = new HashSet<>();
+            int activeChildren = 0;
+            for (StatusBarNotification notification : manager.getActiveNotifications()) {
+                if (notification.getId() == Config.ID_MESSAGE) {
+                    activeChildren++;
+                    if (notification.getTag() != null) {
+                        activeTags.add(notification.getTag());
+                    }
+                }
+            }
+            state.retainTags(activeTags);
+            return activeChildren > state.activeCount();
+        } catch (Throwable t) {
+            Log.w(TAG, "query active message notifications failed", t);
+            return false;
+        }
+    }
+
+    /** 重新上报所有仍活跃的会话通知（只更新计数，不重复提醒）。 */
+    private void refreshActiveNotificationsLocked() {
+        for (Map.Entry<String, MessageNotificationState.Entry> item : state.entries()) {
+            postMessageLocked(item.getKey(), item.getValue(), true);
+        }
+    }
+
+    /** 标题 / 服务端总数变化：刷新所有活跃通知与聚合通知，零则全部清理。 */
+    void setUnread(int count) {
+        synchronized (SyncSessionGuard.LOCK) {
+            int total = state.setUnread(count);
+            if (total == 0) {
+                cancelAllMessageNotifications(context);
+                return;
+            }
+            boolean unmanagedChildren = pruneInactiveEntriesLocked();
+            refreshActiveNotificationsLocked();
+            postUnreadSurfacesLocked(true, unmanagedChildren);
+        }
+    }
+
     void cancelMessage(String tag) {
         synchronized (SyncSessionGuard.LOCK) {
             if (tag == null || tag.isEmpty()) {
                 return;
             }
-            active.remove(tag);
+            state.remove(tag);
             try {
                 managerCompat.cancel(tag, Config.ID_MESSAGE);
             } catch (Throwable ignored) {
                 // 通知服务不可用时忽略
             }
-            if (active.isEmpty()) {
-                managerCompat.cancel(Config.ID_SUMMARY);
-            } else {
-                postSummaryIfNeeded();
-            }
+            boolean unmanagedChildren = pruneInactiveEntriesLocked();
+            postUnreadSurfacesLocked(false, unmanagedChildren);
         }
     }
 
+    /**
+     * 清空所有消息通知与角标载体，但保留未读总数；回到前台、点按通知时调用。
+     * 未读清零由 setUnread(0) 负责；切后台时 onAppBackground() 会用保留的总数
+     * 重建静默角标载体，避免「回到应用后未读仍在、一按 Home 角标就没了」。
+     */
     void cancelAllMessages() {
         synchronized (SyncSessionGuard.LOCK) {
-            cancelAllMessageNotifications(context);
+            state.dismissActive();
+            cancelMessageNotifications(context, true);
+        }
+    }
+
+    /**
+     * 切到后台：没有会话通知时用当前未读总数重建静默角标载体，让启动器角标
+     * 与标题总数保持一致；前台不显示该载体。
+     */
+    void onAppBackground() {
+        synchronized (SyncSessionGuard.LOCK) {
+            if (state.unread() <= 0) {
+                cancelAllMessageNotifications(context);
+                return;
+            }
+            boolean unmanagedChildren = pruneInactiveEntriesLocked();
+            refreshActiveNotificationsLocked();
+            postUnreadSurfacesLocked(true, unmanagedChildren);
         }
     }
 
     static void cancelAllMessageNotifications(Context context) {
         synchronized (SyncSessionGuard.LOCK) {
-            active.clear();
-            unread = 0;
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
-            NotificationManager manager = (NotificationManager) context.getApplicationContext()
-                    .getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager == null) return;
-            try {
-                for (StatusBarNotification notification : manager.getActiveNotifications()) {
-                    int id = notification.getId();
-                    if (id == Config.ID_MESSAGE || id == Config.ID_SUMMARY) {
-                        manager.cancel(notification.getTag(), id);
-                    }
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "cancel active message notifications failed", t);
-            }
+            state.clear();
+            cancelMessageNotifications(context, true);
         }
     }
 
-    void setUnread(int count) {
-        synchronized (SyncSessionGuard.LOCK) {
-            unread = Math.max(0, count);
-            if (unread == 0) {
-                cancelAllMessages();
+    private static void cancelMessageNotifications(Context context, boolean includeBadge) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        NotificationManager manager = (NotificationManager) context.getApplicationContext()
+                .getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        try {
+            for (StatusBarNotification notification : manager.getActiveNotifications()) {
+                int id = notification.getId();
+                if (id == Config.ID_MESSAGE || id == Config.ID_SUMMARY
+                        || (includeBadge && id == Config.ID_BADGE)) {
+                    manager.cancel(notification.getTag(), id);
+                }
             }
+        } catch (Throwable t) {
+            Log.w(TAG, "cancel active message notifications failed", t);
         }
     }
 

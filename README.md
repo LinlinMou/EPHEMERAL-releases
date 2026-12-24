@@ -12,10 +12,10 @@
 
 | 平台 | 版本 | 直链 |
 | --- | --- | --- |
-| Android | **1.0.10（最新）** | [qiniao-1.0.10.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.10/qiniao-1.0.10.apk) |
-| Android | 1.0.0 (独立内嵌版) | [qiniao-embedded-1.0.0.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk)（内置 GeckoView 139 内核，独立包名，兼容旧设备） |
-| Windows | **1.0.9（最新）** | [qiniao-1.0.9-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.9/qiniao-1.0.9-setup.exe)（安装版） · [qiniao-1.0.9-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.9/qiniao-1.0.9-portable.exe)（免安装） |
-| Linux | **1.0.9（最新）** | [qiniao-1.0.9-linux-x64.tar.gz](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.9/qiniao-1.0.9-linux-x64.tar.gz)（解压版） · [qiniao-1.0.9-linux-x64.deb](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.9/qiniao-1.0.9-linux-x64.deb)（Debian/Ubuntu） |
+| Android | **1.0.11（最新）** | [qiniao-1.0.11.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-v1.0.11/qiniao-1.0.11.apk) |
+| Android | 1.0.0 (独立内嵌版，实验性) | [qiniao-embedded-1.0.0.apk](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/android-embedded-v1.0.0/qiniao-embedded-1.0.0.apk)（GeckoView 139 页面加载/原生桥尚未完成，当前不建议作为可用内嵌版使用，详见 `android/README.md`） |
+| Windows | **1.0.11（最新）** | [qiniao-1.0.11-setup.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-setup.exe)（安装版） · [qiniao-1.0.11-portable.exe](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-portable.exe)（免安装） |
+| Linux | **1.0.11（最新）** | [qiniao-1.0.11-linux-x64.tar.gz](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.tar.gz)（解压版） · [qiniao-1.0.11-linux-x64.deb](https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/qiniao-1.0.11-linux-x64.deb)（Debian/Ubuntu） |
 
 - 发布页：https://github.com/LinlinMou/EPHEMERAL-releases/releases
 
@@ -23,9 +23,9 @@
 
 ```
 release/
-├─ android/                 # 聊天客户端 · Android 工程（v1.0.10 / embedded 1.0.0）
-├─ windows/                 # 聊天客户端 · Electron 工程（v1.0.10）
-├─ linux/                   # 聊天客户端 · Linux Electron 工程（v1.0.9）
+├─ android/                 # 聊天客户端 · Android 工程（v1.0.11 / embedded 1.0.1 仅内部构建）
+├─ windows/                 # 聊天客户端 · Electron 工程（v1.0.11）
+├─ linux/                   # 聊天客户端 · Linux Electron 工程（v1.0.11）
 ├─ bridge-desktop/          # 桥客户端 · Windows/Linux 共享 Electron 源码（v1.4.5）
 ├─ windows-bridge/          # 桥客户端 · Windows 产物与说明
 ├─ linux-bridge/            # 桥客户端 · Linux 产物与说明

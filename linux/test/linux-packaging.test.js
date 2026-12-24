@@ -16,7 +16,7 @@ test('linux: 打包配置使用 qiniao-bin + dir target', () => {
 });
 
 test('linux: 512px 图标和托盘 PNG 存在', () => {
-  for (const name of ['icon.png', 'logo.png', 'tray.png', 'config.json', 'cf-nodes.txt']) {
+  for (const name of ['icon.png', 'logo.png', 'tray.png', 'tray-unread.png', 'config.json', 'cf-nodes.txt']) {
     const file = path.join(root, 'assets', name);
     assert.ok(fs.existsSync(file), `${name} 不存在`);
     assert.ok(fs.statSync(file).size > 0, `${name} 为空`);

@@ -18,7 +18,7 @@
   var W = typeof window !== 'undefined' ? window : null;
   if (!W) return;
 
-  var VERSION = '1.0.9-linux';
+  var VERSION = '1.0.11-linux';
   var MAX_SEEN = 300;
   var PREVIEW_LIMIT = 60;
   var TITLE_LIMIT = 80;

@@ -288,10 +288,10 @@ test('兼容查询在途时网页接管，不再递交旧查询结果', async ()
   assert.equal(fixture.received.length, 0);
 });
 
-test('版本与 lock 根包均为 1.0.9', () => {
+test('版本与 lock 根包均为 1.0.11', () => {
   const metadata = require('../package.json');
   const lock = require('../package-lock.json');
-  assert.equal(metadata.version, '1.0.9');
+  assert.equal(metadata.version, '1.0.11');
   assert.equal(lock.version, metadata.version);
   assert.equal(lock.packages[''].version, metadata.version);
 });

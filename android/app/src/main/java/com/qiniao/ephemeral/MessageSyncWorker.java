@@ -1,6 +1,7 @@
 package com.qiniao.ephemeral;
 
 import android.content.Context;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.work.Worker;
@@ -26,6 +27,7 @@ public final class MessageSyncWorker extends Worker {
     static final String KEY_CONTINUATION_DEPTH = "continuationDepth";
 
     private static final Object SYNC_LOCK = new Object();
+    private static final String TAG = "QiNiaoSync";
     private volatile HttpURLConnection activeConnection;
 
     public MessageSyncWorker(Context context, WorkerParameters params) { super(context, params); }
@@ -61,6 +63,7 @@ public final class MessageSyncWorker extends Worker {
 
         MessageSyncCursor runStart = current;
         int remaining = 0;
+        boolean unreadRefreshAttempted = false;
         boolean pushTriggered = getInputData().getBoolean(KEY_PUSH_TRIGGERED, false);
         String targetMessageId = getInputData().getString(KEY_MESSAGE_ID);
         int continuationDepth = Math.max(0, getInputData().getInt(KEY_CONTINUATION_DEPTH, 0));
@@ -104,6 +107,13 @@ public final class MessageSyncWorker extends Worker {
                             payload, session.sessionId, payload.optString("id", ""));
                 }
             }
+            if (!unreadRefreshAttempted) {
+                unreadRefreshAttempted = true;
+                // Best-effort: a new server exposes the authoritative total at
+                // GET /api/unread. Old servers return 404/HTML, which is ignored
+                // and keeps the legacy Math.max behavior. Never fail the pull for this.
+                refreshUnreadBadge(context, session, notifications);
+            }
             synchronized (SyncSessionGuard.LOCK) {
                 if (isStopped() || AppVisibility.isForeground()
                         || !isCurrentSession(context, session)) return Result.success();
@@ -129,6 +139,67 @@ public final class MessageSyncWorker extends Worker {
             }
         }
         return Result.success();
+    }
+
+    /**
+     * Pulls the authoritative unread total for badge/notification counts. This is
+     * deliberately best-effort: the endpoint may not exist on an older server, the
+     * response may be an HTML fallback, or the network may fail — in every case we
+     * keep the existing count and never affect message pull / cursor progress.
+     */
+    private void refreshUnreadBadge(Context context, SessionTokenVault.Session session,
+                                    NotificationCenter notifications) {
+        if (isStopped() || AppVisibility.isForeground()
+                || !isCurrentSession(context, session)) return;
+        Integer total = fetchUnreadTotal(session.token);
+        if (total == null || isStopped() || AppVisibility.isForeground()
+                || !isCurrentSession(context, session)) return;
+        synchronized (SyncSessionGuard.LOCK) {
+            if (isStopped() || AppVisibility.isForeground()
+                    || !isCurrentSession(context, session)) return;
+            notifications.setUnread(MessageSyncPolicy.clampUnreadBadge(total));
+        }
+    }
+
+    private Integer fetchUnreadTotal(String token) {
+        HttpURLConnection connection = null;
+        try {
+            URL endpoint = new URL(new URL(Config.BASE_URL), "api/unread");
+            if (!"https".equalsIgnoreCase(endpoint.getProtocol())
+                    || !Config.HOST.equalsIgnoreCase(endpoint.getHost())) {
+                return null;
+            }
+            connection = (HttpURLConnection) endpoint.openConnection();
+            activeConnection = connection;
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(MessageSyncPolicy.HTTP_TIMEOUT_MS);
+            connection.setReadTimeout(MessageSyncPolicy.HTTP_TIMEOUT_MS);
+            connection.setUseCaches(false);
+            connection.setInstanceFollowRedirects(false);
+            connection.setRequestProperty("Accept", "application/json");
+            connection.setRequestProperty("Authorization", "Bearer " + token);
+            int status = connection.getResponseCode();
+            if (status < 200 || status >= 300) return null;
+            InputStream stream = connection.getInputStream();
+            String responseText = stream == null ? "" : readBounded(stream);
+            JSONObject response = new JSONObject(responseText);
+            Object rawUnread = response.opt("unread");
+            if (!(rawUnread instanceof JSONObject)) return null;
+            Object rawTotal = ((JSONObject) rawUnread).opt("total");
+            if (!(rawTotal instanceof Number)) return null;
+            double total = ((Number) rawTotal).doubleValue();
+            if (!Double.isFinite(total) || total < 0 || total != Math.rint(total)
+                    || total > Integer.MAX_VALUE) {
+                return null;
+            }
+            return (int) total;
+        } catch (Exception e) {
+            if (!isStopped()) Log.d(TAG, "unread badge refresh unavailable", e);
+            return null;
+        } finally {
+            if (activeConnection == connection) activeConnection = null;
+            if (connection != null) connection.disconnect();
+        }
     }
 
     private PullResult pullPage(String token, MessageSyncCursor cursor) throws Exception {

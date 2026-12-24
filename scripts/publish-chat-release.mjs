@@ -78,6 +78,7 @@ const windowsSetup = join(root, 'release/windows/dist', `qiniao-${VERSION}-setup
 const windowsPortable = join(root, 'release/windows/dist', `qiniao-${VERSION}-portable.exe`);
 const linuxTar = join(root, 'release/linux/dist', `qiniao-${VERSION}-linux-x64.tar.gz`);
 const linuxDeb = join(root, 'release/linux/dist', `qiniao-${VERSION}-linux-x64.deb`);
+const linuxChecksums = join(root, 'release/linux/dist', 'SHA256SUMS-linux.txt');
 const androidApk = join(root, 'release/android', `qiniao-${VERSION}.apk`);
 
 const targets = [
@@ -88,6 +89,8 @@ const targets = [
     body: [
       `栖鸟 Windows 聊天客户端 ${VERSION}。`,
       '',
+      '- 多端未读红点同步：任一端已读，其余端实时清零；标题、托盘与任务栏 overlay 显示同一服务端总数',
+      '- 旧版本地未读按设备一次性合并到账号；已读后不会被旧设备的高值重新点亮',
       '- 内嵌站点资源作为兜底；服务端最新资源经 SHA-256 校验后长期缓存，收到站点更新提示时自动拉取',
       '- 站点更新后可立即刷新或稍后处理；勾选「不再提醒」后后续自动刷新',
       '- 页面返回按应用层级回退；多入口页面记住打开来源',
@@ -105,6 +108,8 @@ const targets = [
     body: [
       `栖鸟 Linux x64 聊天客户端 ${VERSION}。`,
       '',
+      '- 多端未读红点同步：任一端已读，其余端实时清零；标题、托盘红点与 Launcher 数字角标（桌面环境支持时）使用同一服务端总数',
+      '- 旧版本地未读按设备一次性合并到账号；已读后不会被旧设备的高值重新点亮',
       '- 内嵌站点资源作为兜底；服务端最新资源经 SHA-256 校验后长期缓存，收到站点更新提示时自动拉取',
       '- 站点更新后可立即刷新或稍后处理；勾选「不再提醒」后后续自动刷新',
       '- 页面返回按应用层级回退；多入口页面记住打开来源',
@@ -113,8 +118,9 @@ const targets = [
       '- 提供 tar.gz 解压即用版与 Debian/Ubuntu deb 安装包',
       '',
       `tar.gz：\`qiniao-${VERSION}-linux-x64.tar.gz\`；deb：\`qiniao-${VERSION}-linux-x64.deb\`。`,
+      '校验清单：`SHA256SUMS-linux.txt`（tar.gz 与 deb 的 SHA-256）。',
     ].join('\n'),
-    files: [linuxTar, linuxDeb],
+    files: [linuxTar, linuxDeb, linuxChecksums],
   },
   {
     platform: 'android',
@@ -123,6 +129,9 @@ const targets = [
     body: [
       `栖鸟 Android 聊天客户端 ${VERSION}。`,
       '',
+      '- 多端未读红点同步：任一端已读，其余端实时清零；会话列表、标题与通知/启动器角标使用同一服务端总数',
+      '- 旧版本地未读按设备一次性合并到账号；已读后不会被旧设备的高值重新点亮',
+      '- 修复 source flavor 构建误引用 GeckoView 的问题；源端包保持系统 WebView-only',
       '- 内嵌站点资源作为兜底；服务端最新资源经 SHA-256 校验后长期缓存，收到站点更新提示时自动拉取',
       '- 站点更新后可立即刷新或稍后处理；勾选「不再提醒」后后续自动刷新',
       '- 页面返回按应用层级回退；多入口页面记住打开来源',
@@ -238,8 +247,12 @@ const merged = [
   ...previous.filter((item) => item && !publishedTags.has(item.tag)),
   ...manifest,
 ];
-writeFileSync(out, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
-console.log(`清单：${out}`);
+if (!dryRun) {
+  writeFileSync(out, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+  console.log(`清单：${out}`);
+} else {
+  console.log(`[dry-run] 不写入清单：${out}`);
+}
 for (const item of merged) {
   console.log(` - ${item.tag} / ${item.name} · ${item.size} B · ${item.sha256.slice(0, 12)}…`);
 }

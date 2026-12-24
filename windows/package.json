@@ -1,6 +1,6 @@
 {
   "name": "qiniao-desktop",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "private": true,
   "description": "栖鸟（Ephemeral）Windows 桌面客户端",
   "main": "src/main/index.js",
@@ -15,7 +15,9 @@
     "predist": "node ../../scripts/prepare-client-assets.mjs",
     "dist": "electron-builder --win portable --x64",
     "predist:nsis": "node ../../scripts/prepare-client-assets.mjs",
-    "dist:nsis": "electron-builder --win nsis --x64"
+    "dist:nsis": "electron-builder --win nsis --x64",
+    "icons": "node scripts/make-unread-icons.mjs",
+    "icons:check": "node scripts/make-unread-icons.mjs --check"
   },
   "devDependencies": {
     "electron": "45.6.1",

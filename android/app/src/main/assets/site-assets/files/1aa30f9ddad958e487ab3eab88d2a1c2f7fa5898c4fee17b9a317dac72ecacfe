@@ -1,0 +1,165 @@
+/**
+ * 极简可订阅状态容器。
+ *
+ * 没有引入框架（前端要求零构建），但 UI 需要"一处改、多处动"，
+ * 所以用一个 topic 订阅表代替响应式系统：
+ *   动作改 state → store.emit('peers') → 关心 peers 的组件各自增量更新。
+ * 订阅者自己决定是整体重绘（会话列表，几十条）还是就地更新（消息流、状态点）。
+ */
+
+/**
+ * 服务端未读状态的初始值（退出登录 / 进入应用时重置成这个形状）。
+ * store 与 actions 共用，避免两处字段名漂移。
+ */
+export function initialUnreadState() {
+  return {
+    supported: false,
+    active: false,
+    rev: -1,
+    conversations: {},
+    announcements: 0,
+    friendRequests: 0,
+    total: 0,
+    displayTotal: 0,
+    seeding: false,
+  };
+}
+
+export const store = {
+  /** @type {AppState} */
+  state: {
+    phase: 'boot', // boot | auth | app
+    session: null, // { token, user, expiresAt }
+    connection: 'idle', // idle | connecting | authenticating | online | reconnecting | blocked
+    connectionSince: 0,
+    peers: new Map(),
+    messages: new Map(), // peerId -> Message[]
+    presence: new Map(), // userId -> { state, customText, emoji, updatedAt }
+    ownPresence: { state: 'online', customText: '', emoji: '' },
+    activePeerId: null,
+    route: { name: 'chat', params: {} },
+    search: '',
+    /**
+     * 服务端未读（v91）状态。
+     *   supported      本次连接是否见过 ready.unread / unread 帧（服务端支持探测）
+     *   active         服务端模式是否已开启（旧未读 seed 完成或本地标记已完成）；
+     *                  只有 active 时才用快照覆盖本地 peer.unread 与标题/总角标
+     *   rev            已应用快照的 revision（小于它的快照忽略；相等幂等重放）
+     *   conversations  最新快照的会话未读 map（含乐观更新；未出现的会话视为 0）
+     *   announcements  快照里的平台公告未读数
+     *   friendRequests 快照里的待处理好友申请数
+     *   total          快照 total（会话 + 公告 + 好友申请），服务端算好的权威值
+     *   displayTotal   标题 / 导航总角标实际显示的数字：服务端模式 = total，
+     *                  本地模式 = 本地 peer 未读 + 公告未读（与旧标题口径一致）
+     *   seeding        旧未读 seed 请求进行中
+     */
+    unread: initialUnreadState(),
+    /**
+     * 离线补全（v87 按会话同步 / v88 批量增量）的状态。
+     * `pulling` 驱动会话页顶部的「正在同步离线消息…」指示条；后面的计时字段是 v87.3
+     * 加的观测窗口（一轮拉包 `lastFetchMs` 与本地合并 `lastMergeMs` 分别花了多久），
+     * v88 又加了「判定」这一段：`lastDeltaMs` 是批量增量请求的耗时，
+     * `lastDirectCount` / `lastBundleCount` 分别是「直接发」与「打包拉取」的会话数
+     * （见 actions.js#runConversationSync）。
+     */
+    sync: {
+      pulling: false,
+      pending: 0,
+      lastRoundMs: 0,
+      lastBundleCount: 0,
+      lastDirectCount: 0,
+      lastMergedCount: 0,
+      lastDeltaMs: 0,
+      lastFetchMs: 0,
+      lastMergeMs: 0,
+    },
+    drawerOpen: false,
+    theme: 'dark',
+    bootError: null,
+  },
+
+  _listeners: new Set(),
+
+  subscribe(fn) {
+    this._listeners.add(fn);
+    return () => this._listeners.delete(fn);
+  },
+
+  emit(topic, detail) {
+    for (const fn of this._listeners) {
+      try {
+        fn(topic, detail);
+      } catch (err) {
+        // 单个订阅者出错不影响其他组件
+        console.error('[store] subscriber failed', topic, err);
+      }
+    }
+  },
+};
+
+/** 合并写入若干字段并广播（不传 topic 时只改值不发通知） */
+export function patchState(patch, topic) {
+  Object.assign(store.state, patch);
+  if (topic) store.emit(topic);
+}
+
+/** 当前激活的会话对象 */
+export function activePeer() {
+  const id = store.state.activePeerId;
+  return id ? store.state.peers.get(id) ?? null : null;
+}
+
+/**
+ * 会话数组（已排序，直接给列表用）。
+ *
+ * `peer.hidden === true` 是「删除会话」留下的本地墓碑：peer 行必须保留，
+ * 好友列表同步才不会把它重新建出来；只有会话列表、未读计数这些“用户可见入口”
+ * 需要把它过滤掉。直接按 id 打开会话（好友面板 / 深链）时由 enterPeer 清掉
+ * hidden，让会话重新出现。
+ */
+export function peerList() {
+  return [...store.state.peers.values()]
+    .filter((peer) => peer.hidden !== true)
+    .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return (b.lastAt ?? 0) - (a.lastAt ?? 0);
+    });
+}
+
+export function unreadTotal() {
+  let total = 0;
+  for (const peer of store.state.peers.values()) {
+    if (peer.hidden === true) continue;
+    total += peer.unread ?? 0;
+  }
+  return total;
+}
+
+/** 某个会话的消息数组（引用，调用方不要原地改） */
+export function messagesOf(peerId) {
+  return store.state.messages.get(peerId) ?? [];
+}
+
+export function messagesMapFor(peerId) {
+  const arr = store.state.messages.get(peerId);
+  if (arr) return arr;
+  const fresh = [];
+  store.state.messages.set(peerId, fresh);
+  return fresh;
+}
+
+export function connectionLabel(state) {
+  switch (state) {
+    case 'connecting':
+    case 'authenticating':
+      return '正在连接…';
+    case 'online':
+      return '已连接';
+    case 'reconnecting':
+      return '连接中断，正在重试…';
+    case 'blocked':
+      return '连接被拒绝';
+    default:
+      return '未连接';
+  }
+}

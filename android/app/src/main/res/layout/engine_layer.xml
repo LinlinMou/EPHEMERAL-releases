@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  源端 flavor 只使用系统 WebView；这个占位节点让 MainActivity 可以统一
+  findViewById(R.id.geckoview) 并交给 flavor 自己的 EmbeddedEngine 处理。
+  embedded / embeddedBundled 会用 src/gecko/res 里的同名布局覆盖成 GeckoView。
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/geckoview"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:visibility="gone" />

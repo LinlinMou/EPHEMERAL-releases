@@ -8,7 +8,7 @@
  */
 const APP_ID = 'com.qiniao.ephemeral.desktop';
 const APP_NAME = '栖鸟';
-const APP_VERSION = '1.0.10';
+const APP_VERSION = '1.0.11';
 const PARTITION = 'persist:qiniao';
 const PREFS_FILE = 'qiniao-desktop.json';
 const NOTIFICATION_GROUP = 'qiniao.messages';

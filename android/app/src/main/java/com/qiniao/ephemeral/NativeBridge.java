@@ -133,13 +133,13 @@ public class NativeBridge {
         activity.runOnUiThread(() -> activity.getNotifications().cancelMessage(tag));
     }
 
-    /** 全部已读 / 回到前台：清空消息通知。 */
+    /** 回到前台 / 点按通知：清空消息通知，但保留未读总数（切后台后重建角标载体）。 */
     @JavascriptInterface
     public void cancelAllMessages() {
         activity.runOnUiThread(() -> activity.getNotifications().cancelAllMessages());
     }
 
-    /** 标题角标未读数，用于通知的聚合数字。 */
+    /** 标题角标未读总数：刷新活跃通知 / 聚合通知，并维护启动器角标载体。 */
     @JavascriptInterface
     public void setUnread(int count) {
         activity.runOnUiThread(() -> activity.getNotifications().setUnread(count));

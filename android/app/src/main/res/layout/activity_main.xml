@@ -16,12 +16,10 @@
         android:layout_height="match_parent"
         android:background="@color/brand_bg" />
 
-    <org.mozilla.geckoview.GeckoView
-        android:id="@+id/geckoview"
+    <include
+        layout="@layout/engine_layer"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:visibility="gone"
-        android:background="@color/brand_bg" />
+        android:layout_height="match_parent" />
 
     <ProgressBar
         android:id="@+id/progress"

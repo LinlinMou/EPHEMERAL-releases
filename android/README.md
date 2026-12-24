@@ -6,16 +6,18 @@
 
 | 产物 | 说明 |
 | --- | --- |
-| `app/build/outputs/apk/release/app-release.apk` | release 包（已用 `keystore/qiniao-release.jks` 签名） |
-| `qiniao-1.0.7.apk` | 同一份 APK 的方便取用副本（工程根目录） |
+| `app/build/outputs/apk/source/release/app-source-release.apk` | 源端 release 包（系统 WebView，已用 `keystore/qiniao-release.jks` 签名） |
+| `app/build/outputs/apk/embedded/release/app-embedded-release.apk` | 独立内嵌 release 包（`embedded` flavor，独立 applicationId，含 GeckoView；当前运行时未完成，仅内部产物） |
+| `qiniao-1.0.11.apk` | 源端 1.0.11 包在工程根目录的方便取用副本 |
+| `qiniao-embedded-1.0.1.apk` | 独立内嵌 1.0.1 包（**仅内部产物**；GeckoView 运行时未完成，暂不对外发布） |
 | `app/src/main/assets/inject/qiniao-bridge.js` | 注入页面的桥接脚本（通知 / 未读 / 主题色 / blob 下载 / 站点刷新 / 更新检查） |
 | `app/src/main/assets/cf-nodes.txt` | Cloudflare 边缘候选节点表（IPv4 + IPv6，测速选优用） |
 | `tools/bridge-test.mjs` | 桥接脚本的 Node 沙箱测试（`node tools/bridge-test.mjs`） |
-| `tools/jvm-harness` | 测速 + 代理、更新版本逻辑和同步游标策略的 JVM 验收（`javac` 后运行 `TunerHarness` / `UpdateHarness` / `MessageSyncHarness`） |
+| `tools/jvm-harness` | 测速 + 代理、更新版本逻辑、同步游标策略与通知未读状态的 JVM 验收（`javac` 后运行 `TunerHarness` / `UpdateHarness` / `MessageSyncHarness` / `MessageNotificationStateHarness`） |
 
 - 包名：`com.qiniao.ephemeral`
-- 默认源端版本：`1.0.10`（versionCode 11）
-- 独立内嵌分发 flavor：`embedded`，版本 `1.0.0`（versionCode 100），应用 ID `com.qiniao.ephemeral.embedded`；与源端包可并装，更新配置及下载链接独立维护
+- 默认源端版本：`1.0.11`（versionCode 12）
+- 独立内嵌分发 flavor：`embedded` / `embeddedBundled`，版本 `1.0.1`（versionCode 101），应用 ID `com.qiniao.ephemeral.embedded`；与源端包可并装，更新配置及下载链接独立维护。当前内嵌运行时未完成，1.0.1 仅内部构建，不对外发布
 - minSdk 24（Android 7.0）/ targetSdk 34（Android 14）
 - 应用名：栖鸟；图标完整取自站点 `public/favicon.svg`（叶片图形 + 深色瓦片），含自适应图标、主题图标、通知小图标与启动页
 
@@ -37,12 +39,30 @@ WebView 不支持 Web Notification，站点也没有使用 Notification API—�
 | 下行帧 `{op:"message", ...}`（`envelope.body` 已是明文） | 解析后交给原生发系统通知：私聊标题为对方昵称、群聊为群名 + 「发送者: 内容」 |
 | 自己在其它设备的消息副本（`self_copy:true`） | 不通知 |
 | 应用在前台且页面可见 | 不通知（站点保留自己的未读提示） |
-| `document.title` 的 `(N)` | 同步到通知的聚合数字（`setNumber`） |
+| `document.title` 的 `(N)` / `(99+)` | 解析成未读总数后调用 `setUnread`；刷新所有活跃会话通知与聚合通知的 `number` / `subText` / 文案，即使没有新消息也会更新（标题总数已包含会话 + 公告 + 好友申请） |
 | 多会话同时有新消息 | 参会话通知 + 一条聚合通知（`InboxStyle`） |
 | 点按通知 | 收起该通知并软跳转到 `/chat/<id>` 或 `/chat/group/<id>`（`pushState` + `popstate`，不整页刷新） |
-| 回到应用 | 清空消息通知 |
+| 回到应用 | 清空会话通知并保留未读总数；切到后台时没有会话通知就用静默角标载体恢复启动器角标（前台不显示载体） |
+| 未读归零（标题无括号 / `setUnread(0)`） | 清空会话通知、聚合通知与角标载体，启动器角标随通知消失 |
 
 桥接脚本分两段安装：WebSocket 钩子/事件总线在 document-start 立即安装；未读数、主题色、blob 下载监听等依赖 DOM 的能力在 DOM 就绪后补装（`__QN_BRIDGE__.resumeDom()` 可幂等重试）。
+
+#### 未读总数与系统角标（v91）
+
+- 数据源仍是 `document.title`：Web 端把它改成服务端总未读（会话 + 平台公告 + 好友申请）后，注入脚本只在标题变化、回到前台和 DOM 就绪时调用 `setUnread`；原生不为未读新增服务端接口。
+- `setUnread(total)` 是权威总数：
+  - 用 `total` 重写所有仍活跃的会话通知与聚合通知的 `number`、`subText`（`total > 1` 时）和聚合文案，不依赖下一条新消息才更新；
+  - 刷新前先按系统当前活跃通知收敛，已划掉 / 点掉的通知不会被 `setUnread` 复活；
+  - `total == 0` 时清空所有消息通知和角标载体；
+  - 标题只到 `(99+)` 时原生按 `99` 处理；后台 Worker 如果取到精确总数也按同一口径夹到 `99`。
+- 前台 / 后台与角标：
+  - 前台保持「不打扰」：不弹消息通知；`onResume` 清空会话通知与角标载体，但保留原生未读总数；注入脚本在回到前台时会强制重报一次标题未读，避免后台 Worker 更新或清通知后原生总数与标题失配。
+  - 因此前台期间启动器角标为 0（此时 launcher 不可见），前台以标题 / 应用内总角标为准；切到后台后由载体立即恢复。若产品要求前台也持续显示角标，需要常驻载体通知，会带来通知栏条目，需另行确认。
+  - `onStop` 切后台时，如果没有会话通知，就发一条**低重要性、静默**的「未读角标」载体通知（`unread_badge` 渠道），把当前总数带到通知数字与启动器角标；有会话通知时由会话通知 / 聚合通知承载，不重复发载体。
+  - 通知点击 / 回到应用仍清空会话通知；剩余未读会在下一次切后台时由载体恢复，或在标题变化时清理。
+  - 进程被回收后，Android 保留的旧进程通知无法重建正文与计数；回到前台按原行为清空，之后的新通知和角标载体按当前状态工作。
+- 平台限制：Android 没有统一的「直接设置启动器数字」API，桌面数字 / 圆点取决于 launcher 是否支持以及用户是否允许该渠道角标；以通知的 `number` / 角标为准。消息通知与静默角标载体都使用 `setShowBadge(true)` 的渠道；用户关闭渠道通知或角标时，系统不会再显示对应提醒。
+- 数据源边界：原生只从 `document.title` 读取未读总数；没有 `(N)` 前缀的站内页面（如文档页）会被按 0 同步，回到聊天页后标题恢复总数。这与 v91 以标题为统一数据源的约定一致；后台 Worker 的 `/api/unread` 只用于后台计数对齐，不改变前台标题来源。
 
 #### 前后台与 WebSocket
 
@@ -54,6 +74,7 @@ WebView 不支持 Web Notification，站点也没有使用 Notification API—�
 
 - data-only 推送必须且只能包含三个字段：`messageId`、`sessionId`、`syncCursor`。`sessionId` 是登录账号的用户 ID（`user.id` / `user_id` / `uid`），不是会话/聊天 ID；推送仅作唤醒提示，不带消息正文。
 - 原生收到匹配当前账号的推送后，使用加密保存的 JWT 请求 `POST /api/messages/pull`。每次 Worker 最多读取 3 页、每页最多 50 条；必要时有限续跑并重试。原生只用拉取结果显示去重后的系统通知并推进账号作用域游标。
+- 每轮首个成功拉取页之后，Worker 会用同一账号 JWT 尝试一次 `GET /api/unread`（每轮最多一次），把返回的 `unread.total` 夹到 `99` 后调用 `setUnread`，让后台通知数字 / 角标载体对齐服务端未读。老服务端没有该接口、返回非 JSON 或网络失败时静默忽略，pull、游标与重试都不受影响；FCM 只负责唤醒 Worker，不携带未读总数。
 - 原生 pull 不向服务端 ACK 消息，也不把拉取的消息写入页面 IndexedDB。聊天记录与 ACK 仍由前台站点消息流程负责；系统通知不等于消息已同步进本地聊天记录。
 - 拒绝 Android 通知权限只会隐藏系统通知，不代表后台拉取已停止，也不影响前台页面收发消息。
 
@@ -148,16 +169,22 @@ Manifest 因此新增 `REQUEST_INSTALL_PACKAGES`；下载目录是应用私有�
 
 ## 独立内嵌内核版（旧设备兼容）
 
-常规 APK 使用 Android 系统 WebView；部分旧设备的系统 WebView 版本/实现较旧，可能无法完整加载现代站点资源。`embedded` / `embeddedBundled` 是独立分发 flavor（版本 1.0.0、独立 application ID），可作为内嵌内核版的打包目标；但 AndroidX WebKit 仅是系统 WebView 的兼容 API，并不包含 Chromium 二进制。本仓库当前未集成可离线分发的 Chromium 内核制品，因此**仅构建 flavor 不能解决旧设备 WebView 兼容性**。发布前必须由维护者集成并验证实际可分发的内核运行时/容器，再出 APK；不要把未经集成的 flavor 标称为已内嵌 Chromium。集成后应复用本工程完整原生功能，包括 CF 节点测速优选、LocalProxy/ProxyController 隧道加速、通知、下载和自动更新；并在目标 Android 版本实机验证。下载配置需将该包作为独立的 Android 链接维护，不能覆盖源端链接。
+常规 APK 使用 Android 系统 WebView；部分旧设备的系统 WebView 版本/实现较旧，可能无法完整加载现代站点资源。`embedded` / `embeddedBundled` 是独立分发 flavor（版本 1.0.1、独立 application ID），构建配置已引入 GeckoView 139 依赖，但当前只初始化 session，尚未接通站点 URL 加载、JS 注入和通知桥（见下方说明）。在补齐并做实机验证前，**不能把按当前源码构建的 embedded 包作为可用的内嵌版发布**，也不要把未验证的 flavor 标称为已内嵌 Chromium；AndroidX WebKit 仅是系统 WebView 的兼容 API，不包含 Chromium 二进制。集成后应复用本工程完整原生功能，包括 CF 节点测速优选、LocalProxy/ProxyController 隧道加速、通知、下载和自动更新；并在目标 Android 版本实机验证。下载配置需将该包作为独立的 Android 链接维护，不能覆盖源端链接。
+
+源端 flavor 只使用系统 WebView，不依赖也不打包 GeckoView：GeckoView 初始化与 `engine_layer.xml` 位于 `app/src/gecko/{java,res}`，只由 `embedded` / `embeddedBundled` 的 `sourceSets` 引入；`source` flavor 使用 `app/src/source/java/.../EmbeddedEngine.java` 的空实现与 `src/main/res/layout/engine_layer.xml` 占位布局。此前 `MainActivity` 无条件引用 GeckoView 导致源端无法编译的问题已由此修正。
+
+> 注意：当前 `embedded` / `embeddedBundled` 源码里的 GeckoView 只初始化了 session，尚未把站点 URL 交给 `GeckoSession` 加载（页面导航、JS 注入、通知桥仍接在 WebView 上）。在补齐这部分并做实机验证前，不要把按当前源码构建的 embedded 包当作可用的内嵌版发布。源端包不受影响。
 
 构建命令：
 
 ```powershell
-# 独立端打包目标：版本 1.0.0
+# 源端（系统 WebView；不包含 GeckoView）
+& 'C:\Android\tools\gradle-8.9\bin\gradle.bat' -p L:\QiNiao\release\android assembleSourceRelease --console=plain
+# 独立端打包目标：版本 1.0.1（当前仅内部产物，运行时未完成）
 & 'C:\Android\tools\gradle-8.9\bin\gradle.bat' -p L:\QiNiao\release\android assembleEmbeddedRelease --console=plain
 # 标记为内核随包的候选目标（实际集成内核运行时后才可对外称内嵌版）
 & 'C:\Android\tools\gradle-8.9\bin\gradle.bat' -p L:\QiNiao\release\android assembleEmbeddedBundledRelease --console=plain
-# 源端仍走原有 assembleRelease，不受 flavor 影响
+# 注意：assembleRelease 会构建全部 release flavor（含两个 embedded flavor），不是只构建源端。
 ```
 
 本机环境：JDK 21、Android SDK（platform 34 / build-tools 34.0.0）、Gradle 8.9。
@@ -173,19 +200,26 @@ $env:JAVA_HOME = 'C:\Program Files\Zulu\zulu-21'
 
 - SDK 路径在 `local.properties`（`sdk.dir=C:\Android\sdk`）
 - 依赖：`androidx.core:core:1.13.0`、`androidx.webkit:webkit:1.9.0`（document-start 注入 + ProxyController 代理覆盖）
-- 构建前运行仓库根目录的 `scripts/prepare-client-assets.mjs`，生成内嵌站点资源和页面返回导航注入器；桥接脚本改动随后随 APK 打包
+- 构建前运行仓库根目录的 `scripts/prepare-client-assets.mjs`，生成内嵌站点资源和页面返回导航注入器（`qiniao-client-navigation.js`）；`qiniao-bridge.js` 是手工维护的注入脚本，不由该脚本生成 / 覆盖，改动直接随 APK 打包。
+- v91 未读总数来自 Web 的 `document.title`：打包源端 / 内嵌 APK 前必须先用最终 Web 代码重新生成 `site-assets`，否则内嵌页面标题仍可能是旧的本地未读（不含公告 / 好友申请总数）。只改原生代码不会自动更新内嵌站点资源。
 
 ### 签名
 
 - 密钥库：`keystore/qiniao-release.jks`，别名 `qiniao`，口令见 `keystore.properties`（两者都不入库；换机器请重新生成并同步修改）
 - 自签名 APK，安装时若系统提示「未知来源」，按提示允许即可
-- 校验：`apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk`
+- 校验：`apksigner verify --print-certs app/build/outputs/apk/source/release/app-source-release.apk`
 
 ### 调试
 
 - debug 包（`assembleDebug`，包名带 `.debug` 后缀）开启 WebView 远程调试：Chrome 打开 `chrome://inspect` 即可看到页面
 - 页面内设置 `window.QN_DEBUG = true` 后，桥接日志会打印到 logcat（`QiNiaoBridge`）与页面控制台
-- 桥接逻辑自测：`node release/android/tools/bridge-test.mjs`（沙箱模拟 DOM/WebSocket，覆盖通知、去重、后台宽限计时与恢复、未读数、主题色、深链、blob 下载、站点更新和客户端更新）
+- 桥接逻辑自测：`node release/android/tools/bridge-test.mjs`（沙箱模拟 DOM/WebSocket，覆盖通知、去重、后台宽限计时与恢复、未读数、主题色、深链、blob 下载、站点更新和客户端更新；当前 262/262 通过）
+- 未读通知状态（纯 JVM，不依赖 Android）：
+  ```powershell
+  javac -encoding UTF-8 -d out app/src/main/java/com/qiniao/ephemeral/MessageNotificationState.java app/src/test/java/com/qiniao/ephemeral/MessageNotificationStateHarness.java
+  java -cp out com.qiniao.ephemeral.MessageNotificationStateHarness
+  ```
+  覆盖总数为权威值、活跃通知 / 聚合通知 / 角标载体状态、划掉后收敛、回前台保留总数与登出清零（当前 48/48 通过）；`MessageSyncPolicyHarness` / `MessageSyncHarness` 同时验证后台角标总数按标题 `99+` 口径夹到 99。
 - 真实 Chromium 冒烟：`node release/android/tools/e2e-smoke.mjs --port 9333`（先用 Edge/Chrome 以 `--headless=new --remote-debugging-port=9333` 启动并打开 `about:blank`；可加 `--url http://127.0.0.1:3100/` 对本地站点跑）。它用 CDP 的 `Page.addScriptToEvaluateOnNewDocument` 模拟 document-start 注入，验证注入不受 CSP 影响、WS 钩子、未读角标、theme-color、blob 下载分块、站点更新被接管（preventDefault + 只报一次）、4 秒后的客户端更新检查（当前 22/22 通过）
 - 更新版本逻辑（纯 JVM，不依赖 Android）：
   ```powershell
@@ -193,7 +227,7 @@ $env:JAVA_HOME = 'C:\Program Files\Zulu\zulu-21'
   java -cp out com.qiniao.ephemeral.UpdateHarness
   ```
   覆盖版本规范化/比较（`1.0.10 > 1.0.9`、`1.0 == 1.0.0`）、下载地址白名单（拒绝 `javascript:` / `file:`）、安装包文件名与字节格式化（当前 38/38 通过）
-- 桥接脚本版本：`window.__QN_BRIDGE__.version`（当前 `1.3.0`），`features` 会列出已安装的能力（含 `siteUpdate` / `clientUpdate`），排查时可先看它
+- 桥接脚本版本：`window.__QN_BRIDGE__.version`（当前 `1.3.2`），`features` 会列出已安装的能力（含 `siteUpdate` / `clientUpdate`），排查时可先看它
 - 加速状态：页面里 `window.QiNiaoNative.getInfo().accel` 可拿到
   `{mode, ip, port, net, cacheAgeMs, lastMs, probed, reachable, timedOut, pick, tunnelHits, fallbacks}`；
   `mode` 为 `proxy`（覆盖生效）/`pending`（还没装上）/`system`（WebView 不支持，已回退系统解析）/`off`
@@ -210,6 +244,8 @@ $env:JAVA_HOME = 'C:\Program Files\Zulu\zulu-21'
 - 当前缺少 Firebase 应用配置、令牌注册 API 和服务端发送器，因此不能声称 FCM 端到端可用；客户端现有 token 获取/缓存代码不会将设备令牌注册到服务端
 - 无可用 FCM 唤醒时，仅由 WorkManager 网络约束周期任务兜底，最小间隔 15 分钟且为非精确调度；Android、Doze 和厂商省电策略都可能延后执行，系统强行停止后需用户重新打开应用
 - 用户登出或切换账号时会清除原生凭据并取消待执行同步；Worker 在网络请求、通知和游标提交前复核当前账号及令牌
+- 启动器数字角标取决于 launcher 是否支持；前台不显示静默角标载体（回到应用时按原行为清空会话通知），切后台后由载体恢复当前未读总数。进程被系统回收后，旧进程留下的通知无法重建正文与数字，回到前台会清除，之后的新通知和载体按当前状态工作
+- 后台 Worker 的未读计数在服务端支持 `GET /api/unread` 时对齐；旧服务端、接口返回非 JSON 或网络失败时静默退回标题 / 原有计数逻辑，不保证后台实时精确。当前 FCM 仅负责唤醒 Worker，不能端到端使用
 - 通知权限被拒绝时同步与游标仍可推进，只是不显示系统通知；应用设置页可由用户主动打开电池优化指引，厂商后台管理需按设备系统设置处理
 - 文件选择走系统文件选择器，未额外接「直接拍照」入口（相册/文件仍可选；页面内 `getUserMedia` 拍照可用）
 - 备份/历史导出通过 blob 分块落盘，超大文件（>200MB）会被拒绝
@@ -233,9 +269,9 @@ $env:JAVA_HOME = 'C:\Program Files\Zulu\zulu-21'
 ## 验收
 
 - 静态验收与设备 QA 清单见 [docs/qa-checklist.md](docs/qa-checklist.md)（含风险清单与逐项复跑命令）
-- 当前冻结包：`qiniao-1.0.4.apk`，1750051 B，SHA-256 `66CF08B9852B370DF0000C690C556C2D66F6D954F99003433F3359849A986A70`（1.0.4 新增站点刷新询问 + 客户端自动更新 + 测速读条实时最低延迟）
-- 测试：桥接单测 236/236；真实 Chromium 冒烟 22/22；更新版本逻辑 JVM 验收 38/38；测速+代理 JVM 验收（含测速进度回调断言；节点选择一项依赖本机到 Cloudflare 边缘的可达性，网络受限时会失败，属环境问题）
-- 没有连接真机（`adb devices` 为空），安装/运行行为仍需按 QA 清单（A1~A14、U1~U12）在设备上验证
+- 本轮构建产物（2026-12-25）：`qiniao-1.0.11.apk`（4,448,827 B，SHA-256 `dd7f1ebe570cb04ebb8e15e60e30592c34319ecdd69f2008d142a1b0a5aba15f`，versionCode 12，源端已签名）；`qiniao-embedded-1.0.1.apk`（169,707,009 B，SHA-256 `453fc545ee0e250bdc376f160b20f07192c12572fd435ee70fc35f4f79596dd1`，versionCode 101，**仅内部产物**；GeckoView 运行时未完成，不对外发布）
+- 测试：桥接单测 262/262；真实 Chromium 冒烟 22/22；更新版本逻辑 JVM 验收 38/38；测速+代理 JVM 验收（含测速进度回调断言；节点选择一项依赖本机到 Cloudflare 边缘的可达性，网络受限时会失败，属环境问题）；未读通知状态 JVM 验收 48/48；`MessageSyncHarness` 552/552（含角标总数 99 上限）
+- 没有连接真机（`adb devices` 为空），安装/运行行为仍需按 QA 清单（BG-01~BG-15、UN-01~UN-11）在设备上验证
 
 ## 目录结构
 
@@ -249,7 +285,8 @@ release/android/
 │  │  ├─ MainActivity.java               # WebView 壳与生命周期
 │  │  ├─ NativeBridge.java               # JS 接口 + blob 落盘 + 站点/客户端更新回调
 │  │  ├─ UpdateVersion.java              # 更新版本比较 / URL 白名单 / 文件名（纯逻辑，JVM 可测）
-│  │  ├─ NotificationCenter.java         # 通知渠道与聚合
+│  │  ├─ NotificationCenter.java         # 通知渠道、会话 / 聚合通知与静默角标载体
+│  │  ├─ MessageNotificationState.java   # 通知未读总数 / 活跃会话状态（纯逻辑，JVM 可测）
 │  │  ├─ QiNiaoMessagingService.java      # FCM data-only 唤醒接收器
 │  │  ├─ MessageSyncWorker.java           # 有界、鉴权、游标增量同步
 │  │  ├─ SyncCoordinator.java             # 推送串行队列与 15 分钟周期兜底
@@ -277,9 +314,11 @@ release/android/
 │  │  ├─ AccelConfig.java                # 加速参数
 │  │  └─ Config.java
 │  └─ res/                               # 图标、启动页、布局、文案
+├─ app/src/gecko/{java,res}/              # 仅 embedded / embeddedBundled 使用的 GeckoView 初始化与布局
+├─ app/src/source/java/                   # source flavor 的 EmbeddedEngine 空实现（系统 WebView-only）
 ├─ tools/bridge-test.mjs
 ├─ tools/e2e-smoke.mjs
-├─ tools/jvm-harness/                    # 测速+代理、更新版本逻辑的 JVM 验收
+├─ tools/jvm-harness/                    # 测速+代理、更新版本逻辑、同步与未读状态的 JVM 验收
 ├─ keystore/  keystore.properties
 └─ build.gradle  settings.gradle  gradle.properties  local.properties
 ```

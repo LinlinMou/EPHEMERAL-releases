@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  仅 embedded / embeddedBundled flavor 通过 src/gecko/res 覆盖此布局；
+  源端 flavor 使用 src/main/res/layout/engine_layer.xml 的无 GeckoView 占位节点。
+-->
+<org.mozilla.geckoview.GeckoView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/geckoview"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:visibility="gone"
+    android:background="@color/brand_bg" />

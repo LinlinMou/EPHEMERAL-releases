@@ -1,0 +1,425 @@
+/**
+ * WebSocket 客户端（对照后端 src/ws/protocol.ts）。
+ *
+ * 浏览器无法给 WS 握手加 Authorization 头，所以走服务端设计好的「连接后 5 秒内发 auth 帧」：
+ *   open → {op:"auth", token} → ready → 才认为在线。
+ * 服务端 5s 内收不到 auth 会以 4401 关闭；鉴权失败同样 4401，这类错误不做无限重试。
+ *
+ * 可靠性要点（和后端语义强相关）：
+ *   - 服务端 ACK 只记确认时间（v16 起密文保留 7 天，换设备可补收）→ 仍必须在本地落库成功后再 ACK；
+ *   - ready 帧带 chat_version（云端待收记录版本号）：与本机保存的不一致才需要同步；
+ *   - v87 起补收改为「客户端按会话列表向服务端拉总包」（HTTP
+ *     `GET /api/messages/sync?kind=dm|group&id=…`，一个会话一个包），由
+ *     actions.js#startConversationSync 逐条交给 handleIncoming 比较合并；
+ *     WS 这里只负责实时投递 / ACK / 心跳（服务端仍兼容老客户端的 `message.pull`）；
+ *   - 心跳 20s 一次；连续 9s 没有 pong 直接重连，避免"假在线"导致状态显示失真。
+ */
+
+import { TIMING, wsUrl } from './config.js';
+
+const WS_OPEN = 1;
+const CLOSE_AUTH_FAILED = 4401;
+
+export class ChatSocket {
+  #handlers;
+  #ws = null;
+  #stopped = true;
+  #authed = false;
+  #attempt = 0;
+  #authTimer = 0;
+  #heartbeatTimer = 0;
+  #pongTimer = 0;
+  #reconnectTimer = 0;
+  #ackQueue = new Set();
+  #ackTimer = 0;
+  #lastPongAt = 0;
+  #onlineHandler = null;
+  #offlineHandler = null;
+  #visibilityHandler = null;
+  #backgroundPaused = false;
+  #hostUnsubscribers = [];
+  #lateExpiryHandler = null;
+  #lateForegroundHandler = null;
+
+  /**
+   * @param {{
+   *   getToken: () => string | null,
+   *   onState: (state: string, detail?: object) => void,
+   *   onReady: (frame: object) => void,
+   *   onFrame: (frame: object) => void,
+   *   onAuthFatal: (code?: number) => void,
+   * }} handlers
+   */
+  constructor(handlers) {
+    this.#handlers = handlers;
+    const host = window.QiNiaoHost;
+    try {
+      if (typeof host?.isBackgroundSocketExpired === 'function') {
+        this.#backgroundPaused = host.isBackgroundSocketExpired();
+      }
+      if (typeof host?.on === 'function') {
+        this.#hostUnsubscribers.push(
+          host.on('backgroundSocketExpired', () => this.#pauseForBackground()),
+          host.on('foreground', (isForeground) => {
+            if (isForeground !== false) this.#resumeFromBackground();
+          }),
+        );
+      }
+    } catch {
+      // The Android bridge is optional outside the WebView client.
+    }
+    this.#lateExpiryHandler = () => this.#pauseForBackground();
+    this.#lateForegroundHandler = (event) => {
+      if (event?.detail !== false) this.#resumeFromBackground();
+    };
+    window.addEventListener('qiniao:host-background-socket-expired', this.#lateExpiryHandler);
+    window.addEventListener('qiniao:host-foreground', this.#lateForegroundHandler);
+    this.#bindNetworkEvents();
+  }
+
+  get online() {
+    return this.#authed && this.#ws?.readyState === WS_OPEN;
+  }
+
+  get state() {
+    if (this.#stopped) return 'idle';
+    if (this.online) return 'online';
+    return this.#ws && this.#ws.readyState === 0 ? 'connecting' : 'reconnecting';
+  }
+
+  #setState(state, detail) {
+    this.#handlers.onState?.(state, detail);
+  }
+
+  #bindNetworkEvents() {
+    this.#onlineHandler = () => {
+      if (this.#stopped) return;
+      // 系统恢复网络：立刻重试，不必等退避计时器
+      this.#attempt = 0;
+      /**
+       * 部分浏览器 / 网络切换（以及 DevTools 离线模拟）不会关掉已经建立的 WebSocket，
+       * 之前只把状态标成 offline。连接其实还在时，网络恢复要把状态恢复成 online 并探活一次；
+       * 否则页面会一直显示「离线」，直到下一次真正断线。
+       */
+      if (this.online) {
+        this.#setState('online', { at: Date.now() });
+        this.send({ op: 'ping' });
+        return;
+      }
+      this.connect();
+    };
+    this.#offlineHandler = () => {
+      if (this.#stopped) return;
+      this.#setState('offline');
+    };
+    this.#visibilityHandler = () => {
+      if (document.visibilityState !== 'visible' || this.#stopped) return;
+      // 后台标签页的定时器会被节流，回到前台时立刻探活一次
+      if (this.online) {
+        this.send({ op: 'ping' });
+      } else if (!this.#reconnectTimer) {
+        this.connect();
+      }
+    };
+    window.addEventListener('online', this.#onlineHandler);
+    window.addEventListener('offline', this.#offlineHandler);
+    document.addEventListener('visibilitychange', this.#visibilityHandler);
+  }
+
+  connect() {
+    if (this.#backgroundPaused) return;
+    this.#stopped = false;
+    window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = 0;
+
+    if (this.#ws && (this.#ws.readyState === WS_OPEN || this.#ws.readyState === 0)) {
+      // 已有连接：只补一次 auth（服务端对重复 auth 是幂等的）
+      if (this.#ws.readyState === WS_OPEN && !this.#authed) this.#sendAuth();
+      return;
+    }
+
+    const token = this.#handlers.getToken?.();
+    if (!token) {
+      this.#setState('blocked', { reason: 'no-token' });
+      return;
+    }
+
+    this.#setState('connecting');
+
+    let socket;
+    try {
+      socket = new WebSocket(wsUrl());
+    } catch (err) {
+      this.#scheduleReconnect();
+      return;
+    }
+    this.#ws = socket;
+
+    socket.addEventListener('open', () => {
+      if (this.#ws !== socket) return;
+      this.#sendAuth();
+    });
+
+    socket.addEventListener('message', (event) => {
+      if (this.#ws !== socket) return;
+      this.#onMessage(event.data);
+    });
+
+    socket.addEventListener('error', () => {
+      // 错误细节没有安全可用的信息，交给 close 统一处理
+    });
+
+    socket.addEventListener('close', (event) => {
+      if (this.#ws !== socket) return;
+      this.#ws = null;
+      this.#authed = false;
+      this.#clearTimers();
+
+      if (this.#stopped) {
+        this.#setState('idle');
+        return;
+      }
+      if (event.code === CLOSE_AUTH_FAILED) {
+        this.#setState('blocked', { code: event.code });
+        this.#handlers.onAuthFatal?.(event.code);
+        return;
+      }
+      this.#scheduleReconnect();
+    });
+  }
+
+  #pauseForBackground() {
+    if (this.#backgroundPaused) return;
+    this.#backgroundPaused = true;
+    this.#stopped = true;
+    window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = 0;
+    this.#clearTimers();
+    const socket = this.#ws;
+    this.#ws = null;
+    this.#authed = false;
+    if (socket) {
+      try {
+        socket.close(1000, 'background idle');
+      } catch {
+        /* ignore */
+      }
+    }
+    this.#setState('idle');
+  }
+
+  #resumeFromBackground() {
+    if (!this.#backgroundPaused) return;
+    this.#backgroundPaused = false;
+    this.#stopped = false;
+    this.#attempt = 0;
+    this.connect();
+  }
+
+  #sendAuth() {
+    const token = this.#handlers.getToken?.();
+    if (!token) return;
+    this.#raw({ op: 'auth', token });
+    this.#setState('authenticating');
+
+    window.clearTimeout(this.#authTimer);
+    this.#authTimer = window.setTimeout(() => {
+      if (this.#authed) return;
+      // 超时等价于「握手不上」，断开走退避（token 失效会由服务端 4401 区分）
+      try {
+        this.#ws?.close(4000, 'auth timeout');
+      } catch {
+        /* ignore */
+      }
+      this.#scheduleReconnect();
+    }, TIMING.authTimeout);
+  }
+
+  #onMessage(raw) {
+    let frame;
+    try {
+      frame = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!frame || typeof frame !== 'object') return;
+
+    if (frame.op === 'pong') {
+      this.#lastPongAt = Date.now();
+      window.clearTimeout(this.#pongTimer);
+      this.#pongTimer = 0;
+      this.#handlers.onFrame?.(frame);
+      return;
+    }
+
+    if (frame.op === 'ready') {
+      this.#authed = true;
+      this.#attempt = 0;
+      this.#lastPongAt = Date.now();
+      window.clearTimeout(this.#authTimer);
+      this.#authTimer = 0;
+      this.#setState('online', { at: Date.now() });
+      this.#startHeartbeat();
+      this.#handlers.onReady?.(frame);
+      this.#flushAck();
+      return;
+    }
+
+    this.#handlers.onFrame?.(frame);
+  }
+
+  #startHeartbeat() {
+    this.#stopHeartbeat();
+    this.#heartbeatTimer = window.setInterval(() => {
+      if (!this.online) return;
+      this.send({ op: 'ping' });
+      if (this.#pongTimer) return;
+      this.#pongTimer = window.setTimeout(() => {
+        this.#pongTimer = 0;
+        if (!this.online) return;
+        // 假在线：主动断掉，让 close 流程去重连
+        try {
+          this.#ws?.close(4001, 'heartbeat timeout');
+        } catch {
+          /* ignore */
+        }
+        this.#scheduleReconnect();
+      }, TIMING.pongTimeout);
+    }, TIMING.heartbeatEvery);
+  }
+
+  #stopHeartbeat() {
+    window.clearInterval(this.#heartbeatTimer);
+    this.#heartbeatTimer = 0;
+    window.clearTimeout(this.#pongTimer);
+    this.#pongTimer = 0;
+  }
+
+  #clearTimers() {
+    window.clearTimeout(this.#authTimer);
+    this.#authTimer = 0;
+    this.#stopHeartbeat();
+  }
+
+  #scheduleReconnect(delayOverride) {
+    if (this.#stopped) return;
+    if (navigator.onLine === false) {
+      // 没网时不打空炮，等 online 事件
+      this.#setState('offline');
+      return;
+    }
+    this.#attempt += 1;
+    const base = Math.min(
+      TIMING.reconnectMax,
+      TIMING.reconnectBase * 2 ** Math.min(this.#attempt - 1, 6),
+    );
+    const jitter = base * (0.7 + Math.random() * 0.6);
+    const delay = delayOverride ?? jitter;
+    this.#setState('reconnecting', { attempt: this.#attempt, delay });
+    window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = window.setTimeout(() => {
+      this.#reconnectTimer = 0;
+      this.connect();
+    }, delay);
+  }
+
+  #raw(frame) {
+    if (!this.#ws || this.#ws.readyState !== WS_OPEN) return false;
+    try {
+      this.#ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 业务帧：未连接时返回 false，由调用方落到 outbox */
+  send(frame) {
+    if (!this.online) return false;
+    return this.#raw(frame);
+  }
+
+  /**
+   * 延迟批量 ACK：服务端只记确认时间（密文保留 7 天），所以仍必须在本地写库成功后调用。
+   * 队列丢失也不要紧——没被 ACK 的消息会重新投递，客户端按 id 去重。
+   */
+  ack(id) {
+    if (!id) return;
+    this.#ackQueue.add(id);
+    if (this.#ackQueue.size >= 100) {
+      this.#flushAck();
+      return;
+    }
+    if (this.#ackTimer) return;
+    this.#ackTimer = window.setTimeout(() => {
+      this.#ackTimer = 0;
+      this.#flushAck();
+    }, TIMING.ackDebounce);
+  }
+
+  #flushAck() {
+    window.clearTimeout(this.#ackTimer);
+    this.#ackTimer = 0;
+    if (this.#ackQueue.size === 0 || !this.online) return;
+    const ids = [...this.#ackQueue].slice(0, 100);
+    if (this.#raw({ op: 'message.ack', ids })) {
+      for (const id of ids) this.#ackQueue.delete(id);
+    }
+  }
+
+  /** 立即重连（软刷新用）：保留 outbox，不重新加载页面 */
+  reconnectNow() {
+    if (this.#stopped) {
+      this.connect();
+      return;
+    }
+    this.#attempt = 0;
+    window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = 0;
+    if (this.#ws) {
+      try {
+        this.#ws.close(4002, 'soft refresh');
+      } catch {
+        /* ignore */
+      }
+      this.#ws = null;
+    }
+    this.#authed = false;
+    this.connect();
+  }
+
+  stop() {
+    this.#backgroundPaused = false;
+    this.#stopped = true;
+    this.#authed = false;
+    window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = 0;
+    this.#clearTimers();
+    if (this.#ws) {
+      try {
+        this.#ws.close(1000, 'client logout');
+      } catch {
+        /* ignore */
+      }
+      this.#ws = null;
+    }
+    this.#ackQueue.clear();
+    this.#setState('idle');
+  }
+
+  dispose() {
+    this.stop();
+    window.removeEventListener('online', this.#onlineHandler);
+    window.removeEventListener('offline', this.#offlineHandler);
+    document.removeEventListener('visibilitychange', this.#visibilityHandler);
+    window.removeEventListener('qiniao:host-background-socket-expired', this.#lateExpiryHandler);
+    window.removeEventListener('qiniao:host-foreground', this.#lateForegroundHandler);
+    for (const unsubscribe of this.#hostUnsubscribers.splice(0)) {
+      try {
+        unsubscribe?.();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}

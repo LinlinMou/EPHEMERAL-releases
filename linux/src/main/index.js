@@ -24,6 +24,7 @@ const { Store } = require('./store');
 const { Tuner } = require('./accel/tuner');
 const { TrayController } = require('./tray');
 const { NotificationBus } = require('./notifications');
+const { UnreadBadgeController } = require('./unreadBadge');
 const { bridgeBotId, isBridgePageUrl } = require('./bridgeUrl');
 const { BridgeWindowManager } = require('./bridgeWindows');
 const { createSiteUpdateController, createClientUpdateController } = require('./updates');
@@ -57,6 +58,7 @@ let ses = null;
 let tuner = null;
 let tray = null;
 let notifications = null;
+let unreadBadge = null;
 
 let splashWindow = null;
 let mainWindow = null;
@@ -617,6 +619,7 @@ function cleanup() {
     try { notifications.clearAll(); } catch (_) { /* ignore */ }
     notifications = null;
   }
+  unreadBadge = null;
   // 托盘图标故意留到 will-quit 再销毁：只要进程还活着，托盘就还在，
   // 不会出现“图标没了但任务管理器里还在跑”的不一致状态。
   log('cleanup 完成');
@@ -999,13 +1002,17 @@ async function bootstrap() {
       logger: console,
     });
 
+    unreadBadge = new UnreadBadgeController({
+      getTray: getTrayController,
+      app,
+      logger: console,
+    });
     notifications = new NotificationBus({
       iconPath: APP_ICON,
       getMainWindow: () => mainWindow,
       showMain,
       onUnread: (count) => {
-        const controller = getTrayController();
-        if (controller) controller.setUnread(count);
+        if (unreadBadge) unreadBadge.setUnread(count);
       },
     });
 
@@ -1031,6 +1038,7 @@ async function bootstrap() {
 
     tray = new TrayController({
       iconPath: assetPath('tray.png'),
+      unreadIconPath: assetPath('tray-unread.png'),
       fallbackIconPath: IS_LINUX ? null : assetPath('icon.ico'),
       onShow: () => showMain(),
       onRescan: () => restartAcceleration('tray'),
@@ -1038,6 +1046,8 @@ async function bootstrap() {
       logger: console,
     });
     tray.create();
+    // tray 在 notifications 之后创建：补应用一次当前未读数（含启动时的 Launcher 角标清理）。
+    if (unreadBadge) unreadBadge.refresh();
 
     await runStartupFlow('startup');
   } catch (err) {

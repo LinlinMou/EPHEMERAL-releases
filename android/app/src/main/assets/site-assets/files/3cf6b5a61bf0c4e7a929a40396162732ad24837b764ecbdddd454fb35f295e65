@@ -1,0 +1,118 @@
+/**
+ * 服务端未读（v91）的纯函数工具：快照校验、版本比较、旧未读采集。
+ *
+ * 这里不碰 DOM / IndexedDB / store，方便在 node 里单独测；状态机、落库与 UI 联动
+ * 仍然集中在 actions.js（前端唯一「懂协议」的地方）。
+ *
+ * 协议见 docs/handoff/v91-unread-reddot-sync.md：
+ *   UnreadSnapshot = { rev, conversations: { [会话键]: >0 整数 }, announcements,
+ *                      friend_requests, total }
+ *   - rev 是服务端全局单调递增的快照版本号；
+ *   - conversations 只列 unread > 0 的会话，客户端必须把「不在 map 里」的已知会话视为 0；
+ *   - total 由服务端统一算好（会话 + 公告 + 好友申请），客户端不自行相加。
+ */
+
+import { convKeyOfPeer } from './conversation.js';
+
+/** 旧未读一次性上报完成的本地 KV 标记（按账号的本地 DB） */
+export const UNREAD_SEED_KEY = 'unreadMetaSeedV1';
+/** 单会话未读上限（与服务端 CHECK / clamp 同值） */
+export const UNREAD_PER_CONVERSATION_MAX = 9999;
+/** seed 一次最多上报的会话数（服务端上限 500；本机会话数上限远小于它） */
+export const UNREAD_SEED_MAX_ENTRIES = 500;
+
+/**
+ * 合法的会话键（服务端 read/unread/seed 的校验规则，客户端先拦一道）：
+ * 长度 1–80，字符集 A-Za-z0-9:_.-；公告、本机伪会话不算聊天会话。
+ */
+const CONVERSATION_KEY_RE = /^[A-Za-z0-9:_.-]{1,80}$/;
+
+export function isUnreadConversationKey(key) {
+  if (typeof key !== 'string') return false;
+  if (!CONVERSATION_KEY_RE.test(key)) return false;
+  if (key.startsWith('announcement:') || key.startsWith('local:')) return false;
+  // 群键必须带群号；裸 `group:` 不是合法会话
+  if (key === 'group:') return false;
+  return true;
+}
+
+/** 非负整数（坏数据按 0；不做四舍五入以外的猜测） */
+function nonNegativeInt(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.floor(n));
+}
+
+/**
+ * 校验并归一化服务端快照；协议关键字段 `rev` 不合法时返回 null（整条忽略）。
+ * 容错策略：坏键 / 非数值 / 非正数的会话项跳过，不让一条脏数据把整份快照丢掉。
+ */
+export function normalizeUnreadSnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rev = Number(raw.rev);
+  if (!Number.isFinite(rev) || rev < 0) return null;
+  const revision = Math.floor(rev);
+
+  const conversations = {};
+  let conversationSum = 0;
+  if (raw.conversations && typeof raw.conversations === 'object' && !Array.isArray(raw.conversations)) {
+    for (const [key, value] of Object.entries(raw.conversations)) {
+      if (!isUnreadConversationKey(key)) continue;
+      const count = nonNegativeInt(value);
+      if (count <= 0) continue;
+      const clamped = Math.min(UNREAD_PER_CONVERSATION_MAX, count);
+      conversations[key] = clamped;
+      conversationSum += clamped;
+    }
+  }
+
+  const announcements = nonNegativeInt(raw.announcements);
+  const friendRequests = nonNegativeInt(raw.friend_requests);
+  const total =
+    raw.total === undefined || raw.total === null || !Number.isFinite(Number(raw.total))
+      ? conversationSum + announcements + friendRequests
+      : Math.max(0, Math.floor(Number(raw.total)));
+
+  return { rev: revision, conversations, announcements, friendRequests, total };
+}
+
+/**
+ * 暂存期间保留「最新」快照：以 rev 为准；rev 相同视为同一状态，保留后收到的。
+ * @returns {object|null}
+ */
+export function pickNewerUnreadSnapshot(current, incoming) {
+  if (!incoming) return current ?? null;
+  if (!current) return incoming;
+  return incoming.rev >= current.rev ? incoming : current;
+}
+
+/**
+ * 采集本机旧未读用于一次性 seed：
+ *   - 只聊天会话（user / bot / group），跳过公告、本机说明等 system 伪会话；
+ *   - unread > 0 才上报，值夹紧到 9999；
+ *   - 最多 500 项（服务端限制），超出时保留先遇到的项；
+ *   - hidden 会话也按它在本地保存的 unread 如实采集（正常隐藏路径已经把未读清零）。
+ *
+ * @param {Iterable<object>|Map<string, object>} peers  store.state.peers 或 peers 数组
+ * @param {{ maxEntries?: number }} [options]
+ * @returns {Record<string, number>}
+ */
+export function collectLegacyUnread(peers, { maxEntries = UNREAD_SEED_MAX_ENTRIES } = {}) {
+  const list = peers instanceof Map ? peers.values() : Array.isArray(peers) ? peers : [];
+  const limit = Math.max(1, Math.min(UNREAD_SEED_MAX_ENTRIES, Number(maxEntries) || UNREAD_SEED_MAX_ENTRIES));
+  const collected = {};
+  let count = 0;
+  for (const peer of list) {
+    if (count >= limit) break;
+    if (!peer || typeof peer !== 'object') continue;
+    if (peer.kind === 'system') continue;
+    const key = typeof peer.ck === 'string' && peer.ck ? peer.ck : convKeyOfPeer(peer);
+    if (!isUnreadConversationKey(key)) continue;
+    const unread = Math.min(UNREAD_PER_CONVERSATION_MAX, nonNegativeInt(peer.unread));
+    if (unread <= 0) continue;
+    if (Object.prototype.hasOwnProperty.call(collected, key)) continue;
+    collected[key] = unread;
+    count += 1;
+  }
+  return collected;
+}

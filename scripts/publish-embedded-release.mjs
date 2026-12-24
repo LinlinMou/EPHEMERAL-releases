@@ -6,11 +6,18 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
+const args = process.argv.slice(2);
 
-const TAG = 'android-embedded-v1.0.0';
+function arg(name, fallback) {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 ? args[i + 1] : fallback;
+}
+
+const VERSION = arg('version', '1.0.1');
+const TAG = `android-embedded-v${VERSION}`;
 const REPO = 'LinlinMou/EPHEMERAL-releases';
 const PROXY_PREFIX = 'https://v4.gh-proxy.org/https://github.com';
-const embeddedApk = join(root, 'release/android/qiniao-embedded-1.0.0.apk');
+const embeddedApk = join(root, `release/android/qiniao-embedded-${VERSION}.apk`);
 
 function getToken() {
   const out = execFileSync('git', ['credential', 'fill'], {
@@ -65,8 +72,8 @@ async function publish() {
     const created = await api('POST', `/repos/${REPO}/releases`, token, {
       tag_name: TAG,
       target_commitish: 'main',
-      name: `栖鸟 Android 独立内核版 1.0.0`,
-      body: `栖鸟 Android 独立内核客户端 v1.0.0。\n\n- 内置 100MB+ GeckoView 139 完整 C++ 浏览器引擎，脱离系统 WebView，兼容低版本老旧 Android 设备\n- 内置 Cloudflare 边缘节点加速，保留全部功能\n\nAPK: \`qiniao-embedded-1.0.0.apk\``,
+      name: `栖鸟 Android 独立内核版 ${VERSION}`,
+      body: `栖鸟 Android 独立内核客户端 v${VERSION}。\n\n- 多端未读红点同步：任一端已读，其余端立即清零；通知与启动器角标使用同一服务端总数\n- 内置 100MB+ GeckoView 139 完整 C++ 浏览器引擎，脱离系统 WebView，兼容低版本老旧 Android 设备\n- 内置 Cloudflare 边缘节点加速，保留全部功能\n\nAPK: \`qiniao-embedded-${VERSION}.apk\``,
       draft: false,
       prerelease: false,
     });
