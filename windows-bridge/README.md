@@ -1,4 +1,4 @@
-# 栖鸟桥 · Windows 客户端 v1.4.5
+# 栖鸟桥 · Windows 客户端 v1.4.6
 
 独立于「栖鸟聊天客户端」的 **OneBot 转接桥**：常驻托盘，把本机 OneBot 对端与栖鸟平台的
 OneBot 网关（`wss://…/onebot/v11/ws/{botId}`）用纯文本帧双向透传，并按契约
@@ -18,8 +18,11 @@ v1.3.1 修复：状态上报覆盖 DNS 到响应读取的总时限，响应提�
 
 v1.4.5 修复：打包归档完整包含 `ws@8.18.3`，避免启动时主进程报 `Cannot find module 'ws'`；修复直连配置面板展开、前向监听配置，并按接入方提供的 peer 本机路径直接读取文件。
 
+v1.4.6 修复：任务栏与 exe 内嵌图标统一为栖鸟叶子图标——打包阶段用 rcedit 写入 `assets/icon.ico` 并补齐 `QiNiao` 版本元数据，主窗口在 show 前显式调用 `BrowserWindow.setAppDetails()`（AUMID / 名称 / 图标 / 重启命令）；应用内版本号同步为 `1.4.6`。
+
 - 平台：Windows 10 / 11 x64
-- 版本：`1.4.5`
+- 版本：`1.4.6`
+- Release：https://github.com/LinlinMou/EPHEMERAL-releases/releases/tag/bridge-windows-v1.4.6
 - 共享源码：`../bridge-desktop/`（Windows / Linux 同一份代码，Electron 45.6.1 + electron-builder 26.18.0）
 - 协议规范：`docs/bridge-client.md`（桌面端 §3 / §4 / §7.1 / §11）
 
@@ -27,12 +30,12 @@ v1.4.5 修复：打包归档完整包含 `ws@8.18.3`，避免启动时主进程�
 
 ## 1. 产物
 
-目录：`release/windows-bridge/dist-v1.4.5/`
+目录：`release/windows-bridge/dist-v1.4.6/`
 
 | 产物 | 大小（字节） | SHA-256 |
 | --- | --- | --- |
-| `qiniao-bridge-1.4.5-win-portable.exe` | 110,930,167 | `8ae4fa0e47d39253014955229782203a083433b534222a1fa36eb62adbbfaff6` |
-| `qiniao-bridge-1.4.5-win-setup.exe` | 121,998,732 | `5f3219442c1291ff0b18f16644ec218d307c1de154537dfef80e4f161461449f` |
+| `qiniao-bridge-1.4.6-win-portable.exe` | 110,942,414 | `35b7841548df5cb15fa886ffb7ab79e5e8814e77f6908fdf38583e995607ba0e` |
+| `qiniao-bridge-1.4.6-win-setup.exe` | 122,022,002 | `2205a5299f06bfc75b0150ebbe14eaf995ccacc7870027fcf930688d07b6fd7f` |
 
 - 两个产物均**未做代码签名**：Windows SmartScreen 可能提示「未知发布者」，选择「更多信息 → 仍要运行」即可。
 - 便携版：单文件，双击即用；首次运行把 `qiniao-bridge://` 协议写入
@@ -40,32 +43,66 @@ v1.4.5 修复：打包归档完整包含 `ws@8.18.3`，避免启动时主进程�
 - 安装版：NSIS 非静默安装，可改安装目录、创建开始菜单快捷方式；安装时写注册表，卸载时删除注册表键
   （`%APPDATA%\栖鸟桥` 下的本地数据保留）。
 
+### v1.4.6 图标与任务栏修复验证
+
+- `win-unpacked\栖鸟桥.exe` 与从 setup 安装包解包出的安装目录同名 exe，SHA-256 均为
+  `09c1cf0d51c44e53204ca432cb508da35e77e5ad0612c29495a63a6bc2056b5b`（安装器落盘的就是同一字节）；
+  两者版本资源一致：FileVersion `1.4.6`、ProductVersion `1.4.6.0`、ProductName `栖鸟桥`、
+  CompanyName `QiNiao`、InternalName `栖鸟桥`、OriginalFilename `栖鸟桥.exe`、
+  LegalCopyright `Copyright © 2026 QiNiao`。
+- 用 `System.Drawing.Icon.ExtractAssociatedIcon` 分别提取 win-unpacked exe、setup 解包 exe、portable exe
+  与 setup exe 自带图标，均为栖鸟叶子图标（非 Electron 原子图标）。预览与基线保存在 `run/bridge-fix/`：
+  `win-unpacked-1.4.6-exe-icon.png`、`installer-extracted-exe-icon.png`、
+  `portable-1.4.6-exe-icon.png`、`setup-1.4.6-exe-icon.png`；
+  叶子 256px 参考 `reference-icon-wpf.png`，1.4.5 原子图标基线 `baseline-1.4.5-exe-icon.png`，
+  前后对比 `icon-before-after.png`。
+- 主窗口创建后、`show` 前调用 `BrowserWindow.setAppDetails()`：`appId=com.qiniao.ephemeral.bridge`、
+  `relaunchDisplayName=栖鸟桥`、`relaunchCommand=<当前 exe>`（便携版取 `PORTABLE_EXECUTABLE_FILE`，
+  开发模式为 `electron.exe` + 应用目录）、`appIconPath=resources/assets/icon.ico`、`appIconIndex=0`。
+  纯函数与窗口调用封装在 `bridge-desktop/src/main/taskbarIdentity.js`，有 node:test 单测；
+  平台不符/窗口无效时不调用，异常只告警不阻断启动。
+- 用 `QINIAO_BRIDGE_RUN=run/bridge-fix/smoke-1.4.6` 隔离运行 `win-unpacked\栖鸟桥.exe --smoke`：
+  退出码 `0`，`SMOKE_RESULT.ok=true`，reverse + forward 全部检查通过；截图、stdout/stderr 与结果
+  位于 `run/bridge-fix/smoke-1.4.6/`。该次运行未注册协议，也未写入真实 `%APPDATA%\栖鸟桥`。
+
 校验：
 
 ```powershell
-Get-FileHash .\qiniao-bridge-1.3.1-win-portable.exe -Algorithm SHA256
-# 40E48479CB68C4F50EB45265E1534526CB1F59FFC404BF92F694B7464742E191
-Get-FileHash .\qiniao-bridge-1.3.1-win-setup.exe   -Algorithm SHA256
-# C232997E95AD4FC64197367651DF422BD7F11309900E97C268389C4BCF143679
+Get-FileHash .\qiniao-bridge-1.4.6-win-portable.exe -Algorithm SHA256
+# 35B7841548DF5CB15FA886FFB7AB79E5E8814E77F6908FDF38583E995607BA0E
+Get-FileHash .\qiniao-bridge-1.4.6-win-setup.exe   -Algorithm SHA256
+# 2205A5299F06BFC75B0150EBBE14EAF995CCACC7870027FCF930688D07B6FD7F
 ```
 
 ---
 
 ## 2. 重新构建
 
-在 `release/bridge-desktop/` 下执行：
+在 `release/bridge-desktop/` 下执行（PowerShell 执行策略禁止 `.ps1` 时用 `npm.cmd`，或直接调用 node）：
 
 ```powershell
 # 本机访问 GitHub Releases 下载工具链超时，使用 npmmirror 镜像（已验证可用）
 $env:ELECTRON_BUILDER_BINARIES_MIRROR = 'https://npmmirror.com/mirrors/electron-builder-binaries/'
 $env:ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
 
-node node_modules/electron-builder/cli.js --win portable nsis --x64 `
-  --config.directories.output=../windows-bridge/dist
+npm.cmd run dist:win
+
+# 等价于下面两步：
+# 1) node ../scripts/build-bridge-package.mjs win 1.4.6
+# 2) node node_modules/electron-builder/cli.js --prepackaged ../windows-bridge/dist-v1.4.6/win-unpacked `
+#      --win portable nsis --x64 --config.directories.output=../windows-bridge/dist-v1.4.6 `
+#      --config.win.signAndEditExecutable=false --config.win.signExecutable=false
 ```
 
+- `build-bridge-package.mjs` 负责：生成 `app.asar`、复制 Electron 运行时并重命名为 `栖鸟桥.exe`、
+  复制 `assets/` 资源，然后在 ASCII 临时目录用 rcedit 写入 `--set-icon assets/icon.ico` 和
+  `FileVersion` / `ProductVersion` / `ProductName` / `FileDescription` / `CompanyName` /
+  `LegalCopyright` / `InternalName` / `OriginalFilename` 等版本资源。
+- electron-builder 以 `--prepackaged` + `--config.win.signAndEditExecutable=false` 打包，
+  **不会再次编辑 exe**；因此不能跳过 `build-bridge-package.mjs` 直接对源码目录执行 `--win`，
+  否则 exe 会退回 Electron 默认原子图标与 GitHub 元数据。
 - `node_modules` 由 `release/windows/node_modules` 复制而来，额外运行时依赖只有 `ws@8.18.3`。
-- 产物命名由 `package.json` 的 `portable.artifactName` / `nsis.artifactName` 固定（`${version}` 取自 package.json 的 1.3.1）。
+- 产物命名由 `package.json` 的 `portable.artifactName` / `nsis.artifactName` 固定（`${version}` 取自 package.json 的 1.4.6）。
 
 ---
 
@@ -161,16 +198,19 @@ agent token 用系统 **DPAPI（Electron `safeStorage`）** 加密存为 `%APPDA
 
 ## 4. 自测与验收
 
-- 单元测试（`release/bridge-desktop`）：`node --test test/*.test.js` → **75 passed**
+- 单元测试（`release/bridge-desktop`）：`node --test test/*.test.js` → **117 tests（115 passed / 2 skipped）**
   （深链 + mode、配对码、退避、状态机、上报（含 mode/target/peer）、URL 推导、双链中继、
   正向监听鉴权/替换/继续监听、CF 节点解析与选择、加速 lookup 映射/回退、关闭行为迁移与持久化、
-  卸载计划/安全 guard/清理脚本，以及 v1.3.0 自动更新纯函数/下载与 sha256·size 校验）。
+  卸载计划/安全 guard/清理脚本，v1.3.0 自动更新纯函数/下载与 sha256·size 校验，
+  以及任务栏 AppDetails 名称/图标/重启命令与非 Windows/无效窗口降级）。
 - `--smoke`（本地假 AstrBot + 假 MaiBot + 假平台，全部临时端口）：
   - 反向：配对 → 双链 open → 双向透传 → 上报 → 断线重连；
   - 正向：切换方向 → 监听 → 无 token 401 → token 连入 → peer.remote/self_id → 双向透传 →
     上报 peer → 对端断开后继续监听 → 查询串 token 重连；
   - 截图：`run/bridge-smoke-reverse-unpaired.png`、`bridge-smoke-reverse-paired.png`、
     `bridge-smoke-forward-listening.png`、`bridge-smoke-forward-paired.png`。
+- 1.4.6 产物验收：win-unpacked `--smoke` 隔离运行通过（`run/bridge-fix/smoke-1.4.6/`，`SMOKE_RESULT.ok=true`），
+  exe 图标为栖鸟叶子、版本资源为 QiNiao / 1.4.6；从 setup 解包出的 exe 与 win-unpacked exe 哈希一致。详见 §1。
 - 打包产物验收（直接跑 portable exe）：
   - `--smoke` 双方向全部通过，截图 `run/packaged-v11b/`；
   - `scripts/verify-packaged.js`：冷启动深链配对、token 加密落盘、上报（mode=reverse）、
@@ -187,7 +227,7 @@ agent token 用系统 **DPAPI（Electron `safeStorage`）** 加密存为 `%APPDA
 
 ## 4.5 设置与卸载（1.2.0 新增）
 
-> 1.2.0 起客户端内置「设置」面板与应用内卸载；本目录 `dist/` 已包含 1.3.1 产物（见 §1）。
+> 1.2.0 起客户端内置「设置」面板与应用内卸载；本目录 `dist-v1.4.6/` 已包含 1.4.6 产物（见 §1）。
 
 ### 关闭窗口时的行为
 

@@ -1,6 +1,6 @@
 {
   "name": "qiniao-bridge",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "private": true,
   "description": "栖鸟桥 · OneBot 转接桌面客户端（Windows / Linux）",
   "main": "src/main/index.js",
@@ -10,12 +10,12 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "smoke": "electron . --smoke",
-    "prepare:win": "node ../scripts/build-bridge-package.mjs win 1.4.5",
-    "prepare:linux": "node ../scripts/build-bridge-package.mjs linux 1.4.5",
-    "dist:win": "npm run prepare:win && node node_modules/electron-builder/cli.js --prepackaged ../windows-bridge/dist-v1.4.5/win-unpacked --win portable nsis --x64 --config.directories.output=../windows-bridge/dist-v1.4.5 --config.win.signAndEditExecutable=false --config.win.signExecutable=false",
-    "dist:linux": "npm run prepare:linux && node node_modules/electron-builder/cli.js --prepackaged ../linux-bridge/dist-v1.4.5/linux-unpacked --linux tar.gz --x64 --config.directories.output=../linux-bridge/dist-v1.4.5",
-    "verify:win": "node ../scripts/verify-bridge-package.mjs ../windows-bridge/dist-v1.4.5/win-unpacked/resources/app.asar",
-    "verify:linux": "node ../scripts/verify-bridge-package.mjs ../linux-bridge/dist-v1.4.5/linux-unpacked/resources/app.asar"
+    "prepare:win": "node ../scripts/build-bridge-package.mjs win 1.4.6",
+    "prepare:linux": "node ../scripts/build-bridge-package.mjs linux 1.4.6",
+    "dist:win": "npm run prepare:win && node node_modules/electron-builder/cli.js --prepackaged ../windows-bridge/dist-v1.4.6/win-unpacked --win portable nsis --x64 --config.directories.output=../windows-bridge/dist-v1.4.6 --config.win.signAndEditExecutable=false --config.win.signExecutable=false",
+    "dist:linux": "npm run prepare:linux && node node_modules/electron-builder/cli.js --prepackaged ../linux-bridge/dist-v1.4.6/linux-unpacked --linux tar.gz --x64 --config.directories.output=../linux-bridge/dist-v1.4.6",
+    "verify:win": "node ../scripts/verify-bridge-package.mjs ../windows-bridge/dist-v1.4.6/win-unpacked/resources/app.asar",
+    "verify:linux": "node ../scripts/verify-bridge-package.mjs ../linux-bridge/dist-v1.4.6/linux-unpacked/resources/app.asar"
   },
   "dependencies": {
     "ws": "^8.18.3"

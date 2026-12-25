@@ -1,7 +1,8 @@
 ﻿param(
   [string]$Repo = 'LinlinMou/EPHEMERAL-releases',
-  [string]$Version = '1.4.5',
-  [switch]$DesktopOnly
+  [string]$Version = '1.4.6',
+  [switch]$DesktopOnly,
+  [switch]$WindowsOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,7 @@ $targets = @(
     Notes = @(
       '栖鸟桥 Windows 客户端：本机运行，把 OneBot WS 接入栖鸟平台。',
       '',
+      '- 修复 Windows 任务栏仍显示 Electron 默认图标、右键名称仍为“Electron”：exe 嵌入栖鸟叶子图标，并为窗口显式写入任务栏身份（应用 ID、图标、名称、重启命令）',
       '- 修复启动依赖：保留运行时 ws@8.18.3；发布前验证 app.asar 的 require()；',
       '- **100 MiB 文件**：客户端与服务端支持最高 144 MiB 的完整文本帧，容纳 base64 编码及 JSON。',
       '- **反向**：本机连 AstrBot 的反向 WS 服务端（默认 ws://127.0.0.1:8780/ws）【例如：AstrBot】',
@@ -73,7 +75,9 @@ $targets = @(
   }
 )
 
+if ($WindowsOnly) { $targets = @($targets | Where-Object { $_.Platform -eq 'win' }) }
 if ($DesktopOnly) { $targets = @($targets | Where-Object { $_.Platform -ne 'android' }) }
+if ($targets.Count -eq 0) { throw '没有匹配的发布目标' }
 
 function Get-GitHubToken {
   $env:GIT_TERMINAL_PROMPT = '0'

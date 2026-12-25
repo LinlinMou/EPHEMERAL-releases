@@ -25,13 +25,25 @@ const manifestPath = join(here, 'bridge-release-manifest.json');
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
 const byName = new Map(manifest.map((m) => [m.name, m]));
 
-/** 从清单里猜版本号（取 Windows 安装包/portable 的名字），也允许 --version 覆盖 */
+function compareVersions(left, right) {
+  const a = left.split('.').map(Number);
+  const b = right.split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (a[i] || 0) - (b[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** 从清单里猜最新版本号（取各平台里最高的），也允许 --version 覆盖 */
 function detectVersion() {
+  let latest = '';
   for (const item of manifest) {
     const m = /^qiniao-bridge-(\d+\.\d+\.\d+)-(win|linux|android)/.exec(item.name);
-    if (m) return m[1];
+    if (!m) continue;
+    if (!latest || compareVersions(m[1], latest) > 0) latest = m[1];
   }
-  return '1.0.0';
+  return latest || '1.0.0';
 }
 const versionArgIndex = args.indexOf('--version');
 const version = versionArgIndex >= 0 ? args[versionArgIndex + 1] : detectVersion();

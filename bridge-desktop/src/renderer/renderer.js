@@ -10,7 +10,7 @@ const MAX_LOGS = 200;
 const appState = {
   paired: false,
   mode: 'reverse',
-  version: '1.4.5',
+  version: '1.4.6',
   closeBehavior: 'ask',
   installKind: 'unknown',
   dataDir: '',

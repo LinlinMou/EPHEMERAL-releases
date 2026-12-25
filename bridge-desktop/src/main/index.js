@@ -29,6 +29,7 @@ const { BridgeStore, normalizeCloseBehavior } = require('./store');
 const { TrayController } = require('./tray');
 const { applyAutoLaunch, readAutoLaunch } = require('./autostart');
 const { registerProtocolClient } = require('./protocolRegistry');
+const { applyWindowTaskbarIdentity } = require('./taskbarIdentity');
 const { Reporter } = require('./reporter');
 const { postJson } = require('./httpClient');
 const { Accelerator } = require('./accel/accelerator');
@@ -102,6 +103,27 @@ function installKind() {
 function uiInstallKind() {
   if (!app.isPackaged) return 'dev';
   return installKind();
+}
+
+/**
+ * 把窗口的任务栏名称/图标显式写成应用身份，避免 Explorer 被旧快捷方式或
+ * 缓存带偏成 Electron 默认图标。失败只告警，不阻断窗口创建与启动。
+ */
+function applyTaskbarIdentity(win) {
+  if (process.platform !== 'win32') return;
+  try {
+    applyWindowTaskbarIdentity(win, {
+      appId: APP_ID,
+      displayName: APP_NAME,
+      iconPath: assetPath('icon.ico'),
+      // 便携版使用 PORTABLE_EXECUTABLE_FILE（原始 exe），安装版使用当前 exe；
+      // 开发模式由 electron.exe 以项目目录为参数启动。
+      executable: resolvedExePath(),
+      args: app.isPackaged ? [] : [path.resolve(__dirname, '..', '..')],
+    });
+  } catch (err) {
+    console.warn('[bridge] 设置窗口任务栏身份失败：', err && err.message ? err.message : err);
+  }
 }
 
 // Bind the development Electron process to a Start Menu shortcut carrying this app's AUMID.
@@ -1345,6 +1367,7 @@ function createWindow() {
   });
   mainWindow.setMenuBarVisibility(false);
   try { mainWindow.setIcon(iconImage); } catch (_) { /* ignore */ }
+  applyTaskbarIdentity(mainWindow);
 
   mainWindow.once('ready-to-show', () => {
     if (isQuitting) return;

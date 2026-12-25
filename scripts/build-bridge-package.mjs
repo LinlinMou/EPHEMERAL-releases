@@ -19,7 +19,7 @@ const repo = path.resolve(scriptDir, '..', '..');
 const desktop = path.join(repo, 'release', 'bridge-desktop');
 const asar = createRequire(import.meta.url)(path.join(desktop, 'node_modules', '@electron', 'asar'));
 const mode = process.argv[2];
-const version = process.argv[3] || '1.4.5';
+const version = process.argv[3] || '1.4.6';
 if (!['win', 'linux'].includes(mode)) throw new Error('Usage: build-bridge-package.mjs <win|linux> <version>');
 
 const sourcePackage = JSON.parse(await readFile(path.join(desktop, 'package.json'), 'utf8'));
@@ -81,12 +81,22 @@ if (mode === 'win') {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'qiniao-rcedit-'));
   try {
     const tempExe = path.join(temp, 'bridge.exe');
+    const tempIcon = path.join(temp, 'icon.ico');
     await copyFile(appExe, tempExe);
+    // Keep both rcedit inputs on the ASCII-only temp path. electron-builder's own
+    // icon step is disabled for this prepackaged pipeline (signAndEditExecutable=false),
+    // so the icon must be embedded here or the exe keeps Electron's default atom.
+    await copyFile(path.join(desktop, 'assets', 'icon.ico'), tempIcon);
     await execFileAsync(rcedit, [tempExe,
+      '--set-icon', tempIcon,
       '--set-version-string', 'FileVersion', version,
       '--set-version-string', 'ProductVersion', `${version}.0`,
       '--set-version-string', 'ProductName', '栖鸟桥',
-      '--set-version-string', 'FileDescription', '栖鸟桥']);
+      '--set-version-string', 'FileDescription', '栖鸟桥',
+      '--set-version-string', 'CompanyName', 'QiNiao',
+      '--set-version-string', 'LegalCopyright', 'Copyright © 2026 QiNiao',
+      '--set-version-string', 'InternalName', '栖鸟桥',
+      '--set-version-string', 'OriginalFilename', '栖鸟桥.exe']);
     await copyFile(tempExe, appExe);
   } finally {
     await rm(temp, { recursive: true, force: true });

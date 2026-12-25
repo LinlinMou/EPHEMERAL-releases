@@ -7,8 +7,9 @@ Electron 桌面桥客户端源码，Windows 与 Linux 产物共用这一份代�
 **不含聊天、测速**（聊天属于 `release/windows/` 的栖鸟桌面端）。
 
 - 契约：`docs/bridge-client.md` §3（中继）、§4（上报）、§7.1（桌面 UI）、§8（构建产物）、§11（v1.1 增量）；
+  v1.4.6 修复 Windows exe 内嵌图标与任务栏身份：打包阶段用 rcedit 写入 `assets/icon.ico` 与 QiNiao 版本元数据，主窗口显式调用 `BrowserWindow.setAppDetails()`；
   v1.4.5 修复发布包缺少 ws 运行依赖、直连面板展开、前向监听配置和本机路径读取策略；桥端直接读取接入方路径并转发
-- 版本：`1.4.5`；Electron `45.6.1`；electron-builder `26.18.0`
+- 版本：`1.4.6`；Electron `45.6.1`；electron-builder `26.18.0`
 - Windows 产物说明：`../windows-bridge/README.md`
 - Linux 产物说明：`../linux-bridge/README.md`
 
@@ -29,6 +30,7 @@ release/bridge-desktop/
 │   │   ├── index.js          # 生命周期、单实例、深链、托盘、IPC、上报编排、smoke 驱动
 │   │   ├── store.js          # 偏好（方向/对端/加速/跳过更新版本）+ safeStorage 加密 token
 │   │   ├── protocolRegistry.js
+│   │   ├── taskbarIdentity.js # Windows 任务栏 AppDetails 身份（名称/图标/重启命令）+ 单测
 │   │   ├── uninstall.js      # 安装类型识别 / 卸载计划（纯函数）/ cmd·sh 清理脚本
 │   │   ├── update.js         # 自动更新纯函数：版本/links 清洗/sha256·size 校验/下载/dialog 文案
 │   │   ├── updater.js        # 自动更新编排：5s 首检 + 6h 轮询/dialog/进度/Windows·Linux 安装
@@ -52,7 +54,7 @@ release/bridge-desktop/
 │       ├── linkState.js      # idle/connecting/listening/open/retrying/blocked/revoked
 │       ├── relay.js          # 反向 RelayLeg + 正向 ForwardLeg + 双向路由/计数
 │       └── report.js         # §4.1 + §11.3 payload（mode/target/peer）+ 日志环形 200
-├── test/                     # node --test（75 用例，含 update/updater 单测与下载校验）
+├── test/                     # node --test（117 用例：115 passed / 2 skipped，含 update/updater 与任务栏身份单测）
 └── scripts/verify-packaged.js# 打包产物端到端验证（深链/单实例/注册表/上报）
 ```
 
@@ -75,22 +77,34 @@ npm run smoke             # 假 AstrBot + 假 MaiBot + 假平台，reverse + for
 
 ## 打包
 
-```powershell
-# Windows → ../windows-bridge/dist
-node node_modules/electron-builder/cli.js --win portable nsis --x64 `
-  -c.directories.output=../windows-bridge/dist
-
-# Linux → ../linux-bridge/dist
-node node_modules/electron-builder/cli.js --linux tar.gz --x64 `
-  -c.directories.output=../linux-bridge/dist
-```
-
-GitHub 工具链下载超时时设镜像：
+Windows 使用 prepackaged 流程：先由 `build-bridge-package.mjs` 生成 `app.asar`、复制运行时并写入
+rcedit 图标/版本资源，再由 electron-builder 以 `--prepackaged` 打包（`signAndEditExecutable=false`，
+不会再次编辑 exe）：
 
 ```powershell
 $env:ELECTRON_BUILDER_BINARIES_MIRROR = 'https://npmmirror.com/mirrors/electron-builder-binaries/'
 $env:ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
+
+npm.cmd run dist:win      # → ../windows-bridge/dist-v1.4.6（portable + nsis）
+
+# 等价步骤：
+# node ../scripts/build-bridge-package.mjs win 1.4.6
+# node node_modules/electron-builder/cli.js --prepackaged ../windows-bridge/dist-v1.4.6/win-unpacked `
+#   --win portable nsis --x64 --config.directories.output=../windows-bridge/dist-v1.4.6 `
+#   --config.win.signAndEditExecutable=false --config.win.signExecutable=false
 ```
+
+Linux（`dist:linux`）：
+
+```powershell
+node ../scripts/build-bridge-package.mjs linux 1.4.6
+node node_modules/electron-builder/cli.js --prepackaged ../linux-bridge/dist-v1.4.6/linux-unpacked `
+  --linux tar.gz --x64 --config.directories.output=../linux-bridge/dist-v1.4.6
+```
+
+- 不要跳过 `build-bridge-package.mjs` 直接对源码目录执行 electron-builder 的 `--win`，
+  否则 exe 会使用 Electron 默认原子图标与 GitHub 元数据。
+- GitHub 工具链下载超时时使用上面的 npmmirror 镜像环境变量（本机已验证）。
 
 ## 自动更新（1.4.5）
 
@@ -139,7 +153,9 @@ $env:ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
 - **卸载**：`uninstall.js` 只做纯计划（targets/detail/commands）与脚本文本；执行在主进程：
   尽力 `POST /api/bridge/agent/unpair` → 写临时脚本 → detached spawn（cmd/sh，等待本进程退出）→ quit。
   撤销配对同样先调该接口，404/网络失败只 warn。
-- **版本**：`1.4.5`（修复发布包 ws 依赖、直连面板展开；本机媒体路径由桥端直接读取后转 base64）。
+- **版本**：`1.4.6`（修复 Windows exe 内嵌图标与任务栏身份；沿用 1.4.5 的 ws 依赖与直连/媒体路径修复）。
+- **任务栏身份**：窗口创建后、`show` 前调用 `BrowserWindow.setAppDetails()`（AUMID / 名称 / 图标 / 重启命令）；
+  exe 内嵌图标与 QiNiao 版本资源由 `build-bridge-package.mjs` 的 rcedit 步骤写入；失败仅告警、不阻断启动。
 - **自动更新**：`update.js` 纯函数（版本比较 / links 清洗 / sha256·size 校验 / 下载 /
   dialog 文案 / Linux 替换脚本）可单测；`updater.js` 负责 Electron 弹窗、进度与安装编排。
 - **深链版本**：只认 `v=1`，其它版本提示升级。
