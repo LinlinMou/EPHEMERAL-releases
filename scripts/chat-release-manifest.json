@@ -190,5 +190,21 @@
     "sha256": "43CC3576F8DFD22C43C461096E2B24A8D4B559F2BB9466DC5FC2FC54F2EB2502",
     "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/SHA256SUMS-linux.txt",
     "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/linux-v1.0.11/SHA256SUMS-linux.txt"
+  },
+  {
+    "tag": "windows-classic-v1.0.11",
+    "name": "qiniao-classic-1.0.11-setup.exe",
+    "size": 116001465,
+    "sha256": "6B5BD19A107BCFB17CEB8F488A429F0B001FFE16D5F4587436F9612931E0FA2E",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.11/qiniao-classic-1.0.11-setup.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.11/qiniao-classic-1.0.11-setup.exe"
+  },
+  {
+    "tag": "windows-classic-v1.0.11",
+    "name": "qiniao-classic-1.0.11-portable.exe",
+    "size": 105754220,
+    "sha256": "ECBB7442C5E0763FBAC8DEFCE02599D79CB25BEFA9B220E115AE003610645613",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.11/qiniao-classic-1.0.11-portable.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.11/qiniao-classic-1.0.11-portable.exe"
   }
 ]
