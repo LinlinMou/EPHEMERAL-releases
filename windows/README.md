@@ -26,6 +26,9 @@
 - portable：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-portable.exe
 - setup：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-setup.exe
 
+> 另提供 **32 位经典版**（Windows XP SP3 / Windows 7 32 位，`栖鸟 经典版`，产物在 `dist-classic/`），
+> 使用 Electron Legacy 44.13.1 win32-ia32 运行时，与上面的 x64 标准版身份完全独立；详见下文「经典版（32 位）」。
+
 ## 复用了什么
 
 工作区没有现成的 Electron/Tauri/Windows 工程，只有 Android 原生壳。本工程沿用 Android 壳的**算法、参数和资源**，把 Java 实现移植到 Node/Electron：
@@ -53,7 +56,11 @@ release/windows/
 ├─ package.json                  # Electron 主入口、electron-builder 配置
 ├─ build/
 │  ├─ license.txt                # 安装许可协议（NSIS 许可页）
-│  └─ installer.nsh              # 可选桌面快捷方式 / 开始菜单卸载入口
+│  ├─ installer.nsh              # 可选桌面快捷方式 / 开始菜单卸载入口（按 ${PRODUCT_NAME} 区分标准版/经典版）
+│  └─ electron-builder.classic.cjs # 经典版独立构建配置（appId/productName/输出 dist-classic/electronDist）
+├─ licenses/
+│  ├─ Electron-Legacy-LICENSE.md # Electron Legacy 44.13.1（BSD-3-Clause）许可证全文
+│  └─ Electron-Legacy-NOTICE.md  # 来源、版本、zip 与二进制 SHA-256、许可证说明
 ├─ assets/
 │  ├─ config.json                # 所有可变参数（并发/超时/预算/代理）
 │  ├─ cf-nodes.txt               # 复用 Android 候选节点表
@@ -63,7 +70,8 @@ release/windows/
 │  ├─ overlay-unread.png         # 32×32 任务栏 overlay 红点（透明底）
 │  └─ logo.png                   # 512×512 品牌图
 ├─ scripts/
-│  └─ make-unread-icons.mjs      # 零依赖生成未读图标；--check 只校验像素
+│  ├─ make-unread-icons.mjs      # 零依赖生成未读图标；--check 只校验像素
+│  └─ build-classic.cjs          # 32 位经典版构建（校验 legacy runtime / 生成 dist-classic/）
 ├─ src/main/
 │  ├─ index.js                   # 生命周期、窗口、托盘、退出、IPC、冒烟
 │  ├─ appConfig.js               # 配置加载/校验
@@ -71,6 +79,8 @@ release/windows/
 │  ├─ update-core.js             # 版本比较 / 链接与 payload 清洗（纯函数，可单测）
 │  ├─ updates.js                 # 站点刷新询问 + 客户端下载/校验/安装
 │  ├─ bridgeWindows.js           # 独立桥窗口、关闭确认、返回主窗口
+│  ├─ edition.js                 # 标准版/经典版身份解析（package.json edition + QINIAO_EDITION）
+│  ├─ winVersion.js              # Windows XP / Windows 7+ API 能力判断
 │  ├─ constants.js               # AppUserModelId、分区、通知常量
 │  ├─ store.js                   # userData/qiniao-desktop.json
 │  ├─ tray.js                    # 显示 / 重新测速 / 退出 + 未读托盘图标切换
@@ -240,6 +250,63 @@ npm.cmd run dist:nsis
 - 退出确认：`npm.cmd start -- --test-quit-dialog`
 - 托盘菜单：`npm.cmd start -- --test-tray-menu`
 - 通知：`npm.cmd start -- --test-notify` / `--test-notify-click`
+
+## 经典版（32 位：Windows XP SP3 / Windows 7 32 位）
+
+同一份源码通过独立配置构建 32 位经典版，使用 Electron Legacy 44.13.1 win32-ia32 运行时，
+与 x64 标准版**身份完全解耦**：
+
+- 产品名：`栖鸟 经典版`；appId：`com.qiniao.ephemeral.desktop.classic`；更新平台：`windows-classic`
+  （站点 `/api/site/download` 需为经典版提供该 platform 的 `.exe` 链接）。
+- 安装目录：`qiniao-desktop-classic`（x64 为 `qiniao-desktop`）；开始菜单/桌面快捷方式为
+  `栖鸟 经典版.lnk`，卸载入口为 `卸载栖鸟 经典版.lnk`；不会读写 x64 的 `栖鸟.lnk` / `卸载栖鸟.lnk`。
+- 用户数据：`%APPDATA%\栖鸟 经典版`（x64 为 `%APPDATA%\栖鸟`）；AUMID 与单实例锁独立。
+- 产物（在 `dist-classic/`）：`qiniao-classic-<version>-portable.exe`、`qiniao-classic-<version>-setup.exe`
+  （文件名随 `package.json` 的 version 自动变化）。
+
+### 运行时（不提交到 git）
+
+- 来源：https://github.com/Alex313031/electron-legacy/releases/tag/v44.13.1
+- 文件：`electron-v44.13.1-win32-ia32.zip`
+- SHA-256：`2babc330c38f3745b066ebe30d4a2288071a70ebed95e612a45b1f567810e061`
+- 解压到仓库根 `run/electron-legacy/44.13.1-ia32/`（可用环境变量 `QINIAO_LEGACY_ELECTRON_DIST`
+  指定其它解压目录）；运行时目录约 149MB，不进入 git。
+- `scripts/build-classic.cjs` 打包前强制校验：`version = 44.13.1`、`electron.exe` 为 32 位 x86 PE、
+  `electron.exe` 与 `winwrap.dll` 的 SHA-256（固定 v44.13.1 值）；同目录有上游 zip 时也校验 zip 的 SHA-256。
+  任一不符即中止构建。
+- 许可证：Electron Legacy 为 **BSD 3-Clause**，全文见 `licenses/Electron-Legacy-LICENSE.md`，
+  来源/版本/哈希声明见 `licenses/Electron-Legacy-NOTICE.md`；两份文件会打入安装包/便携包的
+  `licenses/` 与 `resources/licenses/`，与运行时自带的 `LICENSE.electron.txt`、`LICENSES.chromium.html` 并列。
+
+### 构建
+
+```powershell
+cd L:\QiNiao\release\windows
+node scripts/build-classic.cjs                # portable + nsis
+node scripts/build-classic.cjs --target portable
+node scripts/build-classic.cjs --target nsis
+```
+
+- 等价 npm 入口：`npm.cmd run dist:classic` / `dist:classic:portable` / `dist:classic:nsis`；
+  它们**不会**触发 x64 的 `predist`（site-assets 刷新由发布流程单独执行）。
+- 开发模式（legacy runtime 直接跑源码）：
+  `$env:QINIAO_EDITION='classic'; & '..\..\run\electron-legacy\44.13.1-ia32\electron.exe' .`
+  打包版不需要环境变量，`app.asar` 内 package.json 的 `edition=classic` 生效。
+- 标准版 `npm.cmd run dist` / `dist:nsis` 的 x64 target、appId、productName 和产物名保持不变。
+
+### 验证记录与限制
+
+- 当前验证机为 Windows 10 x64（WOW64）运行 legacy ia32 运行时；**没有真实 Windows XP SP3 / Windows 7 32 位虚拟机**。
+- 打包版 smoke（`dist-classic/win-ia32-unpacked/栖鸟 经典版.exe --smoke-test`，Start-Process 重定向日志）连续 2 次 `ok=true`；
+  安装到本机后的 exe 再跑 1 次同样 `ok=true`。identity 为 `栖鸟 经典版` / `classic` /
+  `com.qiniao.ephemeral.desktop.classic` / `windows-classic` / `%APPDATA%\栖鸟 经典版` / `arch=ia32` /
+  `electron=44.13.1` / `packaged=true`。经典版用户数据是全新未登录目录，页面会落到 `/auth`，未登录时的 smoke 不会触发 Toast
+  （`notification=null`）；Toast 链路未在经典版登录态下复验（legacy runtime 的 Win10 Toast 已在先前标准用户数据 smoke 中通过）。
+- 安装器：静默安装（`setup.exe /S /currentuser /D=<目录>`）与静默卸载已验证；安装目录含 `licenses/` 与
+  `resources/licenses/`；经典版快捷方式创建/清理正常，同机 x64 的 `栖鸟.lnk`、`卸载栖鸟.lnk`、桌面快捷方式哈希保持不变。
+  完成页文案已改用 `${PRODUCT_NAME}`（x64 仍为“在桌面创建栖鸟快捷方式”），未做交互式完成页点击验证。
+- 未验证：XP SP3 / Win7 32 位实际启动、XP 上 `setAppUserModelId`/任务栏 overlay 跳过是否足够、托盘气球兜底显示、
+  portable NSIS 自解压与安装器在 XP 上的兼容性，以及真实桌面的 HiDPI/图标观感。
 
 ## 验收结果（本机 Windows 10 19045 x64）
 

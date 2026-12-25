@@ -6923,10 +6923,10 @@ export const HTTP_DOMAINS = [
         "params": [],
         "response": {
           "status": "200 OK",
-          "shape": "{ links: current.links, updated_at: current.updatedAt, updated_by: current.updatedBy, platforms: ['windows', 'macos', 'linux', 'android', 'ios', 'web', 'other']}"
+          "shape": "{ links: current.links, updated_at: current.updatedAt, updated_by: current.updatedBy, platforms: ['windows', 'windows-classic', 'macos', 'linux', 'android', 'ios', 'web', 'other']}"
         },
         "notes": [
-          "仅 root 角色可操作。"
+          "仅 root 角色可操作；platforms 顺序即枚举顺序，windows-classic 默认 label 为「Windows 经典版」。"
         ]
       },
       {
@@ -6975,10 +6975,10 @@ export const HTTP_DOMAINS = [
         "params": [],
         "response": {
           "status": "200 OK",
-          "shape": "{ links: current.links, updated_at: current.updatedAt, updated_by: current.updatedBy, updatedAt: current.updatedAt, updatedBy: current.updatedBy, platforms: ['windows', 'macos', 'linux', 'android', 'ios', 'web', 'other']}"
+          "shape": "{ links: current.links, updated_at: current.updatedAt, updated_by: current.updatedBy, updatedAt: current.updatedAt, updatedBy: current.updatedBy, platforms: ['windows', 'windows-classic', 'macos', 'linux', 'android', 'ios', 'web', 'other']}"
         },
         "notes": [
-          "仅 root 角色可操作。"
+          "仅 root 角色可操作；platforms 顺序即枚举顺序，windows-classic 默认 label 为「Windows 经典版」。"
         ]
       },
       {

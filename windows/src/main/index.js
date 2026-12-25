@@ -18,8 +18,11 @@ const { loadConfig, siteUrl } = require('./appConfig');
 const {
   APP_ID,
   APP_NAME,
+  EDITION,
+  UPDATE_PLATFORM,
   PARTITION,
 } = require('./constants');
+const { supportsWindows7Apis } = require('./winVersion');
 const { assetPath, rendererPath, preloadPath, PROJECT_ROOT } = require('./paths');
 const { Store } = require('./store');
 const { Tuner } = require('./accel/tuner');
@@ -31,14 +34,23 @@ const { BridgeWindowManager } = require('./bridgeWindows');
 const { createSiteUpdateController, createClientUpdateController } = require('./updates');
 const { SiteAssetsCache } = require('./siteAssets');
 
-app.setAppUserModelId(APP_ID);
+const WINDOWS_7_OR_LATER = supportsWindows7Apis();
+
+if (WINDOWS_7_OR_LATER) {
+  // XP 没有 AUMID；跳过它，避免旧系统上启动失败。
+  try {
+    app.setAppUserModelId(APP_ID);
+  } catch (err) {
+    console.warn('[qiniao] 设置 AppUserModelId 失败：', err && err.message ? err.message : err);
+  }
+}
 app.setName(APP_NAME);
 
 // Electron's development executable is not the application executable by itself.
 // Windows Toast activation uses the Start Menu shortcut associated with the AUMID;
 // keep that shortcut pointed at electron.exe with the project directory argument.
 function configureDevelopmentToastShortcut() {
-  if (process.platform !== 'win32' || app.isPackaged) return;
+  if (process.platform !== 'win32' || app.isPackaged || !WINDOWS_7_OR_LATER) return;
   try {
     const shortcutPath = path.join(app.getPath('startMenu'), 'Programs', `${APP_NAME}.lnk`);
     const created = shell.writeShortcutLink(shortcutPath, 'create', {
@@ -417,7 +429,7 @@ function wireMainWindow() {
           if (notifications) {
             notifications.show({
               tag: 'qn:/chat/test-notify',
-              title: '栖鸟通知自测',
+              title: `${APP_NAME}通知自测`,
               body: '这是一条 Windows 系统 Toast 通知',
               path: '/chat',
             });
@@ -593,10 +605,10 @@ async function requestQuit(source) {
       : (splashWindow && !splashWindow.isDestroyed() && splashWindow.isVisible() ? splashWindow : null);
     const options = {
       type: 'question',
-      title: '退出栖鸟',
-      message: '退出栖鸟',
+      title: `退出${APP_NAME}`,
+      message: `退出${APP_NAME}`,
       detail: '你可以最小化到系统托盘继续接收消息，或完全退出应用。',
-      buttons: ['最小化到托盘', '退出栖鸟'],
+      buttons: ['最小化到托盘', `退出${APP_NAME}`],
       defaultId: 0,
       cancelId: 0,
       noLink: true,
@@ -907,6 +919,17 @@ async function runSmokeCheck() {
       proxyPort: tuner && tuner.proxy ? tuner.proxy.port : 0,
       notification: notifications ? notifications.lastResult : null,
       tray: Boolean(tray),
+      identity: {
+        name: APP_NAME,
+        version: app.getVersion(),
+        edition: EDITION,
+        appId: APP_ID,
+        updatePlatform: UPDATE_PLATFORM,
+        userData: app.getPath('userData'),
+        arch: process.arch,
+        electron: process.versions.electron,
+        packaged: app.isPackaged,
+      },
     });
   } catch (err) {
     finishSmoke(false, { error: err && err.message ? err.message : String(err) });
@@ -1021,7 +1044,7 @@ async function bootstrap() {
       logger: console,
     });
     clientUpdates = createClientUpdateController({
-      platform: 'windows',
+      platform: UPDATE_PLATFORM,
       getMainWindow: () => mainWindow,
       getStore: () => store,
       getSession: () => ses,
@@ -1034,11 +1057,13 @@ async function bootstrap() {
       getMainWindow: () => mainWindow,
       overlayIconPath: assetPath('overlay-unread.png'),
       createImage: (iconPath) => nativeImage.createFromPath(iconPath),
+      supportsTaskbarOverlay: WINDOWS_7_OR_LATER,
       logger: console,
     });
     notifications = new NotificationBus({
       iconPath: assetPath('icon.ico'),
       getMainWindow: () => mainWindow,
+      getTray: getTrayController,
       showMain,
       onUnread: (count) => {
         if (unreadBadge) unreadBadge.setUnread(count);
@@ -1084,7 +1109,7 @@ async function bootstrap() {
     warn('应用启动失败：', message);
     if (SMOKE) finishSmoke(false, { error: message });
     else {
-      dialog.showErrorBox('栖鸟启动失败', message);
+      dialog.showErrorBox(`${APP_NAME}启动失败`, message);
       quitApp();
     }
   }

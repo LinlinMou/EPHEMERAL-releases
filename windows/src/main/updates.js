@@ -33,9 +33,11 @@ const {
   shouldOfferUpdate,
   getUpdatePromptOptions,
   getUpdateResponseAction,
+  isWindowsPlatform,
 } = require('./update-core');
+const { APP_NAME, UPDATE_PLATFORM } = require('./constants');
 
-const PLATFORM = 'windows';
+const PLATFORM = UPDATE_PLATFORM;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const PROGRESS_UPDATE_INTERVAL_MS = 120;
 const UPDATE_TEMP_DIR = 'qiniao-updates';
@@ -164,7 +166,7 @@ function createSiteUpdateController({ getMainWindow, getStore, syncSiteAssets, s
 
 const PROGRESS_HTML = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<title>正在更新栖鸟</title>
+<title>正在更新${APP_NAME}</title>
 <style>
   :root { color-scheme: dark; }
   html, body { margin: 0; height: 100%; background: #0a0b0c; color: #e8eadf;
@@ -366,7 +368,7 @@ function createClientUpdateController({
       skipTaskbar: true,
       show: false,
       backgroundColor: '#0a0b0c',
-      title: '正在更新栖鸟',
+      title: `正在更新${APP_NAME}`,
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
@@ -618,7 +620,7 @@ function createClientUpdateController({
       type: 'info',
       title: '更新已下载',
       message: '安装包已交给系统安装器',
-      detail: '请在系统安装器中完成安装，安装完成后重新打开栖鸟即可。',
+      detail: `请在系统安装器中完成安装，安装完成后重新打开${APP_NAME}即可。`,
       buttons: ['知道了'],
       noLink: true,
     });
@@ -651,7 +653,7 @@ function createClientUpdateController({
         type: 'info',
         title: '更新已下载',
         message: '当前安装目录没有写权限',
-        detail: `更新包已保存到：\n${file}\n\n当前安装目录（${appDir}）需要管理员权限，无法自动替换。已为你打开文件所在目录，请手动解压覆盖后重新打开栖鸟。`,
+        detail: `更新包已保存到：\n${file}\n\n当前安装目录（${appDir}）需要管理员权限，无法自动替换。已为你打开文件所在目录，请手动解压覆盖后重新打开${APP_NAME}。`,
         buttons: ['知道了'],
         noLink: true,
       });
@@ -734,7 +736,7 @@ function createClientUpdateController({
   }
 
   async function install(link, file, kind) {
-    if (platform === 'windows' || kind === 'exe') return installWindows(link, file);
+    if (isWindowsPlatform(platform) || kind === 'exe') return installWindows(link, file);
     if (kind === 'deb') return installLinuxDeb(link, file);
     if (kind === 'tar.gz') return installLinuxTarGz(link, file);
     throw new Error('不支持的安装包类型，已取消自动安装。');
@@ -747,7 +749,7 @@ function createClientUpdateController({
     let downloaded = null;
     try {
       if (!kind) {
-        throw new Error(platform === 'windows'
+        throw new Error(isWindowsPlatform(platform)
           ? '更新链接不是 .exe 安装包，已取消自动更新。'
           : '更新链接不是 .deb / .tar.gz 安装包，已取消自动更新。');
       }
@@ -755,7 +757,7 @@ function createClientUpdateController({
       downloaded = await download(link, kind);
       updateProgress(100, '下载完成，正在校验安装包…');
       await install(link, downloaded.file, kind);
-      if (platform !== 'windows') closeProgressWindow();
+      if (!isWindowsPlatform(platform)) closeProgressWindow();
     } catch (err) {
       closeProgressWindow();
       if (downloaded && downloaded.file) {

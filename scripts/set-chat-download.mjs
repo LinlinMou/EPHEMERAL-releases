@@ -31,6 +31,7 @@ const byName = new Map(manifest.map((item) => [item.name, item]));
 /** 平台产物命名规则；每个平台都取清单里语义化版本最大的条目 */
 const PRODUCT_PATTERNS = {
   windows: /^qiniao-(\d+\.\d+\.\d+)-(?:setup|portable)\.exe$/,
+  windowsClassic: /^qiniao-classic-(\d+\.\d+\.\d+)-(?:setup|portable)\.exe$/,
   linux: /^qiniao-(\d+\.\d+\.\d+)-linux-x64\.(?:deb|tar\.gz)$/,
   android: /^qiniao-(\d+\.\d+\.\d+)\.apk$/,
   androidEmbedded: /^qiniao-embedded-(\d+\.\d+\.\d+)\.apk$/,
@@ -61,6 +62,7 @@ const versionArgIndex = args.indexOf('--version');
 const versionOverride = versionArgIndex >= 0 ? args[versionArgIndex + 1] : '';
 const versions = {
   windows: versionOverride || latestVersion('windows'),
+  windowsClassic: versionOverride || latestVersion('windowsClassic'),
   linux: versionOverride || latestVersion('linux'),
   android: versionOverride || latestVersion('android'),
   androidEmbedded: latestVersion('androidEmbedded'),
@@ -75,6 +77,10 @@ function pick(candidates) {
 }
 
 const windows = pick([`qiniao-${versions.windows}-setup.exe`, `qiniao-${versions.windows}-portable.exe`]);
+const windowsClassic = pick([
+  `qiniao-classic-${versions.windowsClassic}-setup.exe`,
+  `qiniao-classic-${versions.windowsClassic}-portable.exe`,
+]);
 const linux = pick([`qiniao-${versions.linux}-linux-x64.deb`, `qiniao-${versions.linux}-linux-x64.tar.gz`]);
 const android = pick([`qiniao-${versions.android}.apk`]);
 const androidEmbedded = pick([`qiniao-embedded-${versions.androidEmbedded}.apk`]);
@@ -91,6 +97,19 @@ if (windows) {
     ...(forceUpdate ? { forceUpdate: true } : {}),
     sha256: windows.sha256.toLowerCase(),
     size: windows.size,
+  });
+}
+if (windowsClassic) {
+  const kind = windowsClassic.name.endsWith('-portable.exe') ? '免安装版' : '安装版';
+  links.push({
+    platform: 'windows-classic',
+    label: 'Windows 经典版（32位）',
+    url: windowsClassic.proxy,
+    note: `v${versions.windowsClassic} · 32位${kind} · 兼容 WinXP / Win7`,
+    version: versions.windowsClassic,
+    ...(forceUpdate ? { forceUpdate: true } : {}),
+    sha256: windowsClassic.sha256.toLowerCase(),
+    size: windowsClassic.size,
   });
 }
 if (linux) {

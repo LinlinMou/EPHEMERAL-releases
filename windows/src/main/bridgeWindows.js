@@ -1,7 +1,7 @@
 'use strict';
 
 const { BrowserWindow, dialog } = require('electron');
-const { PARTITION } = require('./constants');
+const { APP_NAME, PARTITION } = require('./constants');
 const { bridgeBotId } = require('./bridgeUrl');
 
 const BRIDGE_WINDOW = {
@@ -72,7 +72,7 @@ class BridgeWindowManager {
       show: false,
       backgroundColor: '#0a0b0c',
       icon: this.iconPath,
-      title: '桥接 · 栖鸟',
+      title: `桥接 · ${APP_NAME}`,
       autoHideMenuBar: true,
       webPreferences: {
         partition: PARTITION,

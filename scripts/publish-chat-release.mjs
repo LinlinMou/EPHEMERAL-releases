@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * 发布三个聊天客户端（Windows / Linux / Android）到公开 Release 仓库，并生成清单。
+ * 发布四个聊天客户端（Windows / Windows 经典版 / Linux / Android）到公开 Release 仓库，并生成清单。
  *
  * 用法：
  *   node release/scripts/publish-chat-release.mjs
  *   node release/scripts/publish-chat-release.mjs --version 1.0.4
+ *   node release/scripts/publish-chat-release.mjs --platform windows-classic
  *   node release/scripts/publish-chat-release.mjs --dry-run
  *
  * 只做三件事：
@@ -76,6 +77,8 @@ function fileInfo(file) {
 
 const windowsSetup = join(root, 'release/windows/dist', `qiniao-${VERSION}-setup.exe`);
 const windowsPortable = join(root, 'release/windows/dist', `qiniao-${VERSION}-portable.exe`);
+const windowsClassicSetup = join(root, 'release/windows/dist-classic', `qiniao-classic-${VERSION}-setup.exe`);
+const windowsClassicPortable = join(root, 'release/windows/dist-classic', `qiniao-classic-${VERSION}-portable.exe`);
 const linuxTar = join(root, 'release/linux/dist', `qiniao-${VERSION}-linux-x64.tar.gz`);
 const linuxDeb = join(root, 'release/linux/dist', `qiniao-${VERSION}-linux-x64.deb`);
 const linuxChecksums = join(root, 'release/linux/dist', 'SHA256SUMS-linux.txt');
@@ -100,6 +103,28 @@ const targets = [
       `安装版：\`qiniao-${VERSION}-setup.exe\`；免安装版：\`qiniao-${VERSION}-portable.exe\`。`,
     ].join('\n'),
     files: [windowsSetup, windowsPortable],
+  },
+  {
+    platform: 'windows-classic',
+    tag: `windows-classic-v${VERSION}`,
+    name: `栖鸟 Windows 经典版 ${VERSION}`,
+    body: [
+      `栖鸟 Windows 经典版 ${VERSION}（32 位，面向 Windows XP SP3 / Windows 7 32 位等旧系统）。`,
+      '',
+      '- 独立于常规 Windows x64 客户端发布：独立安装目录、用户数据、应用 ID、协议/通知身份与更新通道',
+      '- 使用 Electron Legacy 44.13.1（Chromium 152 / Node 24.24）win32-ia32 运行时，兼容旧版 Windows',
+      '- 多端未读红点同步：任一端已读，其余端实时清零；会话列表、标题与托盘角标使用同一服务端总数',
+      '- 旧版本地未读按设备一次性合并到账号；已读后不会被旧设备的高值重新点亮',
+      '- 内嵌站点资源作为兜底；服务端最新资源经 SHA-256 校验后长期缓存，收到站点更新提示时自动拉取',
+      '- 站点更新后可立即刷新或稍后处理；勾选「不再提醒」后后续自动刷新',
+      '- 页面返回按应用层级回退；多入口页面记住打开来源',
+      '- 启动后读取服务端版本配置并与本机版本比较；更新由内置更新器下载并校验安装包',
+      '- 普通更新可取消或忽略本次；强制更新只允许更新或退出应用',
+      '- Windows XP 不支持任务栏 overlay 角标，红点通过托盘提供；部分系统通知能力受操作系统限制',
+      '',
+      `安装版：\`qiniao-classic-${VERSION}-setup.exe\`；免安装版：\`qiniao-classic-${VERSION}-portable.exe\`。`,
+    ].join('\n'),
+    files: [windowsClassicSetup, windowsClassicPortable],
   },
   {
     platform: 'linux',
@@ -146,7 +171,7 @@ const targets = [
 
 const selected = targets.filter((target) => PLATFORM === 'all' || target.platform === PLATFORM);
 if (selected.length === 0) {
-  console.error(`未知平台：${PLATFORM}（可选 windows / linux / android / all）`);
+  console.error(`未知平台：${PLATFORM}（可选 windows / windows-classic / linux / android / all）`);
   process.exit(1);
 }
 

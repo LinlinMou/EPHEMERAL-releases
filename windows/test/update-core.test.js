@@ -21,6 +21,7 @@ const {
   shouldOfferUpdate,
   getUpdatePromptOptions,
   getUpdateResponseAction,
+  isWindowsPlatform,
   classifyLinkKind,
 } = require('../src/main/update-core');
 
@@ -133,6 +134,21 @@ test('按平台取链接：找对应 platform，找不到返回 null', () => {
   assert.equal(pickLinkForPlatform(null, 'linux'), null);
 });
 
+test('windows 与 windows-classic 的更新链接互不串用', () => {
+  const payload = sanitizeUpdatePayload({
+    configured: true,
+    links: [
+      { platform: 'windows', label: '标准版', url: 'https://example.com/qiniao-setup.exe', version: '1.0.11' },
+      { platform: 'windows-classic', label: '经典版', url: 'https://example.com/qiniao-classic-setup.exe', version: '1.0.11' },
+    ],
+  });
+  assert.equal(payload.links.length, 2);
+  assert.equal(pickLinkForPlatform(payload, 'windows').url, 'https://example.com/qiniao-setup.exe');
+  assert.equal(pickLinkForPlatform(payload, 'windows-classic').url, 'https://example.com/qiniao-classic-setup.exe');
+  assert.equal(pickLinkForPlatform(payload, 'windows-classic').label, '经典版');
+  assert.equal(pickLinkForPlatform(payload, 'linux'), null);
+});
+
 test('同平台多个更新包优先取最高可用新版本并支持备用镜像', () => {
   const payload = sanitizeUpdatePayload({
     configured: true,
@@ -187,4 +203,20 @@ test('安装包类型：Windows 只认 .exe，Linux 认 .deb / .tar.gz', () => {
   assert.equal(classifyLinkKind('linux', { url: 'https://example.com/a.tgz' }), 'tar.gz');
   assert.equal(classifyLinkKind('linux', { url: 'https://example.com/a.exe' }), '');
   assert.equal(classifyLinkKind('linux', { url: 'javascript:alert(1)' }), '');
+});
+
+test('安装包类型：windows-classic 与 windows 一致只接受 .exe', () => {
+  assert.equal(classifyLinkKind('windows-classic', { url: 'https://example.com/qiniao-classic-setup.exe' }), 'exe');
+  assert.equal(classifyLinkKind('Windows-Classic', { url: 'https://example.com/a.exe?x=1' }), 'exe');
+  assert.equal(classifyLinkKind('windows-classic', { url: 'https://example.com/a.deb' }), '');
+  assert.equal(classifyLinkKind('windows-classic', { url: 'https://example.com/a.tar.gz' }), '');
+  assert.equal(classifyLinkKind('windows-classic', { url: 'https://example.com/a.portable' }), '');
+  assert.equal(classifyLinkKind('windows-classic', { url: 'javascript:alert(1)' }), '');
+
+  assert.equal(isWindowsPlatform('windows'), true);
+  assert.equal(isWindowsPlatform('windows-classic'), true);
+  assert.equal(isWindowsPlatform('Windows-Classic'), true);
+  assert.equal(isWindowsPlatform('linux'), false);
+  assert.equal(isWindowsPlatform('windows-classic-extra'), false);
+  assert.equal(isWindowsPlatform(''), false);
 });

@@ -16,6 +16,9 @@
     "dist": "electron-builder --win portable --x64",
     "predist:nsis": "node ../../scripts/prepare-client-assets.mjs",
     "dist:nsis": "electron-builder --win nsis --x64",
+    "dist:classic": "node scripts/build-classic.cjs",
+    "dist:classic:portable": "node scripts/build-classic.cjs --target portable",
+    "dist:classic:nsis": "node scripts/build-classic.cjs --target nsis",
     "icons": "node scripts/make-unread-icons.mjs",
     "icons:check": "node scripts/make-unread-icons.mjs --check"
   },

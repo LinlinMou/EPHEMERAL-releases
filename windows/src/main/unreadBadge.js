@@ -34,6 +34,8 @@ class UnreadBadgeController {
     overlayIconPath = null,
     createImage = null,
     platform = process.platform,
+    // Windows XP 没有任务栏 overlay API；由主进程按系统版本传 false 跳过。
+    supportsTaskbarOverlay = null,
     appName = APP_NAME,
     logger = console,
   } = {}) {
@@ -43,6 +45,9 @@ class UnreadBadgeController {
     this.overlayIconPath = overlayIconPath;
     this.createImage = createImage;
     this.platform = platform;
+    this.supportsTaskbarOverlay = supportsTaskbarOverlay == null
+      ? platform === 'win32'
+      : Boolean(supportsTaskbarOverlay);
     this.appName = appName;
     this.logger = logger;
     this.unread = 0;
@@ -83,7 +88,7 @@ class UnreadBadgeController {
   }
 
   applyTaskbarOverlay() {
-    if (this.platform !== 'win32') return false;
+    if (this.platform !== 'win32' || !this.supportsTaskbarOverlay) return false;
     const win = this.getMainWindow ? this.getMainWindow() : null;
     if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return false;
     if (typeof win.setOverlayIcon !== 'function') return false;

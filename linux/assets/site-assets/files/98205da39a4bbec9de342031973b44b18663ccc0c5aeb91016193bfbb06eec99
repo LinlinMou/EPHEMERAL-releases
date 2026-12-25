@@ -30,6 +30,7 @@ import { toast } from '../toast.js';
  */
 const PLATFORM_LABELS = {
   windows: 'Windows',
+  'windows-classic': 'Windows 经典版',
   macos: 'macOS',
   linux: 'Linux',
   android: 'Android',
@@ -38,7 +39,7 @@ const PLATFORM_LABELS = {
   other: '其它',
 };
 
-const PLATFORM_ORDER = ['windows', 'macos', 'linux', 'android', 'ios', 'web', 'other'];
+const PLATFORM_ORDER = ['windows', 'windows-classic', 'macos', 'linux', 'android', 'ios', 'web', 'other'];
 
 /** 与服务端 readLabel / readNote / readUrl 的长度上限对齐（超了在客户端就拦，少一次 400） */
 const MAX_LABEL = 24;

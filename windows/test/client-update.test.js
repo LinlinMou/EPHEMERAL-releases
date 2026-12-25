@@ -28,7 +28,7 @@ function flush() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function setup(openExternal = async () => {}) {
+function setup(openExternal = async () => {}, updatePlatform = platform) {
   const prompts = [];
   const opened = [];
   const warnings = [];
@@ -53,7 +53,7 @@ function setup(openExternal = async () => {}) {
     console,
   }, { filename: updatesFile });
   const controller = module.exports.createClientUpdateController({
-    platform,
+    platform: updatePlatform,
     getMainWindow: () => window,
     getStore: () => { throw new Error('Update choices must not access persisted skips'); },
     quitApp: () => { quits += 1; },
@@ -286,6 +286,33 @@ test('兼容查询在途时网页接管，不再递交旧查询结果', async ()
   response.resolve({ ok: true, json: async () => payload() });
   await flush();
   assert.equal(fixture.received.length, 0);
+});
+
+test('windows-classic 只选择并打开自己的更新链接', async () => {
+  const fixture = setup(async () => {}, 'windows-classic');
+  const handling = fixture.controller.check({
+    links: [
+      { platform: 'windows', version: '9.9.9', url: 'https://example.com/x64.exe' },
+      { platform: 'windows-classic', version: '2.0.0', url: 'https://example.com/classic.exe' },
+    ],
+  });
+  assert.equal(fixture.prompts.length, 1);
+  assert.match(fixture.prompts[0].options.detail, /2\.0\.0/);
+  fixture.respond(0, 0);
+  await handling;
+  assert.deepEqual(fixture.opened, ['https://example.com/classic.exe']);
+});
+
+test('windows-classic 不会回退使用 windows 标准版链接', async () => {
+  const fixture = setup(async () => {}, 'windows-classic');
+  await fixture.controller.check({
+    links: [
+      { platform: 'windows', version: '9.9.9', url: 'https://example.com/x64.exe' },
+      { platform: 'windows-classic', version: '1.0.9', url: 'https://example.com/classic.exe' },
+    ],
+  });
+  assert.equal(fixture.prompts.length, 0);
+  assert.deepEqual(fixture.opened, []);
 });
 
 test('版本与 lock 根包均为 1.0.11', () => {

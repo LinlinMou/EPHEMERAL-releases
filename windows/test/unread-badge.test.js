@@ -166,6 +166,30 @@ test('Windows: overlay 资源缺失、API 抛错都只影响角标，不影响�
   assert.match(emptyWarnings[0], /资源为空/);
 });
 
+test('Windows XP: 不支持 taskbar overlay 时跳过 setOverlayIcon，托盘仍更新', () => {
+  const trayCounts = [];
+  let overlayCalls = 0;
+  let imageLoads = 0;
+  const controller = new UnreadBadgeController({
+    getTray: () => fakeTray(trayCounts),
+    getMainWindow: () => ({
+      isDestroyed: () => false,
+      setOverlayIcon() { overlayCalls += 1; },
+    }),
+    overlayIconPath: 'overlay.png',
+    createImage: () => { imageLoads += 1; return fakeImage(); },
+    platform: 'win32',
+    supportsTaskbarOverlay: false,
+    logger: silentLogger(),
+  });
+
+  controller.setUnread(5);
+  controller.setUnread(0);
+  assert.equal(overlayCalls, 0);
+  assert.equal(imageLoads, 0);
+  assert.deepEqual(trayCounts, [5, 0]);
+});
+
 test('Linux: setBadgeCount(total) 并归零清除；不使用 overlay', () => {
   const trayCounts = [];
   const badgeCounts = [];

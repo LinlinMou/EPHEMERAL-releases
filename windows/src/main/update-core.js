@@ -20,6 +20,7 @@ const MAX_URL_LENGTH = 2048;
 const MAX_TEXT_LENGTH = 200;
 const MAX_VERSION_LENGTH = 40;
 const MAX_LINK_SIZE = 8 * 1024 * 1024 * 1024; // 8GB 上限：安装包不可能是无限大
+const WINDOWS_PLATFORMS = new Set(['windows', 'windows-classic']);
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const VERSION_RE = /^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})$/;
 
@@ -175,8 +176,16 @@ function getUpdateResponseAction(response, forceUpdate) {
 }
 
 /**
+ * 是否为 Windows 客户端平台（x64 标准版 windows / 32 位经典版 windows-classic）。
+ * 两个平台都只接受 .exe 安装包；更新链接互不串用。
+ */
+function isWindowsPlatform(platform) {
+  return WINDOWS_PLATFORMS.has(cleanText(platform, 20).toLowerCase());
+}
+
+/**
  * 安装包类型（决定校验 magic bytes 与安装方式）：
- *   windows → 'exe'；linux → 'deb' / 'tar.gz'；其它 → ''（拒绝自动安装）。
+ *   windows / windows-classic → 'exe'；linux → 'deb' / 'tar.gz'；其它 → ''（拒绝自动安装）。
  */
 function classifyLinkKind(platform, link) {
   if (!link || typeof link.url !== 'string') return '';
@@ -187,7 +196,7 @@ function classifyLinkKind(platform, link) {
     return '';
   }
   const target = cleanText(platform, 20).toLowerCase();
-  if (target === 'windows') return pathname.endsWith('.exe') ? 'exe' : '';
+  if (isWindowsPlatform(target)) return pathname.endsWith('.exe') ? 'exe' : '';
   if (pathname.endsWith('.deb')) return 'deb';
   if (pathname.endsWith('.tar.gz') || pathname.endsWith('.tgz')) return 'tar.gz';
   return '';
@@ -207,5 +216,6 @@ module.exports = {
   shouldOfferUpdate,
   getUpdatePromptOptions,
   getUpdateResponseAction,
+  isWindowsPlatform,
   classifyLinkKind,
 };

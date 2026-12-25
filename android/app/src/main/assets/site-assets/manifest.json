@@ -725,9 +725,9 @@
     },
     {
       "path": "/assets/js/site/api-docs-data.js",
-      "version": "my1u8373-5yiv",
-      "sha256": "689118f5cd56fe3db8ddc03e6ba9d6d9cb00a825ad3a4367473ab1b5b1d71b82",
-      "size": 278023,
+      "version": "my274oks-5yp1",
+      "sha256": "6885d960cac3597c9b6b909a2627ef6efdb5d031d6d8b04d78cb5043cc29166b",
+      "size": 278245,
       "mime": "text/javascript; charset=utf-8"
     },
     {
@@ -795,9 +795,9 @@
     },
     {
       "path": "/assets/js/site/views/download.js",
-      "version": "mxyxt59r-lrk",
-      "sha256": "1cbf7f502eea940c15769749fe2eb7447d2e321843ce623fd03e770c7d2016b7",
-      "size": 28208,
+      "version": "my272f4v-man",
+      "sha256": "1a40a5ffea7f84a515b8f80e9160bf1af64e62fa31443e199b2eda09fd42c0f4",
+      "size": 28895,
       "mime": "text/javascript; charset=utf-8"
     },
     {
@@ -921,9 +921,9 @@
     },
     {
       "path": "/assets/js/views/admin-site.js",
-      "version": "mxvy6r1h-jmc",
-      "sha256": "1eaa3f45bb53ab27252b8e0bb412d3701f8eb739d4e471aca560e0d8d1b5f307",
-      "size": 25428,
+      "version": "my272rnu-jo1",
+      "sha256": "98205da39a4bbec9de342031973b44b18663ccc0c5aeb91016193bfbb06eec99",
+      "size": 25489,
       "mime": "text/javascript; charset=utf-8"
     },
     {
