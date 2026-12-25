@@ -8,6 +8,8 @@
  *   `extraMetadata.edition = "classic"`。
  * - 开发环境（直接 `electron .`）读取的是源码 package.json，通常没有 edition，
  *   可用环境变量 `QINIAO_EDITION=classic` 覆盖，便于开发 32 位经典版。
+ * - 标准版与经典版共用站点 `windows` 平台（updatePlatform 都是 'windows'）；
+ *   自动更新在 windows 链接里按 EDITION 对应的链接 edition（standard / classic）选择。
  *
  * 这里不依赖 Electron，Node 单测可以直接验证解析规则。
  */
@@ -25,7 +27,7 @@ const EDITIONS = Object.freeze({
     appId: 'com.qiniao.ephemeral.desktop.classic',
     appName: '栖鸟 经典版',
     productName: '栖鸟 经典版',
-    updatePlatform: 'windows-classic',
+    updatePlatform: 'windows',
   }),
 });
 

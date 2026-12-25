@@ -95,6 +95,44 @@ test('链接清洗：version / sha256 / size 可选，非法时只丢字段', ()
   assert.equal(badOptional.url, 'https://example.com/qiniao.deb', '可选字段非法不应丢整条链接');
 });
 
+test('链接清洗：edition 默认 standard，经典版 / 旧平台归一为 classic，非 Windows 为空', () => {
+  assert.equal(sanitizeLink({ platform: 'windows', url: 'https://example.com/a.exe' }).edition, 'standard');
+  assert.equal(sanitizeLink({ platform: 'windows', url: 'https://example.com/a.exe', edition: 'standard' }).edition, 'standard');
+  assert.equal(sanitizeLink({ platform: 'windows', url: 'https://example.com/a.exe', edition: 'Classic' }).edition, 'classic');
+  assert.equal(sanitizeLink({ platform: 'windows', url: 'https://example.com/a.exe', edition: 'future' }).edition, 'standard');
+
+  const legacy = sanitizeLink({ platform: 'Windows-Classic', url: 'https://example.com/a.exe' });
+  assert.equal(legacy.platform, 'windows', '旧平台归一为 windows');
+  assert.equal(legacy.edition, 'classic', '旧平台归一为经典版');
+  // 旧平台即使带 edition=standard，也按旧平台的语义视为经典版
+  assert.equal(
+    sanitizeLink({ platform: 'windows-classic', url: 'https://example.com/a.exe', edition: 'standard' }).edition,
+    'classic',
+  );
+  // 归一后其它字段的清洗规则保持不变
+  const legacyFull = sanitizeLink({
+    platform: 'windows-classic',
+    label: '经典版',
+    url: 'https://example.com/qiniao-classic-setup.exe',
+    note: 'v2.0.0 · 32位安装版',
+    version: 'v2.0.0',
+    sha256: 'B'.repeat(64),
+    size: 123,
+    forceUpdate: true,
+  });
+  assert.equal(legacyFull.platform, 'windows');
+  assert.equal(legacyFull.edition, 'classic');
+  assert.equal(legacyFull.label, '经典版');
+  assert.equal(legacyFull.version, '2.0.0');
+  assert.equal(legacyFull.sha256, 'b'.repeat(64));
+  assert.equal(legacyFull.size, 123);
+  assert.equal(legacyFull.forceUpdate, true);
+
+  // 非 Windows 链接的 edition 恒为空字符串
+  assert.equal(sanitizeLink({ platform: 'linux', url: 'https://example.com/qiniao.deb', edition: 'classic' }).edition, '');
+  assert.equal(sanitizeLink({ platform: 'android', url: 'https://example.com/qiniao.apk' }).edition, '');
+});
+
 test('强制更新标记：只接受布尔 true', () => {
   assert.equal(sanitizeLink({ platform: 'windows', url: 'https://example.com/a.exe', forceUpdate: true }).forceUpdate, true);
   assert.equal(sanitizeLink({ platform: 'windows', url: 'https://example.com/a.exe', forceUpdate: 'true' }).forceUpdate, false);
@@ -134,19 +172,120 @@ test('按平台取链接：找对应 platform，找不到返回 null', () => {
   assert.equal(pickLinkForPlatform(null, 'linux'), null);
 });
 
-test('windows 与 windows-classic 的更新链接互不串用', () => {
+test('windows 标准版与经典版都在 windows 平台，用链接 edition 区分', () => {
   const payload = sanitizeUpdatePayload({
     configured: true,
     links: [
-      { platform: 'windows', label: '标准版', url: 'https://example.com/qiniao-setup.exe', version: '1.0.11' },
-      { platform: 'windows-classic', label: '经典版', url: 'https://example.com/qiniao-classic-setup.exe', version: '1.0.11' },
+      { platform: 'windows', label: '标准版', url: 'https://example.com/qiniao-setup.exe', version: '9.9.9' },
+      { platform: 'windows', label: '经典版', url: 'https://example.com/qiniao-classic-setup.exe', version: '2.0.0', edition: 'classic' },
     ],
   });
   assert.equal(payload.links.length, 2);
+  assert.equal(payload.links[0].platform, 'windows');
+  assert.equal(payload.links[0].edition, 'standard', '不写 edition 默认 standard');
+  assert.equal(payload.links[1].platform, 'windows');
+  assert.equal(payload.links[1].edition, 'classic');
+
+  // 不传 edition：所有 windows 链接都参与（兼容旧调用）
   assert.equal(pickLinkForPlatform(payload, 'windows').url, 'https://example.com/qiniao-setup.exe');
-  assert.equal(pickLinkForPlatform(payload, 'windows-classic').url, 'https://example.com/qiniao-classic-setup.exe');
-  assert.equal(pickLinkForPlatform(payload, 'windows-classic').label, '经典版');
-  assert.equal(pickLinkForPlatform(payload, 'linux'), null);
+  const mixed = sanitizeUpdatePayload({
+    links: [
+      { platform: 'windows', url: 'https://example.com/standard-1.0.9.exe', version: '1.0.9' },
+      { platform: 'windows', url: 'https://example.com/classic-9.9.9.exe', version: '9.9.9', edition: 'classic' },
+    ],
+  });
+  assert.equal(pickLinkForPlatform(mixed, 'windows', '1.0.8').url, 'https://example.com/classic-9.9.9.exe');
+
+  // 传了 edition：各自只选自己
+  assert.equal(
+    pickLinkForPlatform(payload, 'windows', '1.0.9', 'standard').url,
+    'https://example.com/qiniao-setup.exe',
+  );
+  assert.equal(
+    pickLinkForPlatform(payload, 'windows', '1.0.9', 'classic').url,
+    'https://example.com/qiniao-classic-setup.exe',
+  );
+  // 非 Windows 平台忽略 edition
+  assert.equal(pickLinkForPlatform(payload, 'linux', '1.0.9', 'classic'), null);
+});
+
+test('指定 edition 时绝不回退另一 edition', () => {
+  const standardOnly = sanitizeUpdatePayload({
+    links: [
+      { platform: 'windows', label: '标准版', url: 'https://example.com/qiniao-setup.exe', version: '9.9.9' },
+    ],
+  });
+  assert.equal(pickLinkForPlatform(standardOnly, 'windows', '1.0.9', 'classic'), null, '经典版找不到不回退标准版');
+  assert.equal(
+    pickLinkForPlatform(standardOnly, 'windows', '1.0.9', 'standard').url,
+    'https://example.com/qiniao-setup.exe',
+  );
+
+  const classicOnly = sanitizeUpdatePayload({
+    links: [
+      { platform: 'windows', label: '经典版', url: 'https://example.com/qiniao-classic-setup.exe', version: '2.0.0', edition: 'classic' },
+    ],
+  });
+  assert.equal(pickLinkForPlatform(classicOnly, 'windows', '1.0.9', 'standard'), null, '标准版找不到不回退经典版');
+  assert.equal(
+    pickLinkForPlatform(classicOnly, 'windows', '1.0.9', 'classic').url,
+    'https://example.com/qiniao-classic-setup.exe',
+  );
+  // 未知 edition 宁可找不到，也不放开到所有 windows 链接
+  assert.equal(pickLinkForPlatform(classicOnly, 'windows', '1.0.9', 'unknown'), null);
+});
+
+test('旧 platform windows-classic 归一为 windows + edition classic，旧调用方仍可选到经典版', () => {
+  const payload = sanitizeUpdatePayload({
+    configured: true,
+    links: [
+      { platform: 'windows', label: '标准版', url: 'https://example.com/qiniao-setup.exe', version: '9.9.9' },
+      { platform: 'windows-classic', label: '经典版', url: 'https://example.com/qiniao-classic-setup.exe', version: '2.0.0' },
+    ],
+  });
+  assert.equal(payload.links.length, 2);
+  assert.deepEqual(
+    payload.links.map((link) => [link.platform, link.edition, link.label]),
+    [
+      ['windows', 'standard', '标准版'],
+      ['windows', 'classic', '经典版'],
+    ],
+  );
+
+  // 旧目标平台（含大小写）等价于 windows + 强制 classic
+  for (const legacyPlatform of ['windows-classic', 'Windows-Classic']) {
+    const selected = pickLinkForPlatform(payload, legacyPlatform);
+    assert.equal(selected.url, 'https://example.com/qiniao-classic-setup.exe');
+    assert.equal(selected.edition, 'classic');
+  }
+  // 旧目标平台即使传了 edition=standard，也以 classic 为准
+  assert.equal(
+    pickLinkForPlatform(payload, 'windows-classic', '', 'standard').url,
+    'https://example.com/qiniao-classic-setup.exe',
+  );
+  // 新平台按 edition 各取各的；不传 edition 时旧行为不变
+  assert.equal(pickLinkForPlatform(payload, 'windows', '', 'standard').label, '标准版');
+  assert.equal(pickLinkForPlatform(payload, 'windows').url, 'https://example.com/qiniao-setup.exe');
+
+  // 只有标准版时，旧平台也不回退到标准版
+  const standardOnly = sanitizeUpdatePayload({
+    links: [{ platform: 'windows', url: 'https://example.com/qiniao-setup.exe', version: '9.9.9' }],
+  });
+  assert.equal(pickLinkForPlatform(standardOnly, 'windows-classic'), null);
+});
+
+test('windows 同 edition 内仍按版本与 .exe 后缀排序', () => {
+  const payload = sanitizeUpdatePayload({
+    configured: true,
+    links: [
+      { platform: 'windows', url: 'https://example.com/standard-1.0.9.exe', version: '1.0.9' },
+      { platform: 'windows', url: 'https://example.com/standard-1.0.10.exe', version: '1.0.10' },
+      { platform: 'windows', label: '经典版', url: 'https://example.com/classic-1.0.9.exe', version: '1.0.9', edition: 'classic' },
+      { platform: 'windows', label: '经典版', url: 'https://example.com/classic-1.0.11.exe', version: '1.0.11', edition: 'classic' },
+    ],
+  });
+  assert.equal(pickLinkForPlatform(payload, 'windows', '1.0.8', 'standard').version, '1.0.10');
+  assert.equal(pickLinkForPlatform(payload, 'windows', '1.0.8', 'classic').version, '1.0.11');
 });
 
 test('同平台多个更新包优先取最高可用新版本并支持备用镜像', () => {
@@ -205,7 +344,8 @@ test('安装包类型：Windows 只认 .exe，Linux 认 .deb / .tar.gz', () => {
   assert.equal(classifyLinkKind('linux', { url: 'javascript:alert(1)' }), '');
 });
 
-test('安装包类型：windows-classic 与 windows 一致只接受 .exe', () => {
+test('安装包类型：windows 与兼容别名 windows-classic 都只接受 .exe', () => {
+  assert.equal(classifyLinkKind('windows', { url: 'https://example.com/qiniao-setup.exe' }), 'exe');
   assert.equal(classifyLinkKind('windows-classic', { url: 'https://example.com/qiniao-classic-setup.exe' }), 'exe');
   assert.equal(classifyLinkKind('Windows-Classic', { url: 'https://example.com/a.exe?x=1' }), 'exe');
   assert.equal(classifyLinkKind('windows-classic', { url: 'https://example.com/a.deb' }), '');
@@ -214,7 +354,8 @@ test('安装包类型：windows-classic 与 windows 一致只接受 .exe', () =>
   assert.equal(classifyLinkKind('windows-classic', { url: 'javascript:alert(1)' }), '');
 
   assert.equal(isWindowsPlatform('windows'), true);
-  assert.equal(isWindowsPlatform('windows-classic'), true);
+  assert.equal(isWindowsPlatform('Windows'), true);
+  assert.equal(isWindowsPlatform('windows-classic'), true, '旧平台只是兼容别名');
   assert.equal(isWindowsPlatform('Windows-Classic'), true);
   assert.equal(isWindowsPlatform('linux'), false);
   assert.equal(isWindowsPlatform('windows-classic-extra'), false);

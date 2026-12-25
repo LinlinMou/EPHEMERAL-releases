@@ -7,7 +7,7 @@
  *   1) 站点更新：网页 main.js 检测到 `/healthz` 的 build 变化后派发可取消事件，
  *      注入脚本转给主进程；这里决定「静默刷新 / 询问用户」，并持久化「不再询问」。
  *   2) 客户端更新：注入脚本把 `/api/site/download` 的 JSON 交上来；这里按本平台
- *      取链接、用 `app.getVersion()` 比较版本，弹「更新 / 取消 / 跳过本次更新」，
+ *      与客户端 edition（标准版 / 经典版）取链接、用 `app.getVersion()` 比较版本，弹「更新 / 取消 / 跳过本次更新」，
  *      更新时用应用 Session 下载到临时目录，校验 size/sha256 后再静默安装。
  *
  * 约束：
@@ -35,7 +35,7 @@ const {
   getUpdateResponseAction,
   isWindowsPlatform,
 } = require('./update-core');
-const { APP_NAME, UPDATE_PLATFORM } = require('./constants');
+const { APP_NAME, UPDATE_PLATFORM, EDITION } = require('./constants');
 
 const PLATFORM = UPDATE_PLATFORM;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
@@ -278,6 +278,7 @@ function shQuote(value) {
 
 function createClientUpdateController({
   platform = PLATFORM,
+  edition = EDITION,
   getMainWindow,
   getStore,
   getSession,
@@ -410,7 +411,9 @@ function createClientUpdateController({
     const payload = sanitizeUpdatePayload(rawPayload);
     if (!payload) return;
     const currentVersion = app.getVersion();
-    const link = pickLinkForPlatform(payload, platform, currentVersion);
+    // 标准版 / 经典版共用 windows 平台，用 edition 选自己的链接；旧平台 windows-classic
+    // 会被 update-core 归一为 windows + 强制 classic。
+    const link = pickLinkForPlatform(payload, platform, currentVersion, edition);
     if (!link) return;
     if (!shouldOfferUpdate({ link, currentVersion })) return;
     if (link.forceUpdate) {

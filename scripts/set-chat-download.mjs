@@ -5,6 +5,13 @@
  * 清单会累积历史版本：各平台取清单中最新的版本（不再取第一个命中的条目），
  * 这样发布新版本后重跑脚本不会把下载页回退到旧版本。
  *
+ * Windows 平台说明：
+ *   - 标准版与 32 位经典版都发布为 `platform: 'windows'` 的链接；经典版额外带
+ *     `edition: 'classic'`，标准版不写 edition。客户端自动更新按客户端自己的 edition
+ *     在 windows 链接里选择自己的安装包。
+ *   - `--merge` 兼容旧数据里 `platform: 'windows-classic'` 的经典版条目：匹配前把旧条目
+ *     归一为 windows + edition classic，避免合并后留下重复的旧平台链接。
+ *
  * 用法：
  *   node release/scripts/set-chat-download.mjs
  *   node release/scripts/set-chat-download.mjs --dry-run
@@ -102,7 +109,8 @@ if (windows) {
 if (windowsClassic) {
   const kind = windowsClassic.name.endsWith('-portable.exe') ? '免安装版' : '安装版';
   links.push({
-    platform: 'windows-classic',
+    platform: 'windows',
+    edition: 'classic',
     label: 'Windows 经典版（32位）',
     url: windowsClassic.proxy,
     note: `v${versions.windowsClassic} · 32位${kind} · 兼容 WinXP / Win7`,
@@ -153,6 +161,24 @@ if (links.length === 0) {
   process.exit(1);
 }
 
+/** 旧库兼容：windows-classic 是旧平台别名，匹配 --merge 前归一为 windows + edition classic */
+function normalizeLegacyLink(link) {
+  if (!link || typeof link !== 'object') return link;
+  const platform = String(link.platform || '').trim().toLowerCase();
+  if (platform !== 'windows-classic') return link;
+  return { ...link, platform: 'windows', edition: 'classic' };
+}
+
+/** --merge 的替换键：平台 + edition（windows 缺省 edition 视为 standard）+ label */
+function mergeKey(link) {
+  const normalized = normalizeLegacyLink(link) || {};
+  const platform = String(normalized.platform || '').trim().toLowerCase();
+  const edition = platform === 'windows'
+    ? (String(normalized.edition || '').trim().toLowerCase() || 'standard')
+    : '';
+  return `${platform}:${edition}:${normalized.label || ''}`;
+}
+
 if (dryRun) {
   console.log(JSON.stringify({ links }, null, 2));
   process.exit(0);
@@ -171,18 +197,25 @@ try {
     } catch {
       existingLinks = [];
     }
-    const replacement = new Map(links.map((link) => [`${link.platform}:${link.label}`, link]));
+    // replacement 的键同样经过归一：旧库 windows-classic 经典版条目会匹配到新的
+    // windows + edition classic 条目；同一个键只写一份，避免留下重复旧平台链接。
+    const replacement = new Map(links.map((link) => [mergeKey(link), link]));
+    const emitted = new Set();
     linksToWrite = [];
     for (const link of existingLinks) {
-      const key = `${link.platform}:${link.label}`;
+      const key = mergeKey(link);
       if (replacement.has(key)) {
-        linksToWrite.push(replacement.get(key));
-        replacement.delete(key);
-      } else {
-        linksToWrite.push(link);
+        if (!emitted.has(key)) {
+          linksToWrite.push(replacement.get(key));
+          emitted.add(key);
+        }
+        continue;
       }
+      linksToWrite.push(link);
     }
-    for (const link of replacement.values()) linksToWrite.push(link);
+    for (const [key, link] of replacement) {
+      if (!emitted.has(key)) linksToWrite.push(link);
+    }
   }
   const upsert = db.prepare(
     `INSERT INTO PlatformSetting (key, value, updated_at, updated_by)

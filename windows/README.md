@@ -124,8 +124,12 @@ release/windows/
 
 1. 页面加载后约 4 秒请求一次 `GET /api/site/download`（`cache: no-store`、`credentials: omit`），
    把 JSON 交给 `window.qiniaoHost.clientUpdate()`；
-2. 主进程按 `platform = windows` 取链接，比较 `app.getVersion()` 与链接里的 `version`：
-   没有 `version`、或远端不高于当前版本 → 静默；
+2. 主进程按 `platform = windows` + 客户端自己的 `edition`（标准版 `standard` / 经典版 `classic`）
+   在 `platform: "windows"` 的链接里选自己的安装包（经典版链接带 `edition: "classic"`，标准版不写
+   或写 `standard`），再比较 `app.getVersion()` 与链接里的 `version`：
+   没有 `version`、或远端不高于当前版本 → 静默；传了 edition 时找不到同 edition 的链接也静默，
+   绝不回退到另一 edition；旧调用方 / 旧数据里的 `platform = windows-classic` 会被归一为
+   `windows` + `classic`；
 3. 有更新时弹「发现新版本」（当前版本 → 新版本、安装包大小、`note`），
    按钮「更新 / 取消 / 跳过本次更新」：
    - 取消：本进程内不再提示该版本；
@@ -138,6 +142,8 @@ release/windows/
    静默运行安装器，然后退出当前应用；网络 / 校验 / 启动安装器失败都会弹「更新失败」，不静默。
 
 `/api/site/download` 的链接只接受 `http(s)`；`version` 是 `x.y.z`，只比较数字段。
+Windows 标准版与经典版都发布为 `platform: "windows"` 的链接，经典版额外带 `edition: "classic"`；
+`platform: "windows-classic"` 只作为旧数据 / 旧服务端的兼容别名读取，不再作为站点平台。
 
 ## 桥接窗口
 
@@ -256,8 +262,9 @@ npm.cmd run dist:nsis
 同一份源码通过独立配置构建 32 位经典版，使用 Electron Legacy 44.13.1 win32-ia32 运行时，
 与 x64 标准版**身份完全解耦**：
 
-- 产品名：`栖鸟 经典版`；appId：`com.qiniao.ephemeral.desktop.classic`；更新平台：`windows-classic`
-  （站点 `/api/site/download` 需为经典版提供该 platform 的 `.exe` 链接）。
+- 产品名：`栖鸟 经典版`；appId：`com.qiniao.ephemeral.desktop.classic`；更新平台：`windows`
+  （与标准版共用 `windows` 平台；站点 `/api/site/download` 需为经典版提供 `platform: "windows"` +
+  `edition: "classic"` 的 `.exe` 链接；旧数据里的 `platform: "windows-classic"` 会被归一为 `windows` + `classic`）。
 - 安装目录：`qiniao-desktop-classic`（x64 为 `qiniao-desktop`）；开始菜单/桌面快捷方式为
   `栖鸟 经典版.lnk`，卸载入口为 `卸载栖鸟 经典版.lnk`；不会读写 x64 的 `栖鸟.lnk` / `卸载栖鸟.lnk`。
 - 用户数据：`%APPDATA%\栖鸟 经典版`（x64 为 `%APPDATA%\栖鸟`）；AUMID 与单实例锁独立。
@@ -299,7 +306,7 @@ node scripts/build-classic.cjs --target nsis
 - 当前验证机为 Windows 10 x64（WOW64）运行 legacy ia32 运行时；**没有真实 Windows XP SP3 / Windows 7 32 位虚拟机**。
 - 打包版 smoke（`dist-classic/win-ia32-unpacked/栖鸟 经典版.exe --smoke-test`，Start-Process 重定向日志）连续 2 次 `ok=true`；
   安装到本机后的 exe 再跑 1 次同样 `ok=true`。identity 为 `栖鸟 经典版` / `classic` /
-  `com.qiniao.ephemeral.desktop.classic` / `windows-classic` / `%APPDATA%\栖鸟 经典版` / `arch=ia32` /
+  `com.qiniao.ephemeral.desktop.classic` / `windows`（edition=classic） / `%APPDATA%\栖鸟 经典版` / `arch=ia32` /
   `electron=44.13.1` / `packaged=true`。经典版用户数据是全新未登录目录，页面会落到 `/auth`，未登录时的 smoke 不会触发 Toast
   （`notification=null`）；Toast 链路未在经典版登录态下复验（legacy runtime 的 Win10 Toast 已在先前标准用户数据 smoke 中通过）。
 - 安装器：静默安装（`setup.exe /S /currentuser /D=<目录>`）与静默卸载已验证；安装目录含 `licenses/` 与

@@ -194,7 +194,7 @@ function main() {
   const runtime = resolveRuntime();
   process.env.QINIAO_LEGACY_ELECTRON_DIST = runtime;
   log(`edition=classic version=${PKG.version} runtime=${runtime}`);
-  log(`目标平台 windows-classic；输出目录 ${path.join(ROOT, 'dist-classic')}`);
+  log(`目标 platform=windows、edition=classic；输出目录 ${path.join(ROOT, 'dist-classic')}`);
 
   const cli = path.join(ROOT, 'node_modules', 'electron-builder', 'cli.js');
   if (!fs.existsSync(cli)) {

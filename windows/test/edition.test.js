@@ -65,7 +65,7 @@ test('edition: 打包场景从磁盘 package.json 的 edition 字段识别经典
     assert.equal(fixture.readPackageMetadata().edition, 'classic');
     assert.equal(fixture.resolveEdition({ env: {} }), 'classic');
     assert.equal(fixture.getEditionConfig().appId, 'com.qiniao.ephemeral.desktop.classic');
-    assert.equal(fixture.getEditionConfig().updatePlatform, 'windows-classic');
+    assert.equal(fixture.getEditionConfig().updatePlatform, 'windows');
   } finally {
     try { delete require.cache[require.resolve(fixtureEdition)]; } catch (_) { /* ignore */ }
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
@@ -118,7 +118,7 @@ test('edition: 标准版 / 经典版身份表符合约定', () => {
   }, {
     appId: 'com.qiniao.ephemeral.desktop.classic',
     appName: '栖鸟 经典版',
-    updatePlatform: 'windows-classic',
+    updatePlatform: 'windows',
   });
 });
 
@@ -138,7 +138,7 @@ test('constants: 开发环境 QINIAO_EDITION=classic 使用经典版身份', () 
     appName: '栖鸟 经典版',
     edition: 'classic',
     isClassic: true,
-    updatePlatform: 'windows-classic',
+    updatePlatform: 'windows',
   });
 });
 
