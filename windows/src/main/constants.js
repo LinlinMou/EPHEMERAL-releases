@@ -11,7 +11,7 @@ const { getEditionConfig } = require('./edition');
 const EDITION_CONFIG = getEditionConfig();
 const APP_ID = EDITION_CONFIG.appId;
 const APP_NAME = EDITION_CONFIG.appName;
-const APP_VERSION = '1.0.11';
+const APP_VERSION = '1.0.12';
 const EDITION = EDITION_CONFIG.key;
 const IS_CLASSIC = EDITION === 'classic';
 const UPDATE_PLATFORM = EDITION_CONFIG.updatePlatform;

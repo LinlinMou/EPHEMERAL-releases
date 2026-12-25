@@ -1,6 +1,6 @@
 {
   "name": "qiniao-desktop",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "private": true,
   "description": "栖鸟（Ephemeral）Windows 桌面客户端",
   "main": "src/main/index.js",

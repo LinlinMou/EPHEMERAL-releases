@@ -33,6 +33,13 @@ const { bridgeBotId, isBridgePageUrl } = require('./bridgeUrl');
 const { BridgeWindowManager } = require('./bridgeWindows');
 const { createSiteUpdateController, createClientUpdateController } = require('./updates');
 const { SiteAssetsCache } = require('./siteAssets');
+const {
+  applyWindowTaskbarIdentity,
+  repairWindowsTaskbarIdentity,
+  resolveRelaunchExecutable,
+  windowsStartMenuProgramsDir,
+  windowsTaskbarShortcutRoots,
+} = require('./taskbarIdentity');
 
 const WINDOWS_7_OR_LATER = supportsWindows7Apis();
 
@@ -46,18 +53,88 @@ if (WINDOWS_7_OR_LATER) {
 }
 app.setName(APP_NAME);
 
+function windowsAppDataDir() {
+  try {
+    return process.env.APPDATA || app.getPath('appData') || '';
+  } catch (_) {
+    return process.env.APPDATA || '';
+  }
+}
+
+function getTaskbarIdentityOptions() {
+  return {
+    appId: APP_ID,
+    displayName: APP_NAME,
+    iconPath: assetPath('icon.ico'),
+    // portable 从临时目录运行，优先用原始单文件；安装版用当前 exe。
+    executable: resolveRelaunchExecutable(),
+    // 开发模式由 electron.exe 以“项目目录”为参数启动；打包后直接重启 exe。
+    args: app.isPackaged ? [] : [PROJECT_ROOT],
+  };
+}
+
+/**
+ * 把窗口的任务栏名称/图标显式写成应用身份，避免 Explorer 被旧的
+ * Electron 开发快捷方式带偏（同 AUMID 时任务栏会显示 “Electron”）。
+ */
+function applyTaskbarIdentity(win) {
+  if (process.platform !== 'win32' || !WINDOWS_7_OR_LATER) return;
+  try {
+    applyWindowTaskbarIdentity(win, getTaskbarIdentityOptions());
+  } catch (err) {
+    warn('设置窗口任务栏身份失败：', err && err.message ? err.message : err);
+  }
+}
+
+/**
+ * 清理 Start Menu / 任务栏固定项里指向 Electron 运行时的同 AUMID 旧快捷方式。
+ * 只隔离冲突项（移到 userData 备份目录），不会改动正常的 栖鸟.lnk。
+ */
+function repairTaskbarShortcutIdentity() {
+  if (process.platform !== 'win32' || !WINDOWS_7_OR_LATER) return null;
+  try {
+    const appData = windowsAppDataDir();
+    const result = repairWindowsTaskbarIdentity({
+      appId: APP_ID,
+      currentExe: process.execPath,
+      shortcutRoots: windowsTaskbarShortcutRoots({
+        appData,
+        programData: process.env.ProgramData || '',
+      }),
+      quarantineDir: path.join(app.getPath('userData'), 'taskbar-identity-quarantine'),
+      shell,
+    });
+    if (result && result.quarantined.length > 0) {
+      warn('已隔离冲突的任务栏快捷方式：', result.quarantined.map((item) => item.from));
+    }
+    if (result && result.errors.length > 0) {
+      warn('隔离任务栏快捷方式部分失败：', result.errors);
+    }
+    return result;
+  } catch (err) {
+    warn('检查任务栏快捷方式失败：', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
 // Electron's development executable is not the application executable by itself.
 // Windows Toast activation uses the Start Menu shortcut associated with the AUMID;
 // keep that shortcut pointed at electron.exe with the project directory argument.
 function configureDevelopmentToastShortcut() {
   if (process.platform !== 'win32' || app.isPackaged || !WINDOWS_7_OR_LATER) return;
   try {
-    const shortcutPath = path.join(app.getPath('startMenu'), 'Programs', `${APP_NAME}.lnk`);
-    const created = shell.writeShortcutLink(shortcutPath, 'create', {
+    // app.getPath('startMenu') 在 Electron 上并非有效路径；直接用 %APPDATA% 拼。
+    const programsDir = windowsStartMenuProgramsDir(windowsAppDataDir());
+    if (!programsDir) throw new Error('无法定位开始菜单目录');
+    fs.mkdirSync(programsDir, { recursive: true });
+    // 开发快捷方式用独立文件名，避免覆盖安装版真正的“栖鸟.lnk”。
+    const shortcutPath = path.join(programsDir, `${APP_NAME} 开发版.lnk`);
+    const created = shell.writeShortcutLink(shortcutPath, 'replace', {
       target: process.execPath,
       args: PROJECT_ROOT,
       cwd: PROJECT_ROOT,
       icon: assetPath('icon.ico'),
+      iconIndex: 0,
       description: APP_NAME,
       appUserModelId: APP_ID,
     });
@@ -246,6 +323,7 @@ async function ensureSplash() {
     },
   });
   splashWindow.setMenuBarVisibility(false);
+  applyTaskbarIdentity(splashWindow);
   try { splashWindow.setIcon(iconImage); } catch (_) { /* ignore */ }
   splashWindow.on('closed', () => {
     splashWindow = null;
@@ -486,6 +564,7 @@ async function ensureMainWindow() {
     },
   });
   mainWindow.setMenuBarVisibility(false);
+  applyTaskbarIdentity(mainWindow);
   try { mainWindow.setIcon(iconImage); } catch (_) { /* ignore */ }
   wireMainWindow();
   // 主窗口可能在未读状态下重建：overlay 不会自动跟随新窗口，这里补一次。
@@ -1016,6 +1095,7 @@ async function runBridgeWindowTest() {
 
 async function bootstrap() {
   try {
+    repairTaskbarShortcutIdentity();
     configureDevelopmentToastShortcut();
     config = loadConfig();
     store = new Store();
@@ -1072,6 +1152,7 @@ async function bootstrap() {
 
     bridgeWindows = new BridgeWindowManager({
       iconPath: assetPath('icon.ico'),
+      applyWindowIdentity: applyTaskbarIdentity,
       logger: console,
       isInternalUrl,
       isBridgeUrl,

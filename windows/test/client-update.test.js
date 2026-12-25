@@ -315,10 +315,10 @@ test('windows-classic 不会回退使用 windows 标准版链接', async () => {
   assert.deepEqual(fixture.opened, []);
 });
 
-test('版本与 lock 根包均为 1.0.11', () => {
+test('版本与 lock 根包均为 1.0.12', () => {
   const metadata = require('../package.json');
   const lock = require('../package-lock.json');
-  assert.equal(metadata.version, '1.0.11');
+  assert.equal(metadata.version, '1.0.12');
   assert.equal(lock.version, metadata.version);
   assert.equal(lock.packages[''].version, metadata.version);
 });

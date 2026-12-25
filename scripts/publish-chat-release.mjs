@@ -29,7 +29,7 @@ function arg(name, fallback) {
   return i >= 0 ? args[i + 1] : fallback;
 }
 
-const VERSION = arg('version', '1.0.8');
+const VERSION = arg('version', '1.0.12');
 const PLATFORM = arg('platform', 'all');
 const REPO = arg('repo', 'LinlinMou/EPHEMERAL-releases');
 const PROXY_PREFIX = 'https://v4.gh-proxy.org/https://github.com';
@@ -92,6 +92,9 @@ const targets = [
     body: [
       `栖鸟 Windows 聊天客户端 ${VERSION}。`,
       '',
+      '- 修复任务栏仍显示 Electron 默认图标、右键名称仍为“Electron”：为所有窗口显式写入任务栏身份（名称/图标/重启命令），并自动隔离旧开发测试残留的冲突 Electron 快捷方式',
+      '- 修复开发模式 Toast 快捷方式写入失败的问题；开发测试与安装版快捷方式互不覆盖',
+      '- 适配 Windows 下载模型：标准版只选择 windows 平台中不带 edition / edition=standard 的安装包，不会误用经典版',
       '- 多端未读红点同步：任一端已读，其余端实时清零；标题、托盘与任务栏 overlay 显示同一服务端总数',
       '- 旧版本地未读按设备一次性合并到账号；已读后不会被旧设备的高值重新点亮',
       '- 内嵌站点资源作为兜底；服务端最新资源经 SHA-256 校验后长期缓存，收到站点更新提示时自动拉取',
@@ -111,7 +114,9 @@ const targets = [
     body: [
       `栖鸟 Windows 经典版 ${VERSION}（32 位，面向 Windows XP SP3 / Windows 7 32 位等旧系统）。`,
       '',
-      '- 独立于常规 Windows x64 客户端发布：独立安装目录、用户数据、应用 ID、协议/通知身份与更新通道',
+      '- 修复 Windows 7+ 上任务栏仍显示 Electron 默认图标/名称的问题；Windows XP 不支持 AUMID 与窗口任务栏 AppDetails，保持系统托盘入口',
+      '- 经典版下载链接改为 platform=windows + edition=classic，自动更新只选择经典版安装包；旧版经典版（1.0.11 及更早）不会自动发现本更新，请手动下载并安装 1.0.12',
+      '- 独立安装目录、用户数据、应用 ID、协议/通知身份；自动更新与标准版共用 windows 平台并按 edition 隔离',
       '- 使用 Electron Legacy 44.13.1（Chromium 152 / Node 24.24）win32-ia32 运行时，兼容旧版 Windows',
       '- 多端未读红点同步：任一端已读，其余端实时清零；会话列表、标题与托盘角标使用同一服务端总数',
       '- 旧版本地未读按设备一次性合并到账号；已读后不会被旧设备的高值重新点亮',

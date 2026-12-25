@@ -8,23 +8,23 @@
 
 | 产物 | 大小 | 说明 |
 | --- | --- | --- |
-| `dist/qiniao-1.0.11-portable.exe` | 112,019,180 B | 免安装 portable，双击直接运行；每次启动需自解压到临时目录，本机实测约 30s |
-| `dist/qiniao-1.0.11-setup.exe` | 123,473,190 B | 单文件 NSIS 安装向导：许可协议 → 安装路径 → 可选桌面快捷方式；含卸载器，推荐日常使用 |
+| `dist/qiniao-1.0.12-portable.exe` | 112,028,234 B | 免安装 portable，双击直接运行；每次启动需自解压到临时目录，本机实测约 30s |
+| `dist/qiniao-1.0.12-setup.exe` | 123,480,271 B | 单文件 NSIS 安装向导：许可协议 → 安装路径 → 可选桌面快捷方式；含卸载器，推荐日常使用 |
 | `run/*.png` | — | 本机自测截图（启动测速、桥窗口、安装向导、退出确认、Toast、任务栏进度等） |
 
 - 技术栈：Electron `45.6.1` + electron-builder `26.18.0`
-- 当前版本：`1.0.11`
+- 当前版本：`1.0.12`
 - 运行期依赖：0（`electron` / `electron-builder` 均为 devDependencies）
 - 未打包源码映射、测试与 devDependencies；`app.asar` 内只有 `src/` 与 `package.json`
-- portable SHA-256：`B62ABE21E12CBB720563222FF7E33CF2839F0BB8DE31E1CE5B460669B1DD35F0`
-- setup SHA-256：`5DCF77B5338EDD6F0ECEB9DB73052B726A497779C673227800E51B06CE45E224`
+- portable SHA-256：`BB54EEA9E765BAC61206DC11CB9073301A6B70E1C5CB912816992CC0AFE3E069`
+- setup SHA-256：`9A777819974E9E9B2A7C0B45FF3128B913BE2338C1573F3833BC1846F7719CD1`
 - 图标：复用 `release/android/.../splash_logo.png`（512×512 真图）生成 256/128/64/48/32/16 多尺寸 `.ico`，没有画占位图
 
 已发布到 GitHub 发布仓库：
 
-- Release：https://github.com/LinlinMou/EPHEMERAL-releases/releases/tag/windows-v1.0.11
-- portable：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-portable.exe
-- setup：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.11/qiniao-1.0.11-setup.exe
+- Release：https://github.com/LinlinMou/EPHEMERAL-releases/releases/tag/windows-v1.0.12
+- portable：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.12/qiniao-1.0.12-portable.exe
+- setup：https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.12/qiniao-1.0.12-setup.exe
 
 > 另提供 **32 位经典版**（Windows XP SP3 / Windows 7 32 位，`栖鸟 经典版`，产物在 `dist-classic/`），
 > 使用 Electron Legacy 44.13.1 win32-ia32 运行时，与上面的 x64 标准版身份完全独立；详见下文「经典版（32 位）」。
@@ -187,9 +187,19 @@ npm.cmd run smoke:bridge
 - **1.0.3 修复**：关闭主窗口且记忆偏好为“退出”时，不再在 BrowserWindow 的 `close` 事件里同步调用 `app.quit()`。同步调用会让 Electron 停在“窗口已关闭、应用不退出”的半退出状态；现在延后到下一轮事件循环执行 `app.quit()`，完整走 `before-quit → will-quit → quit`。托盘图标也改为在 `will-quit` 才销毁，因此不会再出现“托盘没了、进程还在”的不一致状态；另加 8 秒退出兜底，极端情况下强制结束进程。
 - 关闭偏好为“退出”时，点 X 会退出应用，托盘图标随进程一起消失；若希望点 X 后继续驻留托盘，请在关闭对话框选“最小化到托盘”，或把 `qiniao-desktop.json` 的 `close.action` 设为 `tray`。
 
+## 任务栏图标与右键名称（1.0.12）
+
+- **现象**：exe 与安装包图标都正确，但任务栏图标和右键菜单标题仍显示 Electron 原子图标 / `Electron`，开始菜单里却能看到 `栖鸟.lnk`。
+- **根因**：旧开发/兼容性测试残留的 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Electron.lnk` 与本应用共用 AUMID `com.qiniao.ephemeral.desktop`。Windows 任务栏按 AUMID 解析名称与图标，解析到那条指向旧 `electron.exe` 的快捷方式；`栖鸟.lnk` 自身是正确的。另一个独立问题是开发模式的 Toast 快捷方式用了 Electron 不支持的 `app.getPath('startMenu')`，此前每次都在静默失败。
+- **修复**：
+  1. 启动时扫描当前用户 / 所有用户的“开始菜单\程序”和当前用户任务栏固定项目录，只隔离（移动到 `%APPDATA%\栖鸟\taskbar-identity-quarantine\`）“同 AUMID 且目标为其它 `electron.exe`”的快捷方式；`栖鸟.lnk`、其它应用快捷方式和旧安装路径的 `栖鸟.exe` 一律不动。`Electron.lnk` 隔离后，开始菜单/任务栏会在数秒内重新解析为 `栖鸟`。
+  2. 启动窗口、主窗口、桥接窗口在创建后都调用 `BrowserWindow.setAppDetails()`，显式写入 `appId`、`icon.ico`、`relaunchDisplayName=栖鸟` 与重启命令；便携版重启命令优先用 `PORTABLE_EXECUTABLE_FILE`（原始单文件），安装版用当前 exe。这样即使没有正确快捷方式（便携版、开发模式）或 Explorer 仍持有旧缓存，窗口级身份也是栖鸟。
+  3. 开发模式 Toast 快捷方式改用 `%APPDATA%` 计算路径，文件名 `栖鸟 开发版.lnk`，通过 `replace` 幂等写入，不再覆盖安装版 `栖鸟.lnk`。
+- **验证**：见后文「v93 任务栏身份与 Windows 1.0.12」；启动日志出现 `已隔离冲突的任务栏快捷方式`，`Get-StartApps` 中 `com.qiniao.ephemeral.desktop` 的显示名从 `Electron` 变回 `栖鸟`。
+
 ## 安装向导
 
-`qiniao-1.0.11-setup.exe` 是 assisted NSIS 安装向导，不是一键直装：
+`qiniao-1.0.12-setup.exe` 是 assisted NSIS 安装向导，不是一键直装：
 
 1. 欢迎页 → **许可协议**：必须勾选“我同意”才能继续；
 2. 安装范围：当前用户 / 所有用户；
@@ -245,9 +255,9 @@ npm.cmd run dist:nsis
 
 两个 `dist` 命令都会先调用仓库根目录的 `scripts/prepare-client-assets.mjs`，刷新客户端内嵌资源并生成导航注入脚本。
 
-- `npm.cmd run dist`：portable 单文件 `dist/qiniao-1.0.11-portable.exe`
-- `npm.cmd run dist:nsis`：assisted NSIS 安装向导 `dist/qiniao-1.0.11-setup.exe`（许可协议/安装路径/可选桌面快捷方式/卸载器）
-- `npm.cmd test`：无依赖单元测试（桥页 URL + 更新纯函数 + 更新偏好持久化 + 托盘未读图标/overlay 逻辑 + 未读图标资产校验）
+- `npm.cmd run dist`：portable 单文件 `dist/qiniao-1.0.12-portable.exe`
+- `npm.cmd run dist:nsis`：assisted NSIS 安装向导 `dist/qiniao-1.0.12-setup.exe`（许可协议/安装路径/可选桌面快捷方式/卸载器）
+- `npm.cmd test`：无依赖单元测试（桥页 URL + 更新纯函数 + 更新偏好持久化 + 任务栏身份/快捷方式隔离 + 托盘未读图标/overlay 逻辑 + 未读图标资产校验）
 - `npm.cmd run icons`：重新生成 `assets/tray-unread.png` / `assets/overlay-unread.png`；`npm.cmd run icons:check` 只校验像素，不改文件
 - `npm.cmd start`：开发模式
 - `npm.cmd start -- --smoke-test`：启动测速 → 加载网页 → 截图 → 自动退出；结果写 `run/smoke-result.json`
@@ -351,9 +361,18 @@ node scripts/build-classic.cjs --target nsis
 - 产物自检：两个 exe 的 `resources/app.asar` 中 `package.json` 版本为 `1.0.11`，含 `src/main/unreadBadge.js` / `tray.js`，注入版本为 `1.0.11-windows`；`resources/assets` 含 `tray-unread.png`、`overlay-unread.png`，`site-assets` 为 179 个文件。
 - **未验证点**：任务栏 overlay 与托盘红点在真实 Windows 10/11 任务栏上的最终视觉效果（通知区域折叠、DPI 缩放、专注助手）尚未人工确认，需在打包版实机运行后确认。
 
+## v93 任务栏身份与 Windows 1.0.12（1.0.12 已打包）
+
+- 根因与修复见上文「任务栏图标与右键名称（1.0.12）」。新增 `src/main/taskbarIdentity.js` 与 `test/taskbar-identity.test.js`（快捷方式冲突判定、隔离、重启命令、AppDetails、启动接线）。
+- `npm.cmd test`：110/110 通过（2026-12-26，含新增 11 项任务栏身份测试）。
+- 隔离验证（`run/taskbar-check/SUMMARY.md`）：测试 AUMID 在无同 AUMID 快捷方式时右键标题为 `Electron`；同一窗口调用 `setAppDetails()` 后立即变为 `栖鸟`，任务栏图标切换为指定的 `icon.ico`，无需重启窗口或 Explorer。写入同 AUMID 的 `Electron.lnk` 后 `Get-StartApps` 变为 `Electron`，删除后约 4 秒恢复，同样无需 `SHChangeNotify`。
+- 真实 AUMID 端到端（2026-12-25）：把旧 `Electron.lnk` 放回开始菜单并重启 Explorer 后 `Get-StartApps` 显示 `Electron`；启动新构建后日志出现 `已隔离冲突的任务栏快捷方式`，`Get-StartApps` 立即变回 `栖鸟`，旧快捷方式被移入 `%APPDATA%\栖鸟\taskbar-identity-quarantine\`。真实进程的任务栏右键菜单未再做截图验证，以同一套 `setAppDetails` 的隔离 harness 证据 + `Get-StartApps` 结果作为验收依据。
+- 1.0.12 打包（2026-12-26，本机 Windows 10 x64）：直接运行 `electron-builder --win portable --x64 --publish never`、`--win nsis --x64 --publish never`；经典版 `node scripts/build-classic.cjs`。未触发会刷新三端内嵌资源的 `predist` 钩子。
+- 产物：portable `112,028,234` B（`BB54EEA9E765BAC61206DC11CB9073301A6B70E1C5CB912816992CC0AFE3E069`）；setup `123,480,271` B（`9A777819974E9E9B2A7C0B45FF3128B913BE2338C1573F3833BC1846F7719CD1`）；经典版 portable `105,760,502` B（`C301217560C460AD566707E8CB603CCB44E6DAF726D5F04C75D9CAC503C12803`）；setup `116,005,758` B（`2E3D233B676AC554B13384AFE29842CEE2698132E0874E507E715AE8064DCAAE`）。两者 `app.asar` 均含 `taskbarIdentity.js`、版本 `1.0.12`，注入版本 `1.0.12-windows`；经典版 `edition=classic`。
+
 ## 已知限制
 
-- portable 单文件每次启动都要自解压 250MB 解包目录；在本机 Windows Defender 开启时实测约 30s。日常使用建议装 `qiniao-1.0.11-setup.exe`，安装后启动约 4.4s。
+- portable 单文件每次启动都要自解压 250MB 解包目录；在本机 Windows Defender 开启时实测约 30s。日常使用建议装 `qiniao-1.0.12-setup.exe`，安装后启动约 4.4s。
 - NSIS 安装向导会在“所选安装目录”下追加 `qiniao-desktop` 子目录，这是 electron-builder assisted installer 的标准行为；例如填 `D:\Apps\QiNiao`，程序实际在 `D:\Apps\QiNiao\qiniao-desktop`。
 - 桥接页的“关闭/刷新确认”由主进程原生对话框接管，不再显示浏览器的通用离开提示；点“继续”才真正关闭或刷新。
 - 本机开启了 Windows「专注助手」，Toast 横幅可能被系统抑制，但通知仍进入操作中心；这是系统通知设置，不是应用未发送。可在系统「通知和操作」中关闭专注助手查看横幅。

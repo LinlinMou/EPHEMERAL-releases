@@ -27,6 +27,7 @@ const BRIDGE_WINDOW = {
 class BridgeWindowManager {
   constructor({
     iconPath,
+    applyWindowIdentity = null,
     logger = console,
     isInternalUrl,
     isBridgeUrl,
@@ -35,6 +36,7 @@ class BridgeWindowManager {
     autoConfirmClose = false,
   }) {
     this.iconPath = iconPath;
+    this.applyWindowIdentity = applyWindowIdentity;
     this.logger = logger;
     this.isInternalUrl = isInternalUrl;
     this.isBridgeUrl = isBridgeUrl;
@@ -85,6 +87,13 @@ class BridgeWindowManager {
       },
     });
     win.setMenuBarVisibility(false);
+    if (typeof this.applyWindowIdentity === 'function') {
+      try {
+        this.applyWindowIdentity(win);
+      } catch (err) {
+        this.warn('设置桥接窗口任务栏身份失败：', err && err.message ? err.message : err);
+      }
+    }
     this.windows.set(botId, win);
 
     let pendingMainUrl = null;
