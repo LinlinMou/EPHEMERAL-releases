@@ -195,7 +195,7 @@ npm.cmd run smoke:bridge
   1. 启动时扫描当前用户 / 所有用户的“开始菜单\程序”和当前用户任务栏固定项目录，只隔离（移动到 `%APPDATA%\栖鸟\taskbar-identity-quarantine\`）“同 AUMID 且目标为其它 `electron.exe`”的快捷方式；`栖鸟.lnk`、其它应用快捷方式和旧安装路径的 `栖鸟.exe` 一律不动。`Electron.lnk` 隔离后，开始菜单/任务栏会在数秒内重新解析为 `栖鸟`。
   2. 启动窗口、主窗口、桥接窗口在创建后都调用 `BrowserWindow.setAppDetails()`，显式写入 `appId`、`icon.ico`、`relaunchDisplayName=栖鸟` 与重启命令；便携版重启命令优先用 `PORTABLE_EXECUTABLE_FILE`（原始单文件），安装版用当前 exe。这样即使没有正确快捷方式（便携版、开发模式）或 Explorer 仍持有旧缓存，窗口级身份也是栖鸟。
   3. 开发模式 Toast 快捷方式改用 `%APPDATA%` 计算路径，文件名 `栖鸟 开发版.lnk`，通过 `replace` 幂等写入，不再覆盖安装版 `栖鸟.lnk`。
-- **验证**：见后文「v93 任务栏身份与 Windows 1.0.12」；启动日志出现 `已隔离冲突的任务栏快捷方式`，`Get-StartApps` 中 `com.qiniao.ephemeral.desktop` 的显示名从 `Electron` 变回 `栖鸟`。
+- **验证**：见后文「v94 任务栏身份与 Windows 1.0.12」；启动日志出现 `已隔离冲突的任务栏快捷方式`，`Get-StartApps` 中 `com.qiniao.ephemeral.desktop` 的显示名从 `Electron` 变回 `栖鸟`。
 
 ## 安装向导
 
@@ -361,7 +361,7 @@ node scripts/build-classic.cjs --target nsis
 - 产物自检：两个 exe 的 `resources/app.asar` 中 `package.json` 版本为 `1.0.11`，含 `src/main/unreadBadge.js` / `tray.js`，注入版本为 `1.0.11-windows`；`resources/assets` 含 `tray-unread.png`、`overlay-unread.png`，`site-assets` 为 179 个文件。
 - **未验证点**：任务栏 overlay 与托盘红点在真实 Windows 10/11 任务栏上的最终视觉效果（通知区域折叠、DPI 缩放、专注助手）尚未人工确认，需在打包版实机运行后确认。
 
-## v93 任务栏身份与 Windows 1.0.12（1.0.12 已打包）
+## v94 任务栏身份与 Windows 1.0.12（1.0.12 已打包）
 
 - 根因与修复见上文「任务栏图标与右键名称（1.0.12）」。新增 `src/main/taskbarIdentity.js` 与 `test/taskbar-identity.test.js`（快捷方式冲突判定、隔离、重启命令、AppDetails、启动接线）。
 - `npm.cmd test`：110/110 通过（2026-12-26，含新增 11 项任务栏身份测试）。
