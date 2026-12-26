@@ -1,5 +1,21 @@
 [
     {
+        "tag":  "bridge-windows-v1.4.6",
+        "name":  "qiniao-bridge-1.4.6-win-portable.exe",
+        "size":  110942414,
+        "sha256":  "35b7841548df5cb15fa886ffb7ab79e5e8814e77f6908fdf38583e995607ba0e",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.6/qiniao-bridge-1.4.6-win-portable.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.6/qiniao-bridge-1.4.6-win-portable.exe"
+    },
+    {
+        "tag":  "bridge-windows-v1.4.6",
+        "name":  "qiniao-bridge-1.4.6-win-setup.exe",
+        "size":  122022002,
+        "sha256":  "2205a5299f06bfc75b0150ebbe14eaf995ccacc7870027fcf930688d07b6fd7f",
+        "url":  "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.6/qiniao-bridge-1.4.6-win-setup.exe",
+        "proxy":  "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/bridge-windows-v1.4.6/qiniao-bridge-1.4.6-win-setup.exe"
+    },
+    {
         "tag":  "bridge-windows-v1.4.5",
         "name":  "qiniao-bridge-1.4.5-win-portable.exe",
         "size":  110930167,

@@ -206,5 +206,37 @@
     "sha256": "ECBB7442C5E0763FBAC8DEFCE02599D79CB25BEFA9B220E115AE003610645613",
     "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.11/qiniao-classic-1.0.11-portable.exe",
     "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.11/qiniao-classic-1.0.11-portable.exe"
+  },
+  {
+    "tag": "windows-v1.0.12",
+    "name": "qiniao-1.0.12-setup.exe",
+    "size": 123480271,
+    "sha256": "9A777819974E9E9B2A7C0B45FF3128B913BE2338C1573F3833BC1846F7719CD1",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.12/qiniao-1.0.12-setup.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.12/qiniao-1.0.12-setup.exe"
+  },
+  {
+    "tag": "windows-v1.0.12",
+    "name": "qiniao-1.0.12-portable.exe",
+    "size": 112028234,
+    "sha256": "BB54EEA9E765BAC61206DC11CB9073301A6B70E1C5CB912816992CC0AFE3E069",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.12/qiniao-1.0.12-portable.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-v1.0.12/qiniao-1.0.12-portable.exe"
+  },
+  {
+    "tag": "windows-classic-v1.0.12",
+    "name": "qiniao-classic-1.0.12-setup.exe",
+    "size": 116005758,
+    "sha256": "2E3D233B676AC554B13384AFE29842CEE2698132E0874E507E715AE8064DCAAE",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.12/qiniao-classic-1.0.12-setup.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.12/qiniao-classic-1.0.12-setup.exe"
+  },
+  {
+    "tag": "windows-classic-v1.0.12",
+    "name": "qiniao-classic-1.0.12-portable.exe",
+    "size": 105760502,
+    "sha256": "C301217560C460AD566707E8CB603CCB44E6DAF726D5F04C75D9CAC503C12803",
+    "url": "https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.12/qiniao-classic-1.0.12-portable.exe",
+    "proxy": "https://v4.gh-proxy.org/https://github.com/LinlinMou/EPHEMERAL-releases/releases/download/windows-classic-v1.0.12/qiniao-classic-1.0.12-portable.exe"
   }
 ]
